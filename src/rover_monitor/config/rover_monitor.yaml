@@ -25,10 +25,22 @@
         depth_quality_sample_interval: 10
         imu_timeout_ms: 500
         frame_stutter_threshold_ms: 99.0
+        # Brightness of the colour image (the readiness verdict's light
+        # meter): one sparse sample per period, every Nth pixel in both
+        # directions; reported until the sample is older than max_age.
+        # period 0 turns the measurement off.
+        brightness_period_ms: 500
+        brightness_max_age_ms: 3000
+        brightness_pixel_stride: 16
       px4:
         heartbeat_topic: "/fmu/out/vehicle_odometry"
         heartbeat_timeout_ms: 1000
         xrce_disconnect_timeout_ms: 2000
+        # Readiness inputs count only while fresh. PX4 sends vehicle_status
+        # and failsafe_flags at least every 0.5 s, battery_status every 1 s.
+        vehicle_status_timeout_ms: 3000
+        battery_timeout_ms: 5000
+        failsafe_flags_timeout_ms: 3000
       jetson:
         publish_rate_hz: 0.5
         # Platform metrics provider: "" (auto-detect), "jetson", or "x86_mock"
@@ -55,3 +67,37 @@
       jetson_disk_error_gb: 1.0
       slam_latency_warn_ms: 2000.0
       wifi_signal_warn_dbm: -75.0
+
+    # --- Readiness verdict ---
+    # Can the rover be armed from the Control Center, and if not, why
+    # (design D2 of openspec/changes/add-appliance-mode; rules in
+    # include/rover_monitor/readiness.hpp).
+    readiness:
+      # After the monitor starts, a part that has not been good once counts
+      # as "starting" for this long instead of as a fault.
+      startup_grace_s: 360
+      # Bench work: a missing drive battery and a dark room warn instead of
+      # blocking. Set by the bench_mode launch argument (ROVER_BENCH_MODE).
+      bench_mode: false
+      battery_min_pct: 20.0
+      # Below this voltage the drive battery counts as not connected (a
+      # flight controller powered over USB reads about 0.1 V).
+      battery_absent_v: 5.0
+      # Mean of the depth camera's colour image, 0..255. Measured on the
+      # rover: about 0.3 in a dark room, about 26 with the room light on.
+      dark_brightness: 8.0
+      # A map -> odom transform further than this from now: no map position.
+      map_stale_s: 5.0
+      # The mode whose /px4_modes/drive_mode_status this verdict follows.
+      drive_mode_name: "RoverManual"
+      # The mode node repeats its status every 2 s; older than this: silent.
+      drive_mode_stale_s: 6.0
+      # Written by the supervisor on the host every 2 s (/dev/shm is shared
+      # with the container). Missing or older than supervisor_stale_s: no
+      # supervisor. An empty path turns the lookup off.
+      supervisor_state_file: "/dev/shm/rover_units/supervisor.state"
+      supervisor_stale_s: 15
+      # Which camera is which; monitor.launch.py sets both from its
+      # depth_camera and tracking_camera arguments ("" = no tracking camera).
+      depth_camera_id: "d435i"
+      tracking_camera_id: "t265"

@@ -1,4 +1,5 @@
 #include "rover_monitor/cam_probe.hpp"
+#include "rover_monitor/image_brightness.hpp"
 #include <rclcpp_components/register_node_macro.hpp>
 
 #include <algorithm>
@@ -26,6 +27,11 @@ CamProbe::CamProbe(const rclcpp::NodeOptions & options)
   this->declare_parameter("probes.cam.frame_stutter_threshold_ms", 99.0);
   this->declare_parameter("probes.cam.stream_fallback_timeout_ms", 500);
   this->declare_parameter("probes.cam.publish_rate_hz", 2.0);
+  // Brightness of the colour image: one sparse sample per period (0 turns the
+  // measurement off), reported until it is older than max_age.
+  this->declare_parameter("probes.cam.brightness_period_ms", 500);
+  this->declare_parameter("probes.cam.brightness_max_age_ms", 3000);
+  this->declare_parameter("probes.cam.brightness_pixel_stride", 16);
 
   camera_id_ = this->get_parameter("probes.cam.camera_id").as_string();
   stream_required_ = this->get_parameter("probes.cam.stream_required").as_bool();
@@ -38,6 +44,10 @@ CamProbe::CamProbe(const rclcpp::NodeOptions & options)
   stream_fallback_timeout_ms_ =
     this->get_parameter("probes.cam.stream_fallback_timeout_ms").as_int();
   auto publish_rate_hz = this->get_parameter("probes.cam.publish_rate_hz").as_double();
+  brightness_period_ms_ = this->get_parameter("probes.cam.brightness_period_ms").as_int();
+  brightness_max_age_ms_ = this->get_parameter("probes.cam.brightness_max_age_ms").as_int();
+  brightness_pixel_stride_ = static_cast<int>(std::clamp<int64_t>(
+      this->get_parameter("probes.cam.brightness_pixel_stride").as_int(), 1, 1024));
 
   auto color_topic = this->get_parameter("probes.cam.color_topic").as_string();
   auto depth_topic = this->get_parameter("probes.cam.depth_topic").as_string();
@@ -107,10 +117,27 @@ void CamProbe::on_stream_sample(const rclcpp::Time & now)
   publish_status();
 }
 
-void CamProbe::on_color_image(sensor_msgs::msg::Image::ConstSharedPtr /*msg*/)
+void CamProbe::on_color_image(sensor_msgs::msg::Image::ConstSharedPtr msg)
 {
   auto now = this->now();
   last_color_stamp_ = now;
+
+  // Brightness: a few pixels of one frame per period are enough for a light
+  // meter, whatever rate the frames arrive at.
+  if (brightness_period_ms_ > 0) {
+    const auto steady_now = std::chrono::steady_clock::now();
+    if (!brightness_sampled_ ||
+      steady_now - brightness_time_ >= std::chrono::milliseconds(brightness_period_ms_))
+    {
+      // -1 for an encoding the sampler does not read; reported as such.
+      brightness_ = sparse_mean_brightness(
+        msg->data.data(), msg->data.size(), msg->width, msg->height, msg->step,
+        msg->encoding, static_cast<uint32_t>(brightness_pixel_stride_));
+      brightness_time_ = steady_now;
+      brightness_sampled_ = true;
+    }
+  }
+
   on_stream_sample(now);
 }
 
@@ -202,6 +229,11 @@ void CamProbe::publish_status()
   status->depth_quality_sampled = depth_quality_sampled_;
   status->imu_active = imu_active_;
   status->odom_active = odom_active_;
+  // A sample from before the frames stopped says nothing about the light now.
+  const bool brightness_recent = brightness_sampled_ &&
+    std::chrono::steady_clock::now() - brightness_time_ <
+    std::chrono::milliseconds(brightness_max_age_ms_);
+  status->brightness = brightness_recent ? brightness_ : -1.0f;
 
   // Error code priority: disconnected > odom lost > frame stutter > depth quality > IMU lost
   if (!connected_) {
