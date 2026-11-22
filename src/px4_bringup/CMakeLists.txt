@@ -110,6 +110,31 @@ if(BUILD_TESTING)
   # a copyright and license is added to all source files
   set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
+
+  find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_ros REQUIRED)
+
+  # Rules of the automatic drive mode selection. Plain C++, no ROS.
+  ament_add_gtest(test_drive_mode_selector test/test_drive_mode_selector.cpp)
+
+  # The ROS side of it against fake PX4 topics. The test uses topic names of
+  # its own; the isolated runner also gives it a ROS domain of its own when
+  # the environment does not set one.
+  ament_add_ros_isolated_gtest(test_drive_mode_auto test/test_drive_mode_auto.cpp
+    TIMEOUT 180
+  )
+  ament_target_dependencies(test_drive_mode_auto
+    rclcpp std_msgs px4_ros2_cpp px4_msgs
+  )
+
+  # Which rover mode the launch file gives auto_activate. Nothing is
+  # started. The launch file looks up this package's share directory, so the
+  # install space goes on the path even when it is not sourced.
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_launch_auto_activate test/test_launch_auto_activate.py
+    APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
+    TIMEOUT 120
+  )
 endif()
 
 install(DIRECTORY
