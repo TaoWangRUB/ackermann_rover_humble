@@ -1,0 +1,79 @@
+# Appliance mode: task tracker
+
+Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
+
+## 1. Contracts
+
+- [x] 1.1 Extend `rover_health.proto` on both sides: `ReadinessItem`, `Readiness`, `RoverHealth.readiness`, `CamStatus.brightness`, `Px4Status.rc_connected`.
+- [x] 1.2 Fix the drive-mode status topic, the supervisor state file and the part ids in `design.md`.
+
+## 2. Automatic drive mode (`px4_bringup`)
+
+- [x] 2.1 `DriveModeSelector`: the rules of design D1 without ROS dependencies, with gtest cases for every rule.
+- [x] 2.2 ROS glue: PX4 status, failsafe flags and command ACK in; `VEHICLE_CMD_SET_NAV_STATE` and `/px4_modes/drive_mode_status` out.
+- [x] 2.3 Wire it into the four rover mode mains behind `auto_activate` (default off); launch argument.
+- [x] 2.4 `rover-px4-bringup` unit passes `auto_activate:=${ROVER_AUTO_DRIVE_MODE}` (default true).
+
+## 3. Readiness (`rover_monitor`)
+
+- [x] 3.1 `px4_probe`: failsafe flags, remote control state, PX4-side reason codes.
+- [x] 3.2 `cam_probe`: colour image brightness from a sparse sample.
+- [x] 3.3 Readiness evaluator without ROS dependencies, with gtest cases for every item and state rule.
+- [x] 3.4 Aggregator: drive-mode status, supervisor state file, startup grace, bench mode; readiness in `RoverHealth`.
+- [x] 3.5 Telemetry: readiness, brightness and remote control state in the protobuf.
+
+## 4. Control Center
+
+- [x] 4.1 Arm gate uses `ready_to_arm` and answers with the rover's reason; falls back to `px4.armable` for a rover without readiness.
+- [x] 4.2 Drive readiness strip: automatic drive mode step, blockers with part, message and action, warnings, banner per state.
+- [x] 4.3 `dashboard.hosts`: the page listens on several addresses.
+- [x] 4.4 InfluxDB: brightness and readiness state.
+- [x] 4.5 Tests (pytest, `node --test`) and a rebuilt `ui/dist`.
+
+## 5. Self-healing
+
+- [x] 5.1 Input gates of 2026-11-20: SLAM and Nav2 wait for valid odometry; the T265 unit starts on IMU data; non-finite odometry is dropped.
+- [x] 5.2 `supervisor_policy.py`: ladder and rules without I/O, unit tests with a fake clock.
+- [x] 5.3 `supervisor.py`, `health_feed.py`, `rover-supervisor.service`; state file; dry-run and pause.
+- [x] 5.4 Installer and `status.sh` know the supervisor and the new settings.
+
+## 6. Away from home
+
+- [ ] 6.1 (written and tested on the laptop, not yet tried on the rover) `Dockerfile.prebuilt` and the rover compose override.
+- [ ] 6.2 `install_rover_control_center.sh` with the mirror bridge and a dry-run.
+- [ ] 6.3 `install_rover_hotspot.sh` with a trial that undoes itself.
+
+## 7. Verification
+
+- [x] 7.1 Build and unit tests in the dev container (`px4_bringup`, `rover_monitor`, `realsense_camera_bringup`), Control Center and supervisor tests on the host.
+- [x] 7.2 Rover, disarmed: deploy, reboot the Xavier, the drive mode is selected with no click, the page shows the verdict and its reasons.
+- [x] 7.3 Rover, disarmed: supervisor in dry-run on a healthy stack (no action), then active with an injected software fault (frozen monitor) and its recovery.
+- [x] 7.4 Control Center on the TX1 updated; page checked with screenshots.
+- [ ] 7.5 Rover-hosted Control Center and the rover's own Wi-Fi network tried on the rover.
+
+## 8. Wrap-up
+
+- [ ] 8.1 Spec deltas under `specs/`, `openspec validate`.
+- [ ] 8.2 Operator manual and developer reference updated.
+- [x] 8.3 Commits per part, pushed (parts 2-5; part 6 stays local until tried on the rover).
+
+## Follow-up (needs the operator at the rover, not in this change)
+
+- Refuse the RC arm switch through a PX4 arming check fed by the readiness verdict.
+- Throttle stick: remap, or refuse arming in Manual unless the throttle reads stop.
+- Readiness line on the flight controller's display.
+- Arming test on the stand with the new gate.
+
+## Found during verification (2026-11-22)
+
+- After the Xavier-only reboot RoverManual registered as External Mode 2
+  (nav_state 24) although the previous run unregistered cleanly; the RC mode
+  switch's middle position selects External Mode 1. The automatic selection
+  uses the mode's own id, so the rover still reached RoverManual.
+- The readiness refusal during STARTING lists every part still starting,
+  including map and navigation, which do not block.
+- TOO_DARK has no hysteresis; a room near the threshold would flip.
+- The T265 IMU check in cam_probe means "a publisher exists", not "data
+  flows", so the supervisor's tracking camera row rarely triggers.
+- A dead dev container is not restarted by the supervisor
+  (rover-container is a oneshot unit).
