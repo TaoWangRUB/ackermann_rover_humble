@@ -19,6 +19,12 @@ dashboard:
   # Only this machine: the page can arm and drive the rover. The rover's
   # hw_mode POST arrives through the laptop's Tailscale sidecar on localhost.
   host: "127.0.0.1"
+  # Several addresses: list them in `hosts`, which then replaces `host`. For a
+  # Control Center on the rover that is this machine plus the address of the
+  # rover's own Wi-Fi network. An address that is not on this machine yet
+  # (its network comes up later) is opened in advance and answers once it
+  # exists. Everyone who reaches one of these addresses can arm the rover.
+  # hosts: ["127.0.0.1", "10.43.0.1"]
   port: 8080
   ws_health_rate_hz: 2.0
 

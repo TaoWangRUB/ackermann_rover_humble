@@ -1,17 +1,15 @@
 import React, {
   createContext, useCallback, useContext, useEffect, useRef, useState,
 } from 'react';
+import {
+  DEFAULT_MODE, buildReadinessView, cameraBrightness, getReadiness, isExternalMode, isTooDark,
+} from './readiness';
 
 const WS_PROTO = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 const WS_BASE = `${WS_PROTO}//${window.location.host}`;
 
 // Telemetry counts as live while new health messages keep arriving within this window.
 const LINK_TIMEOUT_MS = 3000;
-// PX4 nav_state values of the external (ROS 2) modes, EXTERNAL1..EXTERNAL8.
-const EXTERNAL_MODE_MIN = 23;
-const EXTERNAL_MODE_MAX = 30;
-// Mode started by the rover session; the readiness sequence activates this one.
-const DEFAULT_MODE = 'RoverManual';
 
 const PX4_MODES = [
   { name: 'RoverManual', label: 'RoverManual', desc: 'Open loop: speed sets throttle, turn rate sets steering. Used by Nav2.' },
@@ -312,120 +310,94 @@ function TopBar({ link, health, px4, extMode, theme, cycleTheme }) {
 }
 
 // ── Drive readiness ──────────────────────────────────────────────────
+// What the card shows is worked out in readiness.js (buildReadinessView).
 
-function buildSteps({ link, px4, extMode }) {
-  const linkText = link.live
-    ? 'Rover telemetry is arriving.'
-    : link.everLive
-      ? `No telemetry for ${link.ageS} s. Check the rover session and the network.`
-      : 'Waiting for the rover. Start the rover session with telemetry.';
-  // text: the step's current state. hint: what the step is, shown while it is
-  // still waiting on an earlier step (its state is then not worth reading).
-  return [
-    { key: 'link', name: 'Telemetry link', ok: link.live, text: linkText, hint: 'Telemetry from the rover.' },
-    {
-      key: 'px4',
-      name: 'Flight controller',
-      ok: !!px4.connected,
-      text: px4.connected
-        ? `PX4 connected, heartbeat ${px4.heartbeatAgeMs ?? 0} ms old.`
-        : 'PX4 not connected. Check the XRCE agent pane and the serial cable.',
-      hint: 'PX4 connected to the onboard computer.',
-    },
-    {
-      key: 'mode',
-      name: 'Drive mode',
-      ok: extMode,
-      text: extMode
-        ? `${px4.navStateLabel} is active.`
-        : `PX4 is in ${px4.navStateLabel || 'an unknown mode'}. Activate a rover mode.`,
-      hint: 'A rover drive mode is active.',
-    },
-    {
-      key: 'checks',
-      name: 'Pre-arm checks',
-      ok: !!px4.armable || !!px4.armed,
-      text: (px4.armable || px4.armed)
-        ? 'PX4 reports ready to arm.'
-        : (px4.errorMsg || 'PX4 pre-arm checks are failing.'),
-      hint: 'PX4 reports ready to arm.',
-    },
-    {
-      key: 'arm',
-      name: 'Arm',
-      ok: !!px4.armed,
-      text: px4.armed ? 'Armed. The motor is live.' : 'Arm only while someone is watching the rover.',
-      hint: 'Arm only while someone is watching the rover.',
-    },
-  ];
+// The reasons a step lists, in the rover's own words: the part, what is
+// wrong, and what to do.
+function StepItems({ items }) {
+  return (
+    <ul className="step-items">
+      {items.map((item, index) => (
+        <li key={`${item.code}-${index}`} className={`step-item tone-${item.healing || item.starting ? 'accent' : 'warn'}`}>
+          <span className="step-item-part">{item.part || item.code}</span>
+          <span className="step-item-text">
+            {item.message}
+            {item.action && <span className="step-item-action"> {item.action}</span>}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
-function ReadinessCard({ link, px4, extMode }) {
+function ReadinessCard({ view }) {
   const { send } = useCommands();
-  const steps = buildSteps({ link, px4, extMode });
-  const currentIndex = steps.findIndex((s) => !s.ok);
-  const ready = currentIndex === -1;
-  const current = ready ? null : steps[currentIndex];
+  const { banner, steps, notes } = view;
 
   const actionFor = (step) => {
-    if (step.key === 'mode') {
+    const action = step.action;
+    if (!action) return null;
+    if (action.type === 'activate') {
       return (
-        <button type="button" className="btn btn-primary" onClick={() => send('set_mode', { mode_name: DEFAULT_MODE })}>
-          Activate {DEFAULT_MODE}
+        <button type="button" className="btn btn-primary" onClick={() => send('set_mode', { mode_name: action.mode })}>
+          Activate {action.mode}
         </button>
       );
     }
-    if (step.key === 'arm') {
-      return <ConfirmButton label="Arm" confirmLabel="Click again to arm" onConfirm={() => send('arm')} />;
+    if (action.type === 'arm') {
+      // Offered only while the arm gate would accept it (view.canArm).
+      return (
+        <ConfirmButton label="Arm" confirmLabel="Click again to arm" disabled={!view.canArm} onConfirm={() => send('arm')} />
+      );
+    }
+    if (action.type === 'disarm') {
+      return <button type="button" className="btn btn-warn" onClick={() => send('disarm')}>Disarm</button>;
     }
     return null;
   };
 
-  // Losing the link while armed is the one case the operator must not miss.
-  const lostWhileArmed = !link.live && !!px4.armed;
-  const bannerTone = lostWhileArmed ? 'crit' : ready ? 'warn' : 'idle';
-  const bannerState = lostWhileArmed ? 'Link lost · last state armed' : ready ? 'Armed · ready to drive' : 'Not ready';
-  const bannerText = lostWhileArmed
-    ? 'The rover may still be armed. E-STOP and Disarm are still sent if the network allows.'
-    : ready
-      ? 'Send a goal or enable manual drive. Disarm when you are done.'
-      : `Next: ${current.name.toLowerCase()}.`;
-
   return (
-    <Card title="Drive readiness" className="ready" wide>
+    <Card title="Drive readiness" className="ready" wide tag={view.benchMode ? 'BENCH MODE' : null} tagTone="warn">
       <div className="ready-banner">
-        <span className={`ready-state tone-${bannerTone}`}>
-          <span className={`dot tone-${bannerTone}`} />
-          {bannerState}
+        <span className={`ready-state tone-${banner.tone}`}>
+          <span className={`dot tone-${banner.tone}`} />
+          {banner.state}
         </span>
-        <span className="muted">{bannerText}</span>
-        {lostWhileArmed && (
+        <span className="muted">{banner.text}</span>
+        {banner.disarm && (
           <button type="button" className="btn btn-warn btn-sm" onClick={() => send('disarm')}>Disarm</button>
         )}
       </div>
       <ol className="steps">
-        {steps.map((step, index) => {
-          const done = ready || index < currentIndex;
-          const isCurrent = index === currentIndex;
-          const tone = done ? 'ok' : isCurrent ? 'accent' : 'idle';
-          return (
-            <li key={step.key} className={`step tone-${tone} ${isCurrent ? 'is-current' : ''} ${!done && !isCurrent ? 'is-pending' : ''}`}>
-              <div className="step-head">
-                <span className="step-num">{String(index + 1).padStart(2, '0')}</span>
-                <span className="step-name">{step.name}</span>
-                <span className="step-mark">{done ? 'OK' : isCurrent ? 'NEXT' : '···'}</span>
-              </div>
-              <p className="step-text">{done || isCurrent ? step.text : step.hint}</p>
-              <div className="step-action">
-                {isCurrent && actionFor(step)}
-                {step.key === 'arm' && done && (
-                  <button type="button" className="btn btn-warn" onClick={() => send('disarm')}>Disarm</button>
-                )}
-              </div>
-            </li>
-          );
-        })}
+        {steps.map((step, index) => (
+          <li
+            key={step.key}
+            className={`step tone-${step.tone} ${step.status === 'current' ? 'is-current' : ''} ${step.status === 'pending' ? 'is-pending' : ''}`}
+            title={step.detail || undefined}
+          >
+            <div className="step-head">
+              <span className="step-num">{String(index + 1).padStart(2, '0')}</span>
+              <span className="step-name">{step.name}</span>
+              <span className="step-mark">{step.mark}</span>
+            </div>
+            {step.text && <p className="step-text">{step.text}</p>}
+            {step.items.length > 0 && <StepItems items={step.items} />}
+            <div className="step-action">{actionFor(step)}</div>
+          </li>
+        ))}
       </ol>
+      {/* Warnings and parts still starting: shown, but they do not block arming. */}
+      {notes.length > 0 && (
+        <ul className="ready-notes">
+          {notes.map((note, index) => (
+            <li key={`${note.code}-${index}`} className={`ready-note tone-${note.tone}`}>
+              <span className={`tag tone-${note.tone}`}>{note.kind === 'starting' ? 'STARTING' : 'WARNING'}</span>
+              <span className="ready-note-part">{note.part || note.code}</span>
+              <span>{note.text}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </Card>
   );
 }
@@ -452,7 +424,9 @@ function AlertsCard({ alerts, stale }) {
   );
 }
 
-function VehicleCard({ px4, hwMode, stale }) {
+// showRemote: only rover software that sends the readiness verdict reports the
+// remote control; from older software "off" would be a guess.
+function VehicleCard({ px4, hwMode, stale, showRemote }) {
   const batteryPct = px4.batteryRemainingPct ?? 0;
   return (
     <Card title="Vehicle · PX4" tag={hwTag(hwMode)} stale={stale}>
@@ -461,6 +435,7 @@ function VehicleCard({ px4, hwMode, stale }) {
         <Row label="Mode" value={px4.navStateLabel || '–'} />
         <Row label="Armed" value={yesNo(px4.armed)} tone={px4.armed ? 'warn' : 'idle'} />
         <Row label="Pre-arm checks" value={px4.armable ? 'Pass' : 'Fail'} tone={px4.armable ? 'ok' : 'warn'} />
+        {showRemote && <Row label="Remote control" value={px4.rcConnected ? 'On' : 'Off'} />}
         <Row label="Heartbeat age" value={px4.heartbeatAgeMs ?? 0} unit="ms" />
       </div>
       <div className="divider" />
@@ -556,14 +531,16 @@ function OriginCard({ px4, live, stale }) {
   );
 }
 
-function CamerasCard({ cameras, hwMode, stale }) {
-  const list = cameras || [];
+function CamerasCard({ health, hwMode, stale }) {
+  const list = health?.cameras || [];
+  const tooDark = isTooDark(health);
   return (
     <Card title="Cameras" tag={hwTag(hwMode)} stale={stale}>
       {list.length === 0 && <p className="note">No camera data.</p>}
       <div className="cams">
         {list.map((cam, index) => {
           const tracking = cam.cameraId === 't265';
+          const brightness = cameraBrightness(health, cam);
           return (
             <div key={cam.cameraId || index}>
               <div className="cam-head">
@@ -589,6 +566,10 @@ function CamerasCard({ cameras, hwMode, stale }) {
                     />
                     <Row label="Frame gap" value={num(cam.frameDeltaMs ?? 0, 0)} unit="ms" />
                   </>
+                )}
+                {/* The rover's light meter: the mean of the picture, 0 (black) to 255. */}
+                {brightness !== null && (
+                  <Row label="Brightness" value={num(brightness, 1)} unit="of 255" tone={tooDark && !tracking ? 'warn' : 'idle'} />
                 )}
                 <Row label="IMU" value={cam.imuActive ? 'Active' : 'Off'} />
               </div>
@@ -1011,21 +992,21 @@ export default function App() {
   }, [notify]);
 
   const px4 = health?.px4 || {};
-  const navState = px4.navState ?? 0;
-  const extMode = navState >= EXTERNAL_MODE_MIN && navState <= EXTERNAL_MODE_MAX;
+  const extMode = isExternalMode(px4);
   const armed = !!px4.armed;
   // Telemetry cards show the last values received when the link is down.
   const stale = !link.live && health != null;
+  const readinessView = buildReadinessView({ health, link });
 
   return (
     <CommandContext.Provider value={{ send, notify }}>
       <TopBar link={link} health={health} px4={px4} extMode={extMode} theme={theme} cycleTheme={cycleTheme} />
       <main className="page">
-        <ReadinessCard link={link} px4={px4} extMode={extMode} />
+        <ReadinessCard view={readinessView} />
         <div className="grid">
           <AlertsCard alerts={health?.activeAlerts} stale={stale} />
-          <VehicleCard px4={px4} hwMode={hwMode.px4} stale={stale} />
-          <CamerasCard cameras={health?.cameras} hwMode={hwMode.camera} stale={stale} />
+          <VehicleCard px4={px4} hwMode={hwMode.px4} stale={stale} showRemote={!!getReadiness(health)} />
+          <CamerasCard health={health} hwMode={hwMode.camera} stale={stale} />
           <ComputerCard jetson={health?.jetson} hwMode={hwMode.jetson} stale={stale} />
           <ModesCard px4={px4} extMode={extMode} />
           <DriveCard canDrive={armed && link.live} />
