@@ -1,14 +1,16 @@
 [Unit]
-Description=Rover: RTAB-Map SLAM (after both cameras deliver data)
+Description=Rover: RTAB-Map SLAM (launches once odometry and D435i images flow)
 PartOf=rover-stack.target
+# Restarts with the T265 driver: its odometry starts again from zero, which
+# must not land in a running map.
+PartOf=rover-t265.service
 Requires=rover-container.service
-# Wants, not Requires: if a camera's first attempt fails, SLAM's own retries
-# pick the camera up once it recovers (a failed Requires= is never retried).
+# Wants, not Requires: a camera whose start failed must not fail SLAM for good
+# (a failed Requires= is never retried); SLAM waits for the data instead.
 Wants=rover-base.service rover-t265.service rover-d435i.service
 After=rover-base.service rover-t265.service rover-d435i.service
-# Four tries within an hour, then it stays failed (restart the stack once the
-# cameras work, e.g. with the light on). One try lasts up to ~3 min, so a
-# 15-minute window let it retry for as long as the cameras gave no data.
+# The limit is for real faults after launch: four tries within an hour, then
+# it stays failed. Missing inputs use no tries, see ExecStartPre.
 StartLimitIntervalSec=3600
 StartLimitBurst=4
 
@@ -18,16 +20,26 @@ Group=@GROUP@
 WorkingDirectory=@REPO@
 Environment=ROVER_RTABMAP_DELETE_DB=true ROVER_REVERSIBLE_DRIVE=true
 EnvironmentFile=-/etc/default/rover-stack
+# Wait, with no time limit, until valid odometry and D435i images arrive, and
+# only then launch. Before, SLAM launched right away, waited 150 s for a map
+# that cannot come without odometry and relaunched (four launches in vain at
+# the 2026-11-17 boot), and stayed failed once its tries were used up. Now it
+# starts by itself whenever odometry appears; `journalctl -u rover-slam` says
+# what it is waiting for.
+ExecStartPre=@REPO@/scripts/rover_units/unit_gate.sh slam --odom /t265/odom_base --message /d435i/color/camera_info:sensor_msgs/msg/CameraInfo
 ExecStart=@REPO@/scripts/rover_units/unit_exec.sh slam -- ros2 launch robot_bringup robot_bringup.launch.py use_gazebo:=false use_sim_time:=false depth_camera:=d435i hw_enable_t265:=true use_t265_odom:=true hw_cameras:=false hw_base:=false rtabmap:=true localization:=false delete_db_on_start:=${ROVER_RTABMAP_DELETE_DB} nav2:=false rviz:=false rtabmap_viz:=false rtabmap_vis_estimation_type:=1 rtabmap_vis_max_depth:=4.0 rtabmap_vis_min_inliers:=10 rtabmap_kp_detector_strategy:=6 jetson_profile:=true reversible_drive:=${ROVER_REVERSIBLE_DRIVE}
 ExecStartPost=@REPO@/scripts/rover_units/wait_for.sh topic /map nav_msgs/msg/OccupancyGrid --latched --timeout 150
 # ExecStopPost also runs when the start failed (ExecStop= does not).
 ExecStop=@REPO@/scripts/rover_units/unit_stop.sh slam
 ExecStopPost=@REPO@/scripts/rover_units/unit_stop.sh slam
+# Ends an input wait that is still running when the unit is stopped.
+ExecStopPost=@REPO@/scripts/rover_units/unit_stop.sh slam-gate 5
 # 130/143: stopped by SIGINT/SIGTERM (unit_stop.sh), not a failure.
 SuccessExitStatus=130 143
 Restart=on-failure
 RestartSec=10
-TimeoutStartSec=240
+# The input wait has no limit; the /map check bounds the launch itself.
+TimeoutStartSec=infinity
 TimeoutStopSec=60
 
 [Install]

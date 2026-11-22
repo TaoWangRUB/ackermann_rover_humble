@@ -1,13 +1,15 @@
 [Unit]
-Description=Rover: Nav2 (after RTAB-Map publishes a map)
+Description=Rover: Nav2 (launches once odometry flows and RTAB-Map has published a map)
 PartOf=rover-stack.target
+# Restarts with SLAM: a new SLAM session is a new map.
+PartOf=rover-slam.service
 Requires=rover-container.service
 Wants=rover-slam.service
 After=rover-slam.service
-# Four tries within an hour, then it stays failed. One try lasts up to ~4.6 min
-# (240 s readiness check + 15 s pause), so with a 15-minute window the limit
-# never triggered: 186 restarts in 13.5 h while the T265 had no pose in the
-# dark (2026-11-17).
+# The limit is for real faults after launch: four tries within an hour, then
+# it stays failed. Missing inputs use no tries, see ExecStartPre. (Before,
+# Nav2 launched without odometry and timed out: 186 restarts in 13.5 h while
+# the T265 had no pose in the dark, 2026-11-17.)
 StartLimitIntervalSec=3600
 StartLimitBurst=4
 
@@ -17,16 +19,22 @@ Group=@GROUP@
 WorkingDirectory=@REPO@
 Environment=ROVER_NAV2_CONTROLLER=mppi ROVER_REVERSIBLE_DRIVE=true
 EnvironmentFile=-/etc/default/rover-stack
+# Wait, with no time limit, for valid odometry and a map, and only then launch
+# (launching Nav2 loads the Xavier fully for minutes).
+ExecStartPre=@REPO@/scripts/rover_units/unit_gate.sh nav2 --odom /t265/odom_base --latched /map:nav_msgs/msg/OccupancyGrid
 ExecStart=@REPO@/scripts/rover_units/unit_exec.sh nav2 -- ros2 launch robot_bringup robot_bringup.launch.py use_gazebo:=false use_sim_time:=false depth_camera:=d435i hw_enable_t265:=true use_t265_odom:=true hw_cameras:=false hw_base:=false rtabmap:=false nav2:=true nav2_controller:=${ROVER_NAV2_CONTROLLER} rviz:=false jetson_profile:=true reversible_drive:=${ROVER_REVERSIBLE_DRIVE}
 ExecStartPost=@REPO@/scripts/rover_units/wait_for.sh nav2 --timeout 240
 # ExecStopPost also runs when the start failed (ExecStop= does not).
 ExecStop=@REPO@/scripts/rover_units/unit_stop.sh nav2
 ExecStopPost=@REPO@/scripts/rover_units/unit_stop.sh nav2
+# Ends an input wait that is still running when the unit is stopped.
+ExecStopPost=@REPO@/scripts/rover_units/unit_stop.sh nav2-gate 5
 # 130/143: stopped by SIGINT/SIGTERM (unit_stop.sh), not a failure.
 SuccessExitStatus=130 143
 Restart=on-failure
 RestartSec=15
-TimeoutStartSec=300
+# The input wait has no limit; the bt_navigator check bounds the launch itself.
+TimeoutStartSec=infinity
 TimeoutStopSec=60
 
 [Install]
