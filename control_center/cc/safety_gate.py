@@ -2,6 +2,7 @@
 import logging
 from typing import Any
 
+from cc.readiness import arm_allowed, arm_refusal, get_readiness
 from cc.telemetry_cache import TelemetryCache
 
 logger = logging.getLogger(__name__)
@@ -53,8 +54,19 @@ class SafetyGate:
         px4 = health.px4
         if not px4.connected:
             return False, "PX4 not connected — cannot arm"
-        if not px4.armable:
-            return False, "PX4 preflight checks failed — cannot arm"
+
+        readiness = get_readiness(health)
+        if readiness is None:
+            # Older rover software sends no verdict: PX4's own checks decide.
+            if not px4.armable:
+                return False, "PX4 preflight checks failed — cannot arm"
+            return True, "Arm preconditions met"
+
+        # The rover's verdict decides. It covers PX4's checks and adds what PX4
+        # does not know (drive battery, a dark room, a part being restarted),
+        # and the refusal names the part to check.
+        if not arm_allowed(readiness):
+            return False, arm_refusal(readiness)
 
         return True, "Arm preconditions met"
 

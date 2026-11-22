@@ -1,7 +1,10 @@
 """CC-5: Dashboard Server — FastAPI REST + WebSocket endpoints."""
 import asyncio
+import errno
 import json
 import logging
+import socket
+import sys
 from typing import Any
 
 from cc.event_bus import EventBus
@@ -25,6 +28,102 @@ try:
 except ImportError:
     MessageToDict = None
 
+# Linux socket option: bind to an address that is not on this machine (yet).
+# Python's socket module has no name for it.
+_IP_FREEBIND = 15
+
+
+def listen_hosts(cfg: dict[str, Any]) -> list[str]:
+    """Addresses the page listens on, from the dashboard config.
+
+    `hosts` (a list, or one address as a string) replaces `host` when it is
+    set. Each address is returned once, in the order given. A `hosts` that is
+    empty or holds something other than addresses is an error: guessing here
+    could open the page, which can arm and drive the rover, to a network it
+    was not meant for.
+    """
+    hosts = cfg.get("hosts")
+    if hosts is None:
+        return [cfg.get("host", "0.0.0.0")]
+    if isinstance(hosts, str):
+        hosts = [hosts]
+    if not isinstance(hosts, (list, tuple)) or not hosts:
+        raise ValueError(f"dashboard.hosts must be a list of addresses, got {hosts!r}")
+
+    result: list[str] = []
+    for host in hosts:
+        if not isinstance(host, str) or not host.strip():
+            raise ValueError(f"dashboard.hosts: {host!r} is not an address")
+        host = host.strip()
+        if host not in result:
+            result.append(host)
+    return result
+
+
+def _bind(family: int, sockaddr: tuple) -> tuple[socket.socket, bool]:
+    """Bind one listening socket. Return it and whether its address is still missing."""
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            # IPv6 only, so that "::" and "0.0.0.0" can both be listed.
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        try:
+            sock.bind(sockaddr)
+            return sock, False
+        except OSError as exc:
+            if exc.errno != errno.EADDRNOTAVAIL or not sys.platform.startswith("linux"):
+                raise
+        # The address is not on this machine yet, e.g. a Wi-Fi interface that
+        # comes up after the Control Center. Bind it in advance: connections
+        # arrive as soon as the address exists, without a restart.
+        sock.setsockopt(socket.IPPROTO_IP, _IP_FREEBIND, 1)
+        sock.bind(sockaddr)
+        return sock, True
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _url(sockaddr: tuple) -> str:
+    host, port = sockaddr[0], sockaddr[1]
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
+def open_listen_sockets(hosts: list[str], port: int) -> list[socket.socket]:
+    """Bind a TCP socket for every address; one server then serves them all.
+
+    An address that cannot be opened is logged and left out, so the page stays
+    reachable on the others. Only when none can be opened is that an error.
+    """
+    sockets: list[socket.socket] = []
+    seen: set[tuple] = set()
+    for host in hosts:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            logger.error("Dashboard: %s is not a usable address: %s", host, exc)
+            continue
+        for family, _type, _proto, _name, sockaddr in infos:
+            if (family, sockaddr) in seen:
+                continue
+            seen.add((family, sockaddr))
+            try:
+                sock, missing = _bind(family, sockaddr)
+            except OSError as exc:
+                logger.error("Dashboard: cannot listen on %s: %s", _url(sockaddr), exc)
+                continue
+            sockets.append(sock)
+            if missing:
+                logger.warning(
+                    "Dashboard: %s is not an address of this machine yet; "
+                    "the page answers at %s once it is", sockaddr[0], _url(sock.getsockname()))
+            else:
+                logger.info("Dashboard listening on %s", _url(sock.getsockname()))
+    if not sockets:
+        raise OSError(f"Dashboard: none of the addresses {hosts} could be opened on port {port}")
+    return sockets
+
 
 class DashboardServer:
     """FastAPI-based dashboard with REST and WebSocket endpoints."""
@@ -36,7 +135,10 @@ class DashboardServer:
         self._cache = cache
         self._gateway = gateway
         self._ack_tracker = ack_tracker
-        self._host = cfg.get("host", "0.0.0.0")
+        # `hosts` (several addresses) replaces `host` when it is set.
+        self._hosts = listen_hosts(cfg)
+        self._bind_each_host = cfg.get("hosts") is not None
+        self._host = self._hosts[0]
         self._port = cfg.get("port", 8080)
         self._ws_rate_hz = cfg.get("ws_health_rate_hz", 2.0)
         # Default EKF origin offered in the UI (config: ekf_origin).
@@ -49,6 +151,7 @@ class DashboardServer:
 
         self._app: Any = None
         self._server: Any = None
+        self._serve_task: Any = None
         self._health_ws_clients: set[Any] = set()
         self._alert_ws_clients: set[Any] = set()
         self._cmd_ack_ws_clients: set[Any] = set()
@@ -195,8 +298,17 @@ class DashboardServer:
         config = uvicorn.Config(
             self._app, host=self._host, port=self._port, log_level="info")
         self._server = uvicorn.Server(config)
-        asyncio.create_task(self._server.serve())
-        logger.info("Dashboard server started on %s:%d", self._host, self._port)
+        if self._bind_each_host:
+            # dashboard.hosts: one socket per address, all served by this one
+            # server. Name lookups can block, so they stay off the event loop.
+            sockets = await asyncio.get_running_loop().run_in_executor(
+                None, open_listen_sockets, self._hosts, self._port)
+            self._serve_task = asyncio.create_task(self._server.serve(sockets=sockets))
+            logger.info("Dashboard server started on %d address(es), port %d",
+                        len(sockets), self._port)
+        else:
+            self._serve_task = asyncio.create_task(self._server.serve())
+            logger.info("Dashboard server started on %s:%d", self._host, self._port)
 
     async def stop(self) -> None:
         if self._server:

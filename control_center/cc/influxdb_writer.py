@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 from cc.event_bus import EventBus
+from cc.readiness import get_readiness
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,10 @@ class InfluxDBWriter:
             p = Point("rover_telemetry")
             p.tag("source", "aggregator")
 
+            # The rover's readiness verdict. Rover software that sends it also
+            # measures the image brightness; older software sends neither.
+            readiness = get_readiness(data)
+
             # Camera fields (one point per camera)
             for cam in data.cameras:
                 cam_p = Point("rover_cam_telemetry")
@@ -76,6 +81,10 @@ class InfluxDBWriter:
                 cam_p.field("cam_stream_fps", cam.stream_fps)
                 cam_p.field("cam_frame_delta_ms", cam.frame_delta_ms)
                 cam_p.field("cam_depth_fps", cam.depth_fps)
+                # -1: this camera's brightness is not measured. From older
+                # rover software the field reads 0, which is not a measurement.
+                if readiness is not None and cam.brightness >= 0:
+                    cam_p.field("cam_brightness", cam.brightness)
                 self._write_api.write(bucket=self._bucket, record=cam_p)
 
             # PX4 fields
@@ -105,6 +114,10 @@ class InfluxDBWriter:
 
             p.field("slam_latency_ms", data.slam_latency_ms)
             p.field("overall_health", data.overall_health)
+
+            if readiness is not None:
+                p.field("readiness_state", readiness.state)
+                p.field("ready_to_arm", readiness.ready_to_arm)
 
             self._write_api.write(bucket=self._bucket, record=p)
         except Exception:

@@ -1,0 +1,1836 @@
+{
+  "armed_in_manual": {
+    "arm": {
+      "allowed": false,
+      "reason": "The rover is already armed."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "armed": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navStateLabel": "MANUAL",
+        "rcConnected": true
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "armed",
+        "items": [
+          {
+            "action": "Disarm before driving from the Control Center.",
+            "code": "DRIVE_MODE",
+            "message": "The rover is armed, but not in its drive mode.",
+            "part": "Drive mode",
+            "severity": "blocker"
+          }
+        ],
+        "state": "ARMED",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "armed_with_warning": {
+    "arm": {
+      "allowed": false,
+      "reason": "The rover is already armed."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "armed": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1",
+        "rcConnected": true
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "action": "Wait a few minutes. If this stays, switch the rover off, wait 10 seconds and switch it on again.",
+            "code": "NAVIGATION",
+            "message": "The rover cannot drive to a goal by itself.",
+            "part": "Navigation",
+            "severity": "warning"
+          }
+        ],
+        "state": "ARMED",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "check_battery_dark": {
+    "arm": {
+      "allowed": false,
+      "reason": "Battery: The drive battery is empty or not connected. Connect a charged battery."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 0.25,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryVoltageV": 0.25,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "action": "Connect a charged battery.",
+            "code": "BATTERY",
+            "message": "The drive battery is empty or not connected.",
+            "part": "Battery",
+            "severity": "blocker"
+          },
+          {
+            "action": "Switch on a light or move the rover into the light.",
+            "code": "TOO_DARK",
+            "message": "It is too dark for the cameras.",
+            "part": "Lighting",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "check_px4_link": {
+    "arm": {
+      "allowed": false,
+      "reason": "PX4 not connected \u2014 cannot arm"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 4,
+        "navStateLabel": "AUTO_LOITER"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "waiting",
+        "items": [
+          {
+            "action": "Check the cables between the flight controller and the rover's computer. If this stays, switch the rover off, wait 10 seconds and switch it on again.",
+            "code": "PX4_LINK",
+            "message": "The rover's computer gets no status from the flight controller.",
+            "part": "Flight controller",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "check_px4_preflight": {
+    "arm": {
+      "allowed": false,
+      "reason": "Flight controller: The flight controller's own safety checks do not pass."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "code": "PX4_PREFLIGHT",
+            "message": "The flight controller's own safety checks do not pass.",
+            "part": "Flight controller",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "check_with_recovery": {
+    "arm": {
+      "allowed": false,
+      "reason": "Battery: The drive battery is empty or not connected. Connect a charged battery."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": -1.0,
+          "cameraId": "d435i",
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryVoltageV": 0.25,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "action": "No action is needed. Wait until it is ready.",
+            "code": "RECOVERING_DEPTH_CAMERA",
+            "healing": true,
+            "message": "The rover is restarting the depth camera.",
+            "part": "Depth camera",
+            "severity": "blocker"
+          },
+          {
+            "action": "The map needs both cameras. It starts by itself when they work.",
+            "code": "MAP",
+            "message": "The rover has no position on its map.",
+            "part": "Map",
+            "severity": "warning"
+          },
+          {
+            "action": "Navigation needs the map. It starts by itself when the map works.",
+            "code": "NAVIGATION",
+            "message": "The rover cannot drive to a goal by itself.",
+            "part": "Navigation",
+            "severity": "warning"
+          },
+          {
+            "action": "Connect a charged battery.",
+            "code": "BATTERY",
+            "message": "The drive battery is empty or not connected.",
+            "part": "Battery",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "acting"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "drive_mode_failed": {
+    "arm": {
+      "allowed": false,
+      "reason": "Drive mode: The rover could not select its drive mode. Press Activate in the Control Center. If this stays, switch the rover off, wait 10 seconds and switch it on again."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 4,
+        "navStateLabel": "AUTO_LOITER"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeDetail": "attempt 11, no effect, retrying every 10 s, PX4 answered: denied",
+        "driveModeState": "failed",
+        "items": [
+          {
+            "action": "Press Activate in the Control Center. If this stays, switch the rover off, wait 10 seconds and switch it on again.",
+            "code": "DRIVE_MODE",
+            "message": "The rover could not select its drive mode.",
+            "part": "Drive mode",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "drive_mode_not_reported": {
+    "arm": {
+      "allowed": false,
+      "reason": "Drive mode: The rover is not in its drive mode. Press Activate in the Control Center. If this stays, switch the rover off, wait 10 seconds and switch it on again."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 4,
+        "navStateLabel": "AUTO_LOITER"
+      },
+      "readiness": {
+        "items": [
+          {
+            "action": "Press Activate in the Control Center. If this stays, switch the rover off, wait 10 seconds and switch it on again.",
+            "code": "DRIVE_MODE",
+            "message": "The rover is not in its drive mode.",
+            "part": "Drive mode",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "drive_mode_off": {
+    "arm": {
+      "allowed": false,
+      "reason": "Drive mode: This rover does not select its drive mode by itself. Press Activate in the Control Center."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 4,
+        "navStateLabel": "AUTO_LOITER"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "off",
+        "items": [
+          {
+            "action": "Press Activate in the Control Center.",
+            "code": "DRIVE_MODE",
+            "message": "This rover does not select its drive mode by itself.",
+            "part": "Drive mode",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "drive_mode_operator": {
+    "arm": {
+      "allowed": false,
+      "reason": "Drive mode: The flight controller is set to driving with the remote control sticks. Put the mode switch of the remote control in the middle position."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navStateLabel": "MANUAL",
+        "rcConnected": true
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "operator",
+        "items": [
+          {
+            "action": "Put the mode switch of the remote control in the middle position.",
+            "code": "DRIVE_MODE",
+            "message": "The flight controller is set to driving with the remote control sticks.",
+            "part": "Drive mode",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "drive_mode_rc": {
+    "arm": {
+      "allowed": false,
+      "reason": "Drive mode: The rover is on hold and leaves the choice of mode to the remote control. Put the mode switch of the remote control in the middle position. If it is already there, move it away and back."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 4,
+        "navStateLabel": "AUTO_LOITER",
+        "rcConnected": true
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "rc",
+        "items": [
+          {
+            "action": "Put the mode switch of the remote control in the middle position. If it is already there, move it away and back.",
+            "code": "DRIVE_MODE",
+            "message": "The rover is on hold and leaves the choice of mode to the remote control.",
+            "part": "Drive mode",
+            "severity": "blocker"
+          }
+        ],
+        "state": "CHECK",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "drive_mode_selecting": {
+    "arm": {
+      "allowed": false,
+      "reason": "Drive mode: The rover is selecting its drive mode. No action is needed. This takes a few seconds."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 4,
+        "navStateLabel": "AUTO_LOITER"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeDetail": "attempt 2",
+        "driveModeState": "selecting",
+        "items": [
+          {
+            "action": "No action is needed. This takes a few seconds.",
+            "code": "DRIVE_MODE",
+            "healing": true,
+            "message": "The rover is selecting its drive mode.",
+            "part": "Drive mode",
+            "severity": "blocker"
+          }
+        ],
+        "state": "RECOVERING",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "empty_readiness": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {},
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "legacy_armed": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "armed": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "legacy_checks_failing": {
+    "arm": {
+      "allowed": false,
+      "reason": "PX4 preflight checks failed \u2014 cannot arm"
+    },
+    "health": {
+      "cameras": [
+        {
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "legacy_hold": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 4,
+        "navStateLabel": "AUTO_LOITER"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "legacy_ready": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "ready": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "ready_bench": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 0.25,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryVoltageV": 0.25,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "benchMode": true,
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "action": "Connect a charged battery.",
+            "code": "BATTERY",
+            "message": "The drive battery is empty or not connected.",
+            "part": "Battery",
+            "severity": "warning"
+          },
+          {
+            "action": "Switch on a light or move the rover into the light.",
+            "code": "TOO_DARK",
+            "message": "It is too dark for the cameras.",
+            "part": "Lighting",
+            "severity": "warning"
+          }
+        ],
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "ready_still_starting": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "action": "No action is needed. Starting takes a few minutes after power-on.",
+            "code": "NAVIGATION",
+            "message": "Navigation is still starting.",
+            "part": "Navigation",
+            "severity": "starting"
+          }
+        ],
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "ready_with_warning": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "action": "Wait a few minutes. If this stays, switch the rover off, wait 10 seconds and switch it on again.",
+            "code": "NAVIGATION",
+            "message": "The rover cannot drive to a goal by itself.",
+            "part": "Navigation",
+            "severity": "warning"
+          }
+        ],
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "recovering": {
+    "arm": {
+      "allowed": false,
+      "reason": "Depth camera: The rover is restarting the depth camera. No action is needed. Wait until it is ready."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": -1.0,
+          "cameraId": "d435i",
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "action": "No action is needed. Wait until it is ready.",
+            "code": "RECOVERING_DEPTH_CAMERA",
+            "healing": true,
+            "message": "The rover is restarting the depth camera.",
+            "part": "Depth camera",
+            "severity": "blocker"
+          },
+          {
+            "action": "The map needs both cameras. It starts by itself when they work.",
+            "code": "MAP",
+            "message": "The rover has no position on its map.",
+            "part": "Map",
+            "severity": "warning"
+          },
+          {
+            "action": "Navigation needs the map. It starts by itself when the map works.",
+            "code": "NAVIGATION",
+            "message": "The rover cannot drive to a goal by itself.",
+            "part": "Navigation",
+            "severity": "warning"
+          }
+        ],
+        "state": "RECOVERING",
+        "supervisorState": "acting"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  },
+  "starting": {
+    "arm": {
+      "allowed": false,
+      "reason": "The rover is still starting up (Drive mode, Flight controller, Depth camera, Map, Navigation). Wait until it reports ready."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": -1.0,
+          "cameraId": "d435i",
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "goalStatusLabel": "IDLE"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 4,
+        "navStateLabel": "AUTO_LOITER"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeDetail": "attempt 1",
+        "driveModeState": "selecting",
+        "items": [
+          {
+            "action": "No action is needed. Starting takes a few minutes after power-on.",
+            "code": "DRIVE_MODE",
+            "message": "The drive mode is not selected yet.",
+            "part": "Drive mode",
+            "severity": "starting"
+          },
+          {
+            "action": "No action is needed. Starting takes a few minutes after power-on.",
+            "code": "PX4_PREFLIGHT",
+            "message": "The flight controller is still running its start checks.",
+            "part": "Flight controller",
+            "severity": "starting"
+          },
+          {
+            "action": "No action is needed. Starting takes a few minutes after power-on.",
+            "code": "DEPTH_CAMERA",
+            "message": "The depth camera is still starting.",
+            "part": "Depth camera",
+            "severity": "starting"
+          },
+          {
+            "action": "No action is needed. Starting takes a few minutes after power-on.",
+            "code": "MAP",
+            "message": "The map is still starting.",
+            "part": "Map",
+            "severity": "starting"
+          },
+          {
+            "action": "No action is needed. Starting takes a few minutes after power-on.",
+            "code": "NAVIGATION",
+            "message": "Navigation is still starting.",
+            "part": "Navigation",
+            "severity": "starting"
+          }
+        ],
+        "state": "STARTING",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    }
+  }
+}
