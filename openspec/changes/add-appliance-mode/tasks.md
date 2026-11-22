@@ -41,7 +41,7 @@ Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
 
 - [x] 6.1 `Dockerfile.prebuilt` and the rover compose override.
 - [x] 6.2 `install_rover_control_center.sh` with the mirror bridge and a dry-run.
-- [ ] 6.3 `install_rover_hotspot.sh` with a trial that undoes itself.
+- [ ] 6.3 `install_rover_hotspot.sh` with a trial that undoes itself. Tried on the rover 2026-11-22: the trial failed safely (removed itself, station untouched); the kernel refused to bring ap0 up (EBUSY), see below.
 
 ## 7. Verification
 
@@ -85,3 +85,10 @@ Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
 - A shell command that never finishes (listener -n 50 on a silent topic) was
   followed by PX4 going silent on XRCE and USB MAVLink (likely cause, not
   proven). Only use commands that finish on the Cube.
+- Rover Wi-Fi network: the Intel 8265 (iwlwifi, firmware 36.77d01142.0,
+  kernel 5.10.120-tegra) advertises one station plus one access point on two
+  channels, but refused to bring the access point interface up next to the
+  connected station ("Could not set interface ap0 flags (UP): Device or
+  resource busy", no kernel message). Options: the rover's own network only
+  when no known network is in range (access point on wlan0, no concurrency
+  needed), or a USB Wi-Fi adapter for the rover's network.
