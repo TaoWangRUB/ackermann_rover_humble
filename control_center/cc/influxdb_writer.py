@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 from cc.event_bus import EventBus
+from cc.network import get_network
 from cc.readiness import get_readiness
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,14 @@ class InfluxDBWriter:
             if readiness is not None:
                 p.field("readiness_state", readiness.state)
                 p.field("ready_to_arm", readiness.ready_to_arm)
+
+            # The network the rover is on (home, rover, switching, none) and
+            # the devices joined to its own network. Only from a rover that
+            # reports its network; older software sends nothing.
+            network = get_network(data)
+            if network is not None:
+                p.field("network_active", network.active)
+                p.field("network_clients", network.clients)
 
             self._write_api.write(bucket=self._bucket, record=p)
         except Exception:

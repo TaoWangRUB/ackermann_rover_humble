@@ -25,7 +25,7 @@
 #
 # Security: the page can arm and drive the rover and has no login. It listens
 # on localhost, the tailnet address and the rover's own Wi-Fi address
-# (10.43.0.1, scripts/install_rover_hotspot.sh), never on an address of a
+# (10.43.0.1, scripts/install_rover_network.sh), never on an address of a
 # network the rover merely joined. The broker and InfluxDB listen on localhost
 # only. The mirror bridge connects out; it opens no port on the rover.
 #
@@ -66,7 +66,7 @@ IMAGE="rover-control-center:prebuilt"
 UPSTREAM_IMAGES=(eclipse-mosquitto:2 influxdb:2)
 LOCAL_BROKER="127.0.0.1"
 BROKER_PORT=1883
-AP_ADDRESS="10.43.0.1"                    # the rover's own Wi-Fi network (install_rover_hotspot.sh)
+AP_ADDRESS="10.43.0.1"                    # the rover's own Wi-Fi network (install_rover_network.sh)
 DEFAULT_RETENTION="14d"
 ROVER_UNITS=(rover-monitor.service rover-px4-hw-monitor.service)   # read ROVER_BROKER_HOST
 
@@ -87,7 +87,7 @@ OUT_TOPICS=("rover/health/# 0" "rover/alerts 1" "rover/cmd/ack 1")
 IN_TOPICS=("rover/cmd/goal 2" "rover/cmd/arm 2" "rover/cmd/disarm 2"
            "rover/cmd/mode 2" "rover/cmd/estop 2" "rover/cmd/cancel_goal 2"
            "rover/cmd/drive 0" "rover/cmd/record 2" "rover/cmd/register_mode 2"
-           "rover/cmd/unregister_mode 2" "rover/cmd/ekf_origin 2")
+           "rover/cmd/unregister_mode 2" "rover/cmd/ekf_origin 2" "rover/cmd/network 2")
 
 ACTION="install"
 START_NOW=false

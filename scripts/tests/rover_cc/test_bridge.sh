@@ -3,7 +3,9 @@
 # two scratch brokers (eclipse-mosquitto:2, host network) on 127.0.0.1:1885
 # ("rover", with the generated configuration) and 127.0.0.1:1886 ("home", a
 # plain broker). Proves that telemetry and ACKs go out, every command topic
-# comes in, nothing goes the other way, and nothing echoes back.
+# comes in, nothing goes the other way, and nothing echoes back. Before that,
+# checks that every command topic the Control Center publishes
+# (control_center/cc/cmd_gateway.py) is one the bridge takes in.
 #
 # Runs on a development machine with Docker; touches nothing else (the
 # installer runs with ROVER_CC_ROOT, a temporary directory). The only change
@@ -32,6 +34,24 @@ array_topics() {
 mapfile -t OUT_TOPICS < <(array_topics OUT_TOPICS)
 mapfile -t IN_TOPICS < <(array_topics IN_TOPICS)
 (( ${#OUT_TOPICS[@]} > 0 && ${#IN_TOPICS[@]} > 0 )) || { echo "could not read the topic lists from ${INSTALLER}"; exit 1; }
+
+# A command topic the Control Center publishes but the bridge does not take in
+# is a command a Control Center at home cannot send, and the traffic checks
+# below would not notice: they test the installer's list against itself.
+GATEWAY="${REPO_DIR}/control_center/cc/cmd_gateway.py"
+mapfile -t CC_TOPICS < <(awk '/^TOPIC_MAP = \{/ { on = 1; next } on && /^\}/ { exit } on' "${GATEWAY}" \
+    | grep -o '"rover/cmd/[^"]*"' | tr -d '"')
+(( ${#CC_TOPICS[@]} > 0 )) || { echo "could not read TOPIC_MAP from ${GATEWAY}"; exit 1; }
+missing=()
+for topic in "${CC_TOPICS[@]}"; do
+    [[ " ${IN_TOPICS[*]} " == *" ${topic} "* ]] || missing+=("${topic}")
+done
+if (( ${#missing[@]} > 0 )); then
+    echo "FAIL: the Control Center publishes ${missing[*]}, which the bridge does not take in (IN_TOPICS in ${INSTALLER})"
+    exit 1
+fi
+echo "Every command topic the Control Center publishes (${#CC_TOPICS[@]}, cmd_gateway.py) is in the bridge's in list."
+
 # A concrete topic for a pattern (rover/health/# -> two real ones).
 concrete() { if [[ "$1" == */# ]]; then echo "${1%#}overall ${1%#}px4_hw"; else echo "$1"; fi; }
 

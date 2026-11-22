@@ -1,4 +1,4 @@
-"""InfluxDB writer: the fields added with the readiness verdict."""
+"""InfluxDB writer: the fields added with the readiness verdict and the rover network."""
 import asyncio
 
 from cc.event_bus import EventBus
@@ -60,6 +60,23 @@ def test_older_rover_software_writes_the_fields_it_always_did():
     assert "readiness_state" not in lines[TELEMETRY]
     assert "ready_to_arm" not in lines[TELEMETRY]
     assert "cam_brightness" not in lines[DEPTH]
+    assert "network_" not in lines[TELEMETRY]
     assert "px4_connected=true" in lines[TELEMETRY]
     assert 'overall_health="OK"' in lines[TELEMETRY]
     assert "cam_stream_fps=30" in lines[DEPTH]
+
+
+def test_network_state_and_joined_devices_are_written():
+    line = written(samples.network_rover())[TELEMETRY]
+    assert 'network_active="rover"' in line
+    assert "network_clients=1i" in line
+
+    # No device joined is a value too, as long as the rover reports its network.
+    line = written(samples.network_home())[TELEMETRY]
+    assert 'network_active="home"' in line
+    assert "network_clients=0i" in line
+
+
+def test_no_network_fields_while_the_rover_reports_no_network():
+    for health in (samples.ready(), samples.network_empty()):
+        assert "network_" not in written(health)[TELEMETRY]

@@ -128,10 +128,48 @@ def test_older_rover_software_sends_none_of_it():
     assert "readiness" not in health
     assert "rcConnected" not in health["px4"]
     assert all("brightness" not in cam for cam in health["cameras"])
+    assert "network" not in health
 
 
 def test_a_verdict_without_content_arrives_as_an_empty_object():
     assert page_json(samples.empty_readiness())["readiness"] == {}
+
+
+# ── Rover network (design D6) ────────────────────────────────────────
+
+
+def test_network_arrives_with_camel_case_keys():
+    assert page_json(samples.network_rover())["network"] == {
+        "mode": "rover",
+        "active": "rover",
+        "ssid": "rover",
+        "address": "10.43.0.1",
+        "clients": 1,
+        "detail": "The rover offers its own network.",
+        "lastResult": "ok",
+    }
+    switching = page_json(samples.network_switching())["network"]
+    assert switching["revertInS"] == 85
+    assert page_json(samples.network_reverted())["network"]["lastResult"] == "reverted"
+
+
+def test_network_fields_that_are_empty_or_zero_are_left_out():
+    # No device joined (0), no countdown (0), no detail and no last result ("").
+    assert page_json(samples.network_home())["network"] == {
+        "mode": "auto", "active": "home", "ssid": "HomeNet", "address": "192.168.0.42",
+    }
+    assert page_json(samples.network_switching())["network"] == {
+        "mode": "home", "active": "switching", "detail": "Joining the home Wi-Fi.", "revertInS": 85,
+    }
+
+
+def test_a_rover_without_the_network_service_sends_no_network():
+    # The rover leaves the field out while its network state is missing or stale.
+    assert "network" not in page_json(samples.ready())
+
+
+def test_a_network_state_without_content_arrives_as_an_empty_object():
+    assert page_json(samples.network_empty())["network"] == {}
 
 
 def test_px4_state_and_verdict_come_from_the_same_message():

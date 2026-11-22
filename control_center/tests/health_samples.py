@@ -5,11 +5,15 @@ readiness items follow rover_monitor (src/rover_monitor/src/readiness.cpp),
 but they are examples: the Control Center shows whatever text the rover sends
 and depends only on the fields.
 
-The same samples, as the JSON the page receives together with the arm gate's
-answer, are stored in fixtures/health_samples.json and read by the page's
-tests (ui/test/readiness.test.js), so the backend and the page are tested
-against one set of messages. After changing a sample, the gate or the proto,
-write the file again (from control_center/):
+The network samples (design D6) follow the state file of rover-network.service
+in the same way: the detail texts are examples.
+
+The same samples, as the JSON the page receives together with the gate's
+answers to Arm and to a change of the Wi-Fi mode, are stored in
+fixtures/health_samples.json and read by the page's tests
+(ui/test/readiness.test.js, ui/test/network.test.js), so the backend and the
+page are tested against one set of messages. After changing a sample, the gate
+or the proto, write the file again (from control_center/):
 
     python -m tests.health_samples > tests/fixtures/health_samples.json
 """
@@ -340,6 +344,77 @@ def armed_in_manual() -> pb.RoverHealth:
     return health
 
 
+# ── Rover network (design D6) ────────────────────────────────────────
+# The rover without these (every sample above) reports no network: older
+# software, or no network service on the rover.
+
+HOME_SSID = "HomeNet"
+HOME_ADDRESS = "192.168.0.42"
+ROVER_SSID = "rover"
+ROVER_ADDRESS = "10.43.0.1"
+
+
+def _network(health: pb.RoverHealth, mode: str, active: str, ssid: str = "", address: str = "",
+             clients: int = 0, detail: str = "", revert_in_s: int = 0,
+             last_result: str = "") -> pb.RoverHealth:
+    network = health.network
+    network.mode = mode
+    network.active = active
+    network.ssid = ssid
+    network.address = address
+    network.clients = clients
+    network.detail = detail
+    network.revert_in_s = revert_in_s
+    network.last_result = last_result
+    return health
+
+
+def network_home() -> pb.RoverHealth:
+    """Automatic, on the home Wi-Fi: nothing to report beyond the network itself."""
+    return _network(ready(), "auto", "home", HOME_SSID, HOME_ADDRESS)
+
+
+def network_rover() -> pb.RoverHealth:
+    """The operator chose the rover's own network, and one device joined it."""
+    return _network(ready(), "rover", "rover", ROVER_SSID, ROVER_ADDRESS, clients=1,
+                    detail="The rover offers its own network.", last_result="ok")
+
+
+def network_waiting_for_device() -> pb.RoverHealth:
+    """Just changed to the rover's own network: it goes back unless a device joins."""
+    return _network(ready(), "rover", "rover", ROVER_SSID, ROVER_ADDRESS, revert_in_s=170,
+                    detail="Waiting for a device to join.")
+
+
+def network_switching() -> pb.RoverHealth:
+    """Leaving the rover's own network for the home Wi-Fi."""
+    return _network(ready(), "home", "switching", detail="Joining the home Wi-Fi.", revert_in_s=85)
+
+
+def network_reverted() -> pb.RoverHealth:
+    """No device joined the rover's own network in time: back on the home Wi-Fi."""
+    return _network(ready(), "auto", "home", HOME_SSID, HOME_ADDRESS, last_result="reverted",
+                    detail="No device joined the rover network within 3 minutes. "
+                           "Back on the home Wi-Fi.")
+
+
+def network_none() -> pb.RoverHealth:
+    """Home Wi-Fi only, and the home Wi-Fi is out of range."""
+    return _network(ready(), "home", "none", detail="The home Wi-Fi is not in range.",
+                    last_result="ok")
+
+
+def network_armed() -> pb.RoverHealth:
+    return _network(armed_with_warning(), "auto", "home", HOME_SSID, HOME_ADDRESS)
+
+
+def network_empty() -> pb.RoverHealth:
+    """The network field is there, but nothing is in it: no network state."""
+    health = ready()
+    health.network.SetInParent()
+    return health
+
+
 SAMPLES: dict[str, Callable[[], pb.RoverHealth]] = {
     sample.__name__: sample for sample in (
         legacy_ready, legacy_hold, legacy_checks_failing, legacy_armed, empty_readiness,
@@ -348,29 +423,44 @@ SAMPLES: dict[str, Callable[[], pb.RoverHealth]] = {
         recovering, check_with_recovery, armed_with_warning,
         drive_mode_selecting, drive_mode_rc, drive_mode_operator,
         drive_mode_failed, drive_mode_off, drive_mode_not_reported, armed_in_manual,
+        network_home, network_rover, network_waiting_for_device, network_switching,
+        network_reverted, network_none, network_armed, network_empty,
     )
 }
 
 
-def arm_gate_answer(health: pb.RoverHealth) -> tuple[bool, str]:
-    """The backend's answer to Arm for a rover that just sent `health`."""
+def gate_answer(health: pb.RoverHealth, cmd_type: str,
+                params: dict | None = None) -> tuple[bool, str]:
+    """The backend gate's answer to a command for a rover that just sent `health`."""
     async def run() -> tuple[bool, str]:
         bus = EventBus()
         cache = TelemetryCache(bus, {})
         await bus.emit("evt.health", data=health)
-        return await SafetyGate(cache, {}).check("arm")
+        return await SafetyGate(cache, {}).check(cmd_type, params)
     return asyncio.run(run())
 
 
+def arm_gate_answer(health: pb.RoverHealth) -> tuple[bool, str]:
+    """The backend's answer to Arm for a rover that just sent `health`."""
+    return gate_answer(health, "arm")
+
+
+def network_gate_answer(health: pb.RoverHealth) -> tuple[bool, str]:
+    """The backend's answer to a change of the Wi-Fi mode (to the rover's own network)."""
+    return gate_answer(health, "set_network_mode", {"mode": "rover"})
+
+
 def as_page_fixture() -> dict[str, dict]:
-    """Every sample as the page receives it, with the arm gate's answer to it."""
+    """Every sample as the page receives it, with the gate's answers to it."""
     fixture = {}
     for name, build in SAMPLES.items():
         health = build()
         allowed, reason = arm_gate_answer(health)
+        network_allowed, network_reason = network_gate_answer(health)
         fixture[name] = {
             "health": MessageToDict(health),
             "arm": {"allowed": allowed, "reason": reason},
+            "set_network_mode": {"allowed": network_allowed, "reason": network_reason},
         }
     return fixture
 

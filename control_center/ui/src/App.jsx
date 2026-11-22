@@ -4,6 +4,7 @@ import React, {
 import {
   DEFAULT_MODE, buildReadinessView, cameraBrightness, getReadiness, isExternalMode, isTooDark,
 } from './readiness';
+import { buildNetworkView } from './network';
 
 const WS_PROTO = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 const WS_BASE = `${WS_PROTO}//${window.location.host}`;
@@ -614,6 +615,84 @@ function ComputerCard({ jetson, hwMode, stale }) {
   );
 }
 
+// ── Network ──────────────────────────────────────────────────────────
+// What the card shows is worked out in network.js (buildNetworkView).
+
+function NetworkCard({ view, stale }) {
+  const { send, notify } = useCommands();
+  // The mode whose confirm step is open.
+  const [pending, setPending] = useState(null);
+
+  // A confirm step left open must not outlast what allowed it (the rover got
+  // armed, or telemetry stopped).
+  useEffect(() => {
+    if (!view.canChoose) setPending(null);
+  }, [view.canChoose]);
+
+  const open = view.canChoose ? view.choices.find((choice) => choice.mode === pending && !choice.current) : null;
+
+  const change = async (choice) => {
+    setPending(null);
+    if (await send('set_network_mode', { mode: choice.mode })) {
+      // The page can stop updating any moment now: where to reconnect stays on screen.
+      notify(`Wi-Fi change sent: ${choice.label}. ${choice.confirm.text}`,
+        choice.confirm.interrupts ? 'warn' : 'ok', choice.confirm.interrupts);
+    }
+  };
+
+  return (
+    <Card title="Network" tag={view.tag} tagTone={view.tagTone} stale={stale}>
+      <div className="net-state">
+        <span className={`dot tone-${view.state.tone}`} />
+        <span>{view.state.text}</span>
+      </div>
+      <div className="kv">
+        <Row label="Mode" value={view.modeLabel} />
+      </div>
+      {view.detail && <p className="note">{view.detail}</p>}
+      {view.countdown && <p className="net-flag tone-warn">{view.countdown}</p>}
+      {view.lastResult && <p className={`net-flag tone-${view.lastResult.tone}`}>{view.lastResult.text}</p>}
+      <ul className="modes">
+        {view.choices.map((choice) => (
+          <li key={choice.mode} className={`mode ${choice.current ? 'is-current' : ''}`}>
+            <span className="mode-name">{choice.label}</span>
+            {choice.current ? (
+              <span className="tag tone-accent">CURRENT</span>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!view.canChoose}
+                aria-expanded={open?.mode === choice.mode}
+                onClick={() => setPending(choice.mode)}
+              >
+                Choose
+              </button>
+            )}
+            <span className="mode-desc">{choice.text}</span>
+            {open?.mode === choice.mode && (
+              <div className={`net-confirm tone-${choice.confirm.interrupts ? 'warn' : 'accent'}`}>
+                <p>{choice.confirm.text}</p>
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className={choice.confirm.interrupts ? 'btn btn-warn' : 'btn btn-primary'}
+                    onClick={() => change(choice)}
+                  >
+                    Change to {choice.label}
+                  </button>
+                  <button type="button" className="btn" onClick={() => setPending(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {view.disabledReason && <p className="note">{view.disabledReason}</p>}
+    </Card>
+  );
+}
+
 // ── Operation cards ──────────────────────────────────────────────────
 
 function ModesCard({ px4, extMode }) {
@@ -997,6 +1076,8 @@ export default function App() {
   // Telemetry cards show the last values received when the link is down.
   const stale = !link.live && health != null;
   const readinessView = buildReadinessView({ health, link });
+  // null for a rover that does not report its network: no card.
+  const networkView = buildNetworkView({ health, link });
 
   return (
     <CommandContext.Provider value={{ send, notify }}>
@@ -1004,7 +1085,12 @@ export default function App() {
       <main className="page">
         <ReadinessCard view={readinessView} />
         <div className="grid">
-          <AlertsCard alerts={health?.activeAlerts} stale={stale} />
+          {/* The alerts card is short and its row is as tall as the cameras card,
+              so the network card fits below it without moving any other card. */}
+          <div className="stack">
+            <AlertsCard alerts={health?.activeAlerts} stale={stale} />
+            {networkView && <NetworkCard view={networkView} stale={stale} />}
+          </div>
           <VehicleCard px4={px4} hwMode={hwMode.px4} stale={stale} showRemote={!!getReadiness(health)} />
           <CamerasCard health={health} hwMode={hwMode.camera} stale={stale} />
           <ComputerCard jetson={health?.jetson} hwMode={hwMode.jetson} stale={stale} />

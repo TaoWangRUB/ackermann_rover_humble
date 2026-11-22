@@ -2,6 +2,7 @@
 import logging
 from typing import Any
 
+from cc.network import NETWORK_MODES
 from cc.readiness import arm_allowed, arm_refusal, get_readiness
 from cc.telemetry_cache import TelemetryCache
 
@@ -44,6 +45,8 @@ class SafetyGate:
             return await self._check_set_mode(health_data, health_stale)
         elif cmd_type == "set_ekf_origin":
             return await self._check_set_ekf_origin(health_data, health_stale)
+        elif cmd_type == "set_network_mode":
+            return await self._check_set_network_mode(params, health_data, health_stale)
 
         return False, f"Unknown command type: {cmd_type}"
 
@@ -101,6 +104,22 @@ class SafetyGate:
             return False, "Armed — disarm before changing the EKF origin"
 
         return True, "EKF origin preconditions met"
+
+    async def _check_set_network_mode(self, params: Any, health: Any,
+                                      stale: bool) -> tuple[bool, str]:
+        mode = params.get("mode") if isinstance(params, dict) else None
+        if mode not in NETWORK_MODES:
+            return False, f"Network mode must be auto, rover or home, got {mode!r}"
+
+        if stale or health is None:
+            return False, "Telemetry stale — cannot change the Wi-Fi"
+        # Every change of network cuts the connection to the rover for a while,
+        # E-STOP and Disarm included. The rover refuses it while armed as well.
+        if health.px4.armed:
+            return False, ("Disarm before changing the Wi-Fi: the page loses its "
+                           "connection while the rover switches.")
+
+        return True, "Network mode preconditions met"
 
     async def _check_drive(self, health: Any, stale: bool) -> tuple[bool, str]:
         px4, px4_stale = await self._cache.get_effective_px4()

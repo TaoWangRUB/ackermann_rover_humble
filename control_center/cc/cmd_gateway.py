@@ -28,6 +28,7 @@ CMD_TYPE_MAP = {
     "register_mode": 10,    # CMD_REGISTER_MODE
     "unregister_mode": 11,  # CMD_UNREGISTER_MODE
     "set_ekf_origin": 12,   # CMD_SET_EKF_ORIGIN
+    "set_network_mode": 13,  # CMD_SET_NETWORK_MODE
 }
 
 TOPIC_MAP = {
@@ -42,6 +43,9 @@ TOPIC_MAP = {
     "register_mode": "rover/cmd/register_mode",
     "unregister_mode": "rover/cmd/unregister_mode",
     "set_ekf_origin": "rover/cmd/ekf_origin",
+    # Config copies written before cmd_gateway.topics.network existed (the
+    # TX1's, the rover's generated one) rely on this default.
+    "set_network_mode": "rover/cmd/network",
 }
 
 
@@ -92,6 +96,8 @@ class CommandGateway:
             "unregister_mode": "unregister_mode",
             "ekf_origin": "set_ekf_origin",
             "set_ekf_origin": "set_ekf_origin",
+            "network": "set_network_mode",
+            "set_network_mode": "set_network_mode",
         }
 
         for key, value in configured_topics.items():
@@ -153,6 +159,9 @@ class CommandGateway:
             cmd.set_ekf_origin.latitude_deg = lat
             cmd.set_ekf_origin.longitude_deg = lon
             cmd.set_ekf_origin.altitude_m = alt
+        elif cmd_type == "set_network_mode":
+            # The safety gate let only auto, rover or home through.
+            cmd.set_network_mode.mode = str(params.get("mode", ""))
 
         # Serialize and publish
         payload = cmd.SerializeToString()
