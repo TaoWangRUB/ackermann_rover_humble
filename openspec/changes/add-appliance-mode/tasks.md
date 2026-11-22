@@ -60,6 +60,8 @@ Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
 - [x] 7.4 Control Center on the TX1 updated; page checked with screenshots.
 - [x] 7.5 Rover-hosted Control Center tried on the rover (install, switch, both pages live, commands answered). The rover's own Wi-Fi network is not tried yet (needs a name and password).
 
+- [x] 7.6 Whole-system power cycle (2026-11-22 22:20, rover switched off and on, TX1 rebooted): every unit came up by itself; RoverManual registered in External Mode 1 again and was selected on the first try about 2 min after power-on; Nav2 active about 6 min 15 s after power-on (later than 15 Nov because SLAM and Nav2 wait for odometry and a map); D435i 11.8/13.2 Hz to a subscriber, T265 188/27 Hz, /scan 13 Hz, SLAM 0 errors; verdict CHECK with only Battery and Lighting; supervisor no action; network service stayed on PangMi; rover-hosted Control Center and mirror back; TX1 back on its cable about 1 min after its reboot.
+
 ## 8. Wrap-up
 
 - [ ] 8.1 Spec deltas under `specs/`, `openspec validate`.
