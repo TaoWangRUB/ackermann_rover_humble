@@ -35,7 +35,8 @@ struct ModeAnnounceHandle
 // cache.
 template<typename ModeT>
 ModeAnnounceHandle
-announce_mode(const std::shared_ptr<rclcpp::Node> & node,
+announce_mode(
+  const std::shared_ptr<rclcpp::Node> & node,
   const std::string & mode_name,
   ModeT & mode)
 {
@@ -54,7 +55,7 @@ announce_mode(const std::shared_ptr<rclcpp::Node> & node,
   // discovery races.
   auto timer = node->create_wall_timer(
     std::chrono::seconds(5),
-    [pub, msg]() { pub->publish(msg); });
+    [pub, msg]() {pub->publish(msg);});
 
   return {pub, timer};
 }
