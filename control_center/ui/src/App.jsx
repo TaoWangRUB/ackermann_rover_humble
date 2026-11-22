@@ -938,8 +938,9 @@ function RecordingCard({ diskFreeGb }) {
         <Row label="Rover disk free" value={num(diskFreeGb)} unit="GB" tone={(diskFreeGb ?? 0) < 5 ? 'warn' : 'idle'} />
       </div>
       <p className="note">
-        Each start opens a new bag segment on the rover; stop finalizes it. Needs the
-        recorder window of the rover session. Camera bags grow by roughly 1.4 GB per minute.
+        Each start opens a new bag segment on the rover; stop finalizes it. The rover's
+        recorder starts by itself with the rover. Camera bags grow by about 0.5 GB per
+        minute (measured on the rover).
       </p>
     </Card>
   );
