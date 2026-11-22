@@ -79,6 +79,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": false,
+      "reason": "Disarm before changing the Wi-Fi: the page loses its connection while the rover switches."
     }
   },
   "armed_with_warning": {
@@ -161,6 +165,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": false,
+      "reason": "Disarm before changing the Wi-Fi: the page loses its connection while the rover switches."
     }
   },
   "check_battery_dark": {
@@ -248,6 +256,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "check_px4_link": {
@@ -327,6 +339,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "check_px4_preflight": {
@@ -406,6 +422,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "check_with_recovery": {
@@ -503,6 +523,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "drive_mode_failed": {
@@ -585,6 +609,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "drive_mode_not_reported": {
@@ -664,6 +692,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "drive_mode_off": {
@@ -745,6 +777,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "drive_mode_operator": {
@@ -826,6 +862,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "drive_mode_rc": {
@@ -908,6 +948,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "drive_mode_selecting": {
@@ -991,6 +1035,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "empty_readiness": {
@@ -1056,6 +1104,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "legacy_armed": {
@@ -1121,6 +1173,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": false,
+      "reason": "Disarm before changing the Wi-Fi: the page loses its connection while the rover switches."
     }
   },
   "legacy_checks_failing": {
@@ -1184,6 +1240,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "legacy_hold": {
@@ -1248,6 +1308,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "legacy_ready": {
@@ -1312,6 +1376,685 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
+    }
+  },
+  "network_armed": {
+    "arm": {
+      "allowed": false,
+      "reason": "The rover is already armed."
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "goalStatusLabel": "IDLE"
+      },
+      "network": {
+        "active": "home",
+        "address": "192.168.0.42",
+        "mode": "auto",
+        "ssid": "HomeNet"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "armed": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1",
+        "rcConnected": true
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "items": [
+          {
+            "action": "Wait a few minutes. If this stays, switch the rover off, wait 10 seconds and switch it on again.",
+            "code": "NAVIGATION",
+            "message": "The rover cannot drive to a goal by itself.",
+            "part": "Navigation",
+            "severity": "warning"
+          }
+        ],
+        "state": "ARMED",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": false,
+      "reason": "Disarm before changing the Wi-Fi: the page loses its connection while the rover switches."
+    }
+  },
+  "network_empty": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "network": {},
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
+    }
+  },
+  "network_home": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "network": {
+        "active": "home",
+        "address": "192.168.0.42",
+        "mode": "auto",
+        "ssid": "HomeNet"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
+    }
+  },
+  "network_none": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "network": {
+        "active": "none",
+        "detail": "The home Wi-Fi is not in range.",
+        "lastResult": "ok",
+        "mode": "home"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
+    }
+  },
+  "network_reverted": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "network": {
+        "active": "home",
+        "address": "192.168.0.42",
+        "detail": "No device joined the rover network within 3 minutes. Back on the home Wi-Fi.",
+        "lastResult": "reverted",
+        "mode": "auto",
+        "ssid": "HomeNet"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
+    }
+  },
+  "network_rover": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "network": {
+        "active": "rover",
+        "address": "10.43.0.1",
+        "clients": 1,
+        "detail": "The rover offers its own network.",
+        "lastResult": "ok",
+        "mode": "rover",
+        "ssid": "rover"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
+    }
+  },
+  "network_switching": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "network": {
+        "active": "switching",
+        "detail": "Joining the home Wi-Fi.",
+        "mode": "home",
+        "revertInS": 85
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
+    }
+  },
+  "network_waiting_for_device": {
+    "arm": {
+      "allowed": true,
+      "reason": "Arm preconditions met"
+    },
+    "health": {
+      "cameras": [
+        {
+          "brightness": 26.0,
+          "cameraId": "d435i",
+          "connected": true,
+          "depthFps": 30.0,
+          "depthQualitySampled": 0.75,
+          "frameDeltaMs": 33.0,
+          "imuActive": true,
+          "streamAvailable": true,
+          "streamFps": 30.0
+        },
+        {
+          "brightness": -1.0,
+          "cameraId": "t265",
+          "connected": true,
+          "imuActive": true,
+          "odomActive": true
+        }
+      ],
+      "jetson": {
+        "cpuUsagePct": [
+          25.0,
+          30.0,
+          20.0,
+          35.0,
+          40.0,
+          22.0
+        ],
+        "diskFreeGb": 80.5,
+        "gpuUsagePct": 10.0,
+        "ramTotalMb": 7772,
+        "ramUsedMb": 4200,
+        "tempCpuC": 45.5,
+        "uptimeS": 900
+      },
+      "nav2": {
+        "available": true,
+        "goalStatusLabel": "IDLE"
+      },
+      "network": {
+        "active": "rover",
+        "address": "10.43.0.1",
+        "detail": "Waiting for a device to join.",
+        "mode": "rover",
+        "revertInS": 170,
+        "ssid": "rover"
+      },
+      "overallHealth": "OK",
+      "px4": {
+        "armable": true,
+        "batteryCurrentA": 0.5,
+        "batteryRemainingPct": 80.0,
+        "batteryVoltageV": 11.5,
+        "connected": true,
+        "ekfOriginAltM": 100.0,
+        "ekfOriginLatDeg": 51.4934,
+        "ekfOriginLonDeg": 7.412,
+        "ekfOriginSet": true,
+        "heartbeatAgeMs": 120,
+        "navState": 23,
+        "navStateLabel": "EXTERNAL1"
+      },
+      "readiness": {
+        "driveMode": "RoverManual",
+        "driveModeState": "active",
+        "readyToArm": true,
+        "state": "READY",
+        "supervisorState": "watching"
+      },
+      "seq": 7,
+      "slamLatencyMs": 40.0,
+      "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "ready": {
@@ -1385,6 +2128,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "ready_bench": {
@@ -1474,6 +2221,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "ready_still_starting": {
@@ -1555,6 +2306,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "ready_with_warning": {
@@ -1636,6 +2391,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "recovering": {
@@ -1727,6 +2486,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   },
   "starting": {
@@ -1831,6 +2594,10 @@
       "seq": 7,
       "slamLatencyMs": 40.0,
       "timestamp": "1795000000000"
+    },
+    "set_network_mode": {
+      "allowed": true,
+      "reason": "Network mode preconditions met"
     }
   }
 }

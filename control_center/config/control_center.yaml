@@ -58,6 +58,10 @@ cmd_gateway:
     estop: "rover/cmd/estop"
     cancel_goal: "rover/cmd/cancel_goal"
     ekf_origin: "rover/cmd/ekf_origin"
+    # Wi-Fi mode (Network card). Copies of this file made before this key
+    # existed (the TX1's, the rover's generated one) get the same topic from
+    # the default in cc/cmd_gateway.py.
+    network: "rover/cmd/network"
     ack: "rover/cmd/ack"
 
 notifier:

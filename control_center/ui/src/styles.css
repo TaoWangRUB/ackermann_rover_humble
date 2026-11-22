@@ -152,6 +152,8 @@ h1, h2, h3, p { margin: 0; }
 .page { max-width: 1440px; margin: 0 auto; padding: 18px 20px 48px; display: grid; gap: 16px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 16px; align-items: start; }
 .grid > .wide { grid-column: 1 / -1; }
+/* Cards on top of each other in one grid cell. */
+.stack { display: grid; gap: 16px; align-content: start; min-width: 0; }
 
 .card {
   background: var(--panel);
@@ -328,6 +330,21 @@ h1, h2, h3, p { margin: 0; }
 .mode-name { font-weight: 600; }
 .mode-desc { grid-column: 1 / -1; font-size: 12px; color: var(--muted); }
 .mode-manage { grid-column: 1 / -1; display: flex; gap: 8px; }
+.mode.is-current { border-color: var(--accent); }
+
+/* Network: the network the rover is on, the rover's notes, the confirm step. */
+.net-state { display: flex; align-items: flex-start; gap: 8px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+/* On the first line when the text wraps (line height 1.45 of 14px, dot 8px). */
+.net-state > .dot { margin-top: 6px; }
+.net-flag, .net-confirm {
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border-left: 3px solid var(--tone, var(--line));
+  background: var(--tone-soft);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.net-confirm { grid-column: 1 / -1; display: grid; gap: 8px; margin-top: 4px; padding: 8px 10px; }
 
 .log { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .log th { text-align: left; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 600; padding: 4px 10px 6px 0; border-bottom: 1px solid var(--line); }
