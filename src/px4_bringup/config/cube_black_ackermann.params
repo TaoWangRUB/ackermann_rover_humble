@@ -192,6 +192,20 @@
 1	1	RC_MAP_KILL_SW	7	6
 1	1	RC_MAP_OFFB_SW	0	6
 
+# RC sticks: throttle on the right stick's up/down axis (ch2), which springs
+# back to the middle. The Tango 2's left stick (ch3, the usual throttle) does
+# not spring back, and with this ESC (stop at mid PWM, CA_R_REV 1) its bottom
+# position is full reverse once armed in Manual (found 2026-11-15). Now
+# releasing the stick means stop, and arming happens with the throttle at
+# stop. Steering stays on the right stick's left/right axis (ch1, roll), so
+# Manual drives with the right stick alone. Pitch moves to ch3: the rover
+# modes do not use it, and every stick function stays mapped. ch2 calibration
+# from the QGC radio setup: min 983, trim 1497, max 2005, not reversed, so the
+# centred stick gives throttle 0 (user's choice, 2026-11-22).
+1	1	RC_MAP_THROTTLE	2	6
+1	1	RC_MAP_PITCH	3	6
+1	1	RC_MAP_ROLL	1	6
+
 # ── Speed Controller Tuning (defaults — tune on real HW) ────────────────────
 # These are PX4 firmware defaults for the rover; listed here for reference.
 # Uncomment and adjust after field testing.
