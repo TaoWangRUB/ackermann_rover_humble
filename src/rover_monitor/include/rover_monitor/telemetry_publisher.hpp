@@ -4,6 +4,7 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rover_monitor/msg/rover_health.hpp>
 #include <rover_monitor/msg/nav2_status.hpp>
+#include <rover_monitor/network_files.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
@@ -73,6 +74,7 @@ private:
   void handle_register_mode(const std::string & cmd_id, const std::string & payload);
   void handle_unregister_mode(const std::string & cmd_id, const std::string & payload);
   void handle_set_ekf_origin(const std::string & cmd_id, const std::string & payload);
+  void handle_set_network_mode(const std::string & cmd_id, const std::string & payload);
 
   // EKF global origin. The rover has no GPS, so PX4 has no global position
   // and cannot run Hold (its RC-loss failsafe then falls back to Land and
@@ -189,6 +191,26 @@ private:
   rclcpp::TimerBase::SharedPtr ekf_origin_timer_;
   std::vector<rclcpp::Subscription<px4_msgs::msg::VehicleCommandAck>::SharedPtr>
   vehicle_command_ack_subs_;
+
+  // Rover network (design D6 of add-appliance-mode). rover-network.service on
+  // the host owns the Wi-Fi; this node hands it the operator's choice (the
+  // request file), tells it every heartbeat whether the rover is armed (the
+  // vehicle file) and reports its state file to the Control Center. The file
+  // formats are in network_files.hpp. Runs in cb_group_, no lock.
+  void write_vehicle_state();
+  void read_network_state();
+  // vehicle_status arrived within kPx4StatusGap.
+  bool px4_status_fresh(std::chrono::steady_clock::time_point now) const;
+  std::string network_request_file_;
+  std::string network_state_file_;
+  std::string vehicle_state_file_;
+  double network_state_stale_s_{15.0};
+  // The service's state from the last heartbeat; unset when there was no
+  // fresh one, and RoverHealth.network is then left out.
+  std::optional<network::NetworkState> network_state_;
+  std::string network_state_summary_;  // logged when it changes, not every heartbeat
+  std::string vehicle_state_error_;    // likewise; empty while the file is written
+  std::chrono::steady_clock::time_point start_time_{};
 
   // Record-control publisher — bridges MQTT rover/cmd/record to record_bag.sh
   // (which subscribes to /record/cmd as a String: "start" | "stop" | "toggle").
