@@ -182,6 +182,46 @@ TEST(Readiness, HealthyRoverInItsDriveModeIsReady)
   EXPECT_FALSE(result.bench_mode);
 }
 
+// Seen on the rover on 2026-11-22: after a restart of the mode node during a
+// link outage RoverManual registered as External 3, and the mode switch put
+// PX4 into External 1, a slot nobody serves any more.
+TEST(ItemDriveMode, AnotherExternalModeIsNotTheDriveMode)
+{
+  Input in = ready_input();
+  in.px4.nav_state = 23;
+  in.drive_mode.nav_state = 25;
+  in.drive_mode.state = "operator";
+  const Result result = readiness::evaluate(in);
+  EXPECT_EQ(result.state, State::Check);
+  EXPECT_FALSE(result.ready_to_arm);
+  const Item * item = find(result, "DRIVE_MODE");
+  ASSERT_NE(item, nullptr);
+  EXPECT_EQ(item->severity, Severity::Blocker);
+  EXPECT_EQ(item->message, "The flight controller is set to a different mode, not the drive mode.");
+  EXPECT_EQ(item->action, kPowerCycle);
+}
+
+TEST(ItemDriveMode, TheReportedOwnSlotIsTheDriveMode)
+{
+  Input in = ready_input();
+  in.px4.nav_state = 25;
+  in.drive_mode.nav_state = 25;
+  const Result result = readiness::evaluate(in);
+  EXPECT_EQ(result.state, State::Ready);
+  EXPECT_EQ(find(result, "DRIVE_MODE"), nullptr);
+}
+
+TEST(ItemDriveMode, WithoutAReportedSlotAnyExternalModeCounts)
+{
+  // An older mode node sends no status: the old rule (23..30) applies.
+  Input in = ready_input();
+  in.px4.nav_state = 24;
+  in.drive_mode = readiness::DriveModeStatus();
+  const Result result = readiness::evaluate(in);
+  EXPECT_EQ(find(result, "DRIVE_MODE"), nullptr);
+  EXPECT_TRUE(result.ready_to_arm);
+}
+
 TEST(Readiness, WireNames)
 {
   EXPECT_STREQ(readiness::to_string(State::Starting), "STARTING");
@@ -360,11 +400,14 @@ TEST(ItemDriveMode, RaisedOutsideTheExternalModes)
   }
 }
 
-TEST(ItemDriveMode, NotRaisedInAnyExternalMode)
+TEST(ItemDriveMode, NotRaisedInItsOwnSlotWhicheverItIs)
 {
+  // PX4 hands out External 1..8 in registration order, so the drive mode can
+  // sit in any of them.
   for (int nav_state = 23; nav_state <= 30; ++nav_state) {
     Input in = ready_input();
     in.px4.nav_state = nav_state;
+    in.drive_mode.nav_state = nav_state;
     const Result result = readiness::evaluate(in);
     EXPECT_EQ(find(result, readiness::kCodeDriveMode), nullptr) << nav_state;
     EXPECT_TRUE(result.ready_to_arm) << nav_state;

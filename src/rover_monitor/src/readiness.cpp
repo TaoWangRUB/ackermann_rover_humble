@@ -676,8 +676,19 @@ Result evaluate(const Input & input)
   // The facts everything else hangs on. Written so that a NaN or a missing
   // input falls on the "not good" side.
   const bool px4_ok = px4.connected && px4.status_valid;
-  const bool in_drive_mode = px4_ok &&
+  const bool in_external_mode = px4_ok &&
     px4.nav_state >= kFirstExternalNavState && px4.nav_state <= kLastExternalNavState;
+  // When the drive mode reports its own slot, only that slot is the drive
+  // mode. Another external mode is a mode somebody else runs, or a slot PX4
+  // still keeps for a mode node that ended while the link was down: on
+  // 2026-11-22 RoverManual registered as External 3 after such a restart, and
+  // the remote control's mode switch then put PX4 into the dead External 1.
+  // A mode node that reports no slot (older software) keeps the old rule.
+  const bool own_slot_known = input.drive_mode.valid &&
+    input.drive_mode.nav_state >= kFirstExternalNavState &&
+    input.drive_mode.nav_state <= kLastExternalNavState;
+  const bool in_drive_mode = in_external_mode &&
+    (!own_slot_known || px4.nav_state == input.drive_mode.nav_state);
   const bool depth_delivering = input.depth_camera.connected &&
     input.depth_camera.colour_frames && input.depth_camera.depth_frames;
   const bool tracking_problem =
