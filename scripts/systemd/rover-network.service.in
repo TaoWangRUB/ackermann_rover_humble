@@ -1,0 +1,52 @@
+# The rover's Wi-Fi: on a known network ("home") or offering its own network
+# ("rover", an access point on wlan0 itself), as chosen on the Control Center
+# page, or by itself in mode auto. Rules and timings:
+# scripts/rover_units/network_mode_policy.py (design:
+# openspec/changes/add-appliance-mode/design.md, D6).
+#
+# Installed by scripts/install_rover_network.sh, which fills in the
+# repository and the stack's user. It lives directly under scripts/systemd/,
+# not under units/: scripts/install_rover_service.sh enables every file in
+# units/ as part of rover-stack.target, and the network must be managed even
+# while the robot stack is stopped, failed or not installed. rover-supervisor
+# does not watch it either.
+#
+#   systemctl status rover-network        journalctl -u rover-network
+#   cat /dev/shm/rover_units/network.state
+#   scripts/install_rover_network.sh --status
+#
+# Stopping it leaves the network as it is (a rover network that is up stays
+# up); it never arms the rover and never restarts NetworkManager.
+[Unit]
+Description=Rover: Wi-Fi network (home Wi-Fi or the rover's own network; never arms)
+Wants=NetworkManager.service
+After=NetworkManager.service
+# The service runs from the checkout.
+RequiresMountsFor=@REPO@
+# Never give up: it is the rover's way back to a network. A crash costs a 5 s
+# pause; the mode and an unconfirmed switch are on disk and carry on.
+StartLimitIntervalSec=0
+
+[Service]
+# Root, because it brings NetworkManager connections up and down with nmcli,
+# unattended: polkit grants that only to root or to an active local session,
+# which a service never has, and the rover's sudo asks for a password. Root
+# also writes /etc/rover-network (the mode must survive a reboot), reads the
+# access point's joined devices with iw, and removes network.request, which
+# rover_monitor writes as the stack's user. It writes into the checkout
+# nothing at all (no bytecode: -B), and the run directory it creates (if
+# rover_monitor has not yet) is handed to @USER@, who must keep writing there.
+Type=simple
+WorkingDirectory=@REPO@
+# ROVER_NET_* (interface, profile, SSID, timings), written by the installer.
+EnvironmentFile=-/etc/default/rover-network
+ExecStart=/usr/bin/python3 -B @REPO@/scripts/rover_units/network_mode.py --run-dir-owner @USER@
+# Removes the state file after a kill, so rover_monitor and
+# rover-wifi-watchdog see at once that nobody manages the card.
+ExecStopPost=/usr/bin/python3 -B @REPO@/scripts/rover_units/network_mode.py --cleanup
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
