@@ -70,6 +70,17 @@ private:
   // is set directly by the 1 Hz poll); kept for backward-compatible param.
   int imu_timeout_ms_{2000};
 
+  // Colour image brightness (see image_brightness.hpp): the light meter of
+  // the readiness verdict. Sampled from a frame at most once per period and
+  // reported while that sample is recent; -1 otherwise. A steady clock,
+  // because ROS time stands still or jumps under use_sim_time.
+  float brightness_{-1.0f};
+  bool brightness_sampled_{false};
+  std::chrono::steady_clock::time_point brightness_time_{};
+  int brightness_period_ms_{500};
+  int brightness_max_age_ms_{3000};
+  int brightness_pixel_stride_{16};
+
   // Device state
   bool connected_{false};
   bool stream_required_{true};

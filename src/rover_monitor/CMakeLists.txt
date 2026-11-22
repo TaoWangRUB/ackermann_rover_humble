@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.8)
 project(rover_monitor)
 
+# Default to C++17 for ROS 2 Jazzy
+if(NOT CMAKE_CXX_STANDARD)
+  set(CMAKE_CXX_STANDARD 17)
+endif()
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -31,6 +36,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Px4Status.msg"
   "msg/JetsonStatus.msg"
   "msg/Nav2Status.msg"
+  "msg/ReadinessItem.msg"
+  "msg/Readiness.msg"
   "msg/RoverHealth.msg"
   DEPENDENCIES std_msgs
 )
@@ -47,6 +54,7 @@ add_library(${PROJECT_NAME}_components SHARED
   src/jetson_metrics_provider.cpp
   src/x86_mock_metrics_provider.cpp
   src/aggregator.cpp
+  src/readiness.cpp
   src/telemetry_publisher.cpp
   ${PROTO_SRCS}
 )
@@ -125,6 +133,34 @@ install(DIRECTORY config/
 install(DIRECTORY proto/
   DESTINATION share/${PROJECT_NAME}/proto
 )
+
+# --- Tests ---
+# The readiness rules, the PX4 reason codes, the two text parsers and the
+# brightness sampler have no ROS dependencies, so each test is built from the
+# plain sources and runs without a ROS graph.
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
+  ament_add_gtest(test_readiness test/test_readiness.cpp src/readiness.cpp)
+  ament_add_gtest(test_readiness_parsers test/test_readiness_parsers.cpp src/readiness.cpp)
+  ament_add_gtest(test_px4_preflight test/test_px4_preflight.cpp)
+  ament_add_gtest(test_image_brightness test/test_image_brightness.cpp)
+
+  foreach(test_target
+      test_readiness test_readiness_parsers test_px4_preflight test_image_brightness)
+    if(TARGET ${test_target})
+      target_include_directories(${test_target} PRIVATE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      )
+    endif()
+  endforeach()
+
+  if(TARGET test_readiness_parsers)
+    # Scratch directory for the supervisor state files the test writes.
+    target_compile_definitions(test_readiness_parsers PRIVATE
+      TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_tmp")
+  endif()
+endif()
 
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME}_components)

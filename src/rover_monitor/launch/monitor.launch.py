@@ -1,7 +1,7 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer
@@ -27,6 +27,28 @@ def _build_container(context):
     # also disables the tracking probe.
     if tracking_camera.lower() == 'none':
         tracking_camera = ''
+
+    # Bench mode turns the rover-side arming blockers (no drive battery, dark
+    # room) into warnings. Anything but a clear "true" leaves it off, so a
+    # typing mistake in the settings file cannot switch the blockers off.
+    bench_mode_text = LaunchConfiguration('bench_mode').perform(context).strip().lower()
+    bench_mode = bench_mode_text == 'true'
+    notices = []
+    if bench_mode_text not in ('true', 'false'):
+        notices.append(LogInfo(
+            msg="[monitor.launch] bench_mode:='{}' is neither true nor false: "
+                "bench mode stays off".format(bench_mode_text)))
+    elif bench_mode:
+        notices.append(LogInfo(
+            msg='[monitor.launch] BENCH MODE: a missing drive battery and a dark '
+                'room do not block arming'))
+
+    # The readiness verdict has to know which camera is which.
+    readiness_overrides = {
+        'readiness.bench_mode': bench_mode,
+        'readiness.depth_camera_id': depth_camera,
+        'readiness.tracking_camera_id': tracking_camera,
+    }
 
     if use_gazebo:
         # Gazebo bridge names (description_robot/config/gz_ros_bridge.yaml),
@@ -123,6 +145,7 @@ def _build_container(context):
             parameters=[
                 config_file,
                 {'use_sim_time': use_sim_time},
+                readiness_overrides,
             ],
             extra_arguments=[
                 {'use_intra_process_comms': True},
@@ -144,7 +167,7 @@ def _build_container(context):
         ),
     ])
 
-    return [ComposableNodeContainer(
+    return notices + [ComposableNodeContainer(
         name='monitor_container',
         namespace='',
         package='rclcpp_components',
@@ -193,5 +216,11 @@ def generate_launch_description():
             default_value='false',
             description='Probe the Gazebo bridge topic names for the depth camera '
                         '(/<cam>/image, /<cam>/depth_image, /<cam>/imu/raw).'),
+        DeclareLaunchArgument(
+            'bench_mode',
+            default_value='false',
+            description='Bench work: a missing drive battery and a dark room warn '
+                        'instead of blocking arming (readiness.bench_mode). '
+                        "PX4's own checks still apply."),
         OpaqueFunction(function=_build_container),
     ])

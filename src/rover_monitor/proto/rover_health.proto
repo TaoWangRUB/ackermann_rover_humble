@@ -14,6 +14,9 @@ message CamStatus {
   int64 timestamp = 10;
   bool stream_available = 11;
   bool odom_active = 12;
+  // Mean brightness of the colour image, 0..255 (-1: not measured). The
+  // D435i runs at fixed exposure, so this works as a light meter.
+  float brightness = 13;
 }
 
 message Px4Status {
@@ -37,6 +40,9 @@ message Px4Status {
   double ekf_origin_lat_deg = 16;  // origin rover_monitor sends (default or Control Center)
   double ekf_origin_lon_deg = 17;
   float ekf_origin_alt_m = 18;     // AMSL
+  // A remote control transmitter is on and PX4 receives it (RC kill switch
+  // and mode switch work). False also when PX4 does not report it.
+  bool rc_connected = 19;
 }
 
 message JetsonStatus {
@@ -86,6 +92,47 @@ message RoverHealth {
   repeated string active_alerts = 8;
   repeated CamStatus cameras = 9;
   Nav2Status nav2 = 10;
+  Readiness readiness = 11;
+}
+
+// --- v1.3.0: appliance mode ---
+
+// One reason why the rover is not ready, or a warning, in plain words for an
+// operator who does not know how the rover is built.
+message ReadinessItem {
+  string code = 1;      // stable id: "BATTERY", "PX4_LINK", "TOO_DARK", ...
+  // "blocker"  arming from the Control Center is refused
+  // "warning"  arming is allowed, something is limited
+  // "starting" the part has not come up yet since power-on
+  string severity = 2;
+  string part = 3;      // the part to check: "Battery", "Depth camera", ...
+  string message = 4;   // what is wrong
+  string action = 5;    // what the operator can do; empty when nothing
+  bool healing = 6;     // the rover is working on this itself (supervisor)
+}
+
+// The rover's own verdict on whether it can be armed, with the reasons.
+// Evaluated on the rover (rover_monitor aggregator), so every Control Center
+// shows the same answer.
+message Readiness {
+  // "STARTING"   power-on, parts still coming up
+  // "READY"      disarmed, no blocker
+  // "ARMED"
+  // "CHECK"      a blocker needs the operator
+  // "RECOVERING" a blocker the rover is fixing itself
+  string state = 1;
+  bool ready_to_arm = 2;
+  repeated ReadinessItem items = 3;
+  // Drive mode the rover selects by itself (see px4_bringup auto_activate).
+  string drive_mode = 4;         // e.g. "RoverManual"; empty when unknown
+  // "off" | "waiting" | "selecting" | "active" | "rc" | "operator" | "armed" | "failed"
+  string drive_mode_state = 5;
+  string drive_mode_detail = 6;  // for developers (attempt count, PX4 answer); may be empty
+  // "off" | "watching" | "acting" | "gave_up" | "paused" | "dry-run"
+  string supervisor_state = 7;
+  // True when the rover-side blockers are downgraded to warnings for bench
+  // work (no battery, dark room). PX4's own checks still apply.
+  bool bench_mode = 8;
 }
 
 // --- v1.2.0: Command System ---

@@ -1387,6 +1387,7 @@ std::string TelemetryPublisher::serialise_health(
     cam->set_error_code(cam_msg.error_code);
     cam->set_error_msg(cam_msg.error_msg);
     cam->set_timestamp(cam_msg.timestamp);
+    cam->set_brightness(cam_msg.brightness);
   }
 
   // PX4
@@ -1407,6 +1408,7 @@ std::string TelemetryPublisher::serialise_health(
   px4->set_ekf_origin_lat_deg(ekf_origin_lat_deg_);
   px4->set_ekf_origin_lon_deg(ekf_origin_lon_deg_);
   px4->set_ekf_origin_alt_m(ekf_origin_alt_m_);
+  px4->set_rc_connected(msg.px4.rc_connected);
 
   // Jetson
   auto * jetson = pb.mutable_jetson();
@@ -1444,6 +1446,29 @@ std::string TelemetryPublisher::serialise_health(
   nav2->set_error_code(msg.nav2.error_code);
   nav2->set_error_msg(msg.nav2.error_msg);
   nav2->set_timestamp(msg.nav2.timestamp);
+
+  // Readiness verdict. A health message without one (empty state: it does not
+  // come from this aggregator) is sent without the field, so that the Control
+  // Center treats it like an older rover instead of as "never ready".
+  if (!msg.readiness.state.empty()) {
+    auto * readiness = pb.mutable_readiness();
+    readiness->set_state(msg.readiness.state);
+    readiness->set_ready_to_arm(msg.readiness.ready_to_arm);
+    for (const auto & item_msg : msg.readiness.items) {
+      auto * item = readiness->add_items();
+      item->set_code(item_msg.code);
+      item->set_severity(item_msg.severity);
+      item->set_part(item_msg.part);
+      item->set_message(item_msg.message);
+      item->set_action(item_msg.action);
+      item->set_healing(item_msg.healing);
+    }
+    readiness->set_drive_mode(msg.readiness.drive_mode);
+    readiness->set_drive_mode_state(msg.readiness.drive_mode_state);
+    readiness->set_drive_mode_detail(msg.readiness.drive_mode_detail);
+    readiness->set_supervisor_state(msg.readiness.supervisor_state);
+    readiness->set_bench_mode(msg.readiness.bench_mode);
+  }
 
   std::string payload;
   pb.SerializeToString(&payload);
