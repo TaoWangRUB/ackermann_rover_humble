@@ -39,8 +39,8 @@ Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
 
 ## 6. Away from home
 
-- [ ] 6.1 (written and tested on the laptop, not yet tried on the rover) `Dockerfile.prebuilt` and the rover compose override.
-- [ ] 6.2 `install_rover_control_center.sh` with the mirror bridge and a dry-run.
+- [x] 6.1 `Dockerfile.prebuilt` and the rover compose override.
+- [x] 6.2 `install_rover_control_center.sh` with the mirror bridge and a dry-run.
 - [ ] 6.3 `install_rover_hotspot.sh` with a trial that undoes itself.
 
 ## 7. Verification
@@ -49,7 +49,7 @@ Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
 - [x] 7.2 Rover, disarmed: deploy, reboot the Xavier, the drive mode is selected with no click, the page shows the verdict and its reasons.
 - [x] 7.3 Rover, disarmed: supervisor in dry-run on a healthy stack (no action), then active with an injected software fault (frozen monitor) and its recovery.
 - [x] 7.4 Control Center on the TX1 updated; page checked with screenshots.
-- [ ] 7.5 Rover-hosted Control Center and the rover's own Wi-Fi network tried on the rover.
+- [x] 7.5 Rover-hosted Control Center tried on the rover (install, switch, both pages live, commands answered). The rover's own Wi-Fi network is not tried yet (needs a name and password).
 
 ## 8. Wrap-up
 
@@ -77,3 +77,11 @@ Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
   flows", so the supervisor's tracking camera row rarely triggers.
 - A dead dev container is not restarted by the supervisor
   (rover-container is a oneshot unit).
+- Mode node stopped while the PX4 link is down (rover-px4-bringup Requires
+  rover-xrce, so a supervisor restart of the link stops it): it cannot
+  unregister, PX4 keeps the slot, and the next registration moves to a new
+  slot. A PX4 reboot clears this. Follow-up: keep the mode node across link
+  restarts, and re-register when PX4 rebooted.
+- A shell command that never finishes (listener -n 50 on a silent topic) was
+  followed by PX4 going silent on XRCE and USB MAVLink (likely cause, not
+  proven). Only use commands that finish on the Cube.
