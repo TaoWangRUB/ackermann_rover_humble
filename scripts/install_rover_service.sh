@@ -6,7 +6,11 @@
 #                    dependency order with readiness gates: container -> USB
 #                    devices -> robot description -> T265 -> D435i -> PX4 link
 #                    -> MAVLink bridge -> VO bridge + RoverManual -> monitor ->
-#                    RTAB-Map -> Nav2. Grouped by rover-stack.target.
+#                    RTAB-Map -> Nav2. Grouped by rover-stack.target, with
+#                    rover-supervisor, which restarts a unit that failed or
+#                    runs without delivering, within limits and never while
+#                    the rover is armed (pause it before working on a unit by
+#                    hand: touch /dev/shm/rover_units/supervisor.pause).
 #   tmux             one unit (scripts/systemd/rover-stack.service.in) that runs
 #                    scripts/start_jetson_session.sh in the tmux session "jetson".
 # Neither ever arms the rover. Run this on the rover's Jetson as the workspace
@@ -133,11 +137,25 @@ ROVER_STACK_START_DELAY_S=20
 #ROVER_XRCE_DEVICE=/dev/ttyUSB0
 #ROVER_MAVLINK_DEVICE=/dev/ttyACM0
 #ROVER_T265_HW_RESET=false
+# The drive mode selects itself in PX4 while disarmed and in Hold; it never
+# arms (true or false; false: press Activate in the Control Center).
+#ROVER_AUTO_DRIVE_MODE=true
+# Bench work: a missing drive battery and a dark room warn instead of
+# blocking Arm from the Control Center. PX4's own checks still apply.
+#ROVER_BENCH_MODE=false
+# rover-supervisor: active (restarts parts within limits), dry-run (only logs
+# what it would do) or off. Pause it for work by hand with
+# touch /dev/shm/rover_units/supervisor.pause.
+#ROVER_SUPERVISOR_MODE=active
 EOF
     echo "Wrote ${DEFAULTS_PATH} (broker ${broker})"
 else
     echo "Kept ${DEFAULTS_PATH}:"
     grep -E '^ROVER_' "${DEFAULTS_PATH}" | sed 's/^/  /'
+    if ! grep -q 'ROVER_SUPERVISOR_MODE' "${DEFAULTS_PATH}"; then
+        echo "  (newer optional settings, defaults in the units: ROVER_AUTO_DRIVE_MODE=true,"
+        echo "   ROVER_BENCH_MODE=false, ROVER_SUPERVISOR_MODE=active|dry-run|off)"
+    fi
 fi
 
 # ── Keep the stack's shared memory ───────────────────────────────────
@@ -210,6 +228,7 @@ if [[ "${MODE}" == units ]]; then
   state:   ${REPO_DIR}/scripts/rover_units/status.sh   (or systemctl list-units 'rover-*')
   logs:    journalctl -u 'rover-*' -b -f
   restart: sudo systemctl restart rover-stack.target
+  pause:   touch /dev/shm/rover_units/supervisor.pause   (before stopping a unit by hand)
   remove:  ./scripts/install_rover_service.sh --uninstall
 EOF
 else
