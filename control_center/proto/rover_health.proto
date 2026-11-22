@@ -95,6 +95,7 @@ message RoverHealth {
   repeated CamStatus cameras = 9;
   Nav2Status nav2 = 10;
   Readiness readiness = 11;
+  NetworkStatus network = 12;
 }
 
 // --- v1.3.0: appliance mode ---
@@ -137,6 +138,29 @@ message Readiness {
   bool bench_mode = 8;
 }
 
+// --- v1.4.0: rover network (appliance mode, design D6) ---
+
+// The rover's Wi-Fi: a known network ("home") or its own access point
+// ("rover"), managed by rover-network.service on the rover. Unset when the
+// rover reports no network service.
+message NetworkStatus {
+  // The operator's choice: "auto" (home Wi-Fi when a known network connects,
+  // otherwise the rover's own network), "rover" (always its own network),
+  // "home" (never its own network).
+  string mode = 1;
+  string active = 2;        // what runs now: "home" | "rover" | "switching" | "none"
+  string ssid = 3;          // network the rover is on, or offers
+  string address = 4;       // the rover's address on it, e.g. 10.43.0.1
+  int32 clients = 5;        // devices joined to the rover's own network
+  string detail = 6;        // plain words for the operator; may be empty
+  int32 revert_in_s = 7;    // > 0: switching back in this many seconds
+  string last_result = 8;   // last request: "" | "ok" | "reverted" | "failed" | "refused"
+}
+
+message SetNetworkMode {
+  string mode = 1;  // "auto" | "rover" | "home"
+}
+
 // --- v1.2.0: Command System ---
 
 enum CommandType {
@@ -153,6 +177,7 @@ enum CommandType {
   CMD_REGISTER_MODE = 10;
   CMD_UNREGISTER_MODE = 11;
   CMD_SET_EKF_ORIGIN = 12;
+  CMD_SET_NETWORK_MODE = 13;
 }
 
 message DriveCmd {
@@ -216,6 +241,7 @@ message RoverCommand {
   RegisterMode register_mode = 10;
   UnregisterMode unregister_mode = 11;
   SetEkfOrigin set_ekf_origin = 12;
+  SetNetworkMode set_network_mode = 13;
 }
 
 message CommandAck {

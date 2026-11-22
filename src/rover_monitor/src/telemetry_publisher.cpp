@@ -50,6 +50,31 @@ geometry_msgs::msg::Quaternion quaternion_from_yaw_deg(double yaw_deg)
   return quaternion;
 }
 
+// The rover's host services stamp their files with the wall clock.
+int64_t epoch_now_s()
+{
+  return std::chrono::duration_cast<std::chrono::seconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// A number that the YAML file may write as 15 or as 15.0.
+double declare_number(rclcpp::Node & node, const std::string & name, double default_value)
+{
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.dynamic_typing = true;
+  const rclcpp::ParameterValue value =
+    node.declare_parameter(name, rclcpp::ParameterValue(default_value), descriptor);
+  if (value.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+    return value.get<double>();
+  }
+  if (value.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
+    return static_cast<double>(value.get<int64_t>());
+  }
+  RCLCPP_ERROR(node.get_logger(), "Parameter %s is not a number: using %.1f",
+    name.c_str(), default_value);
+  return default_value;
+}
+
 }  // namespace
 
 TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
@@ -102,6 +127,33 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
   ekf_origin_retry_period_s_ =
     this->get_parameter("publisher.ekf_origin.retry_period_s").as_double();
   ekf_origin_timeout_s_ = this->get_parameter("publisher.ekf_origin.timeout_s").as_double();
+
+  // Rover network (design D6): files shared with rover-network.service on the
+  // host through /dev/shm. An empty path turns that part off.
+  network_request_file_ = this->declare_parameter(
+    "publisher.network.request_file", std::string("/dev/shm/rover_units/network.request"));
+  network_state_file_ = this->declare_parameter(
+    "publisher.network.state_file", std::string("/dev/shm/rover_units/network.state"));
+  vehicle_state_file_ = this->declare_parameter(
+    "publisher.network.vehicle_state_file", std::string("/dev/shm/rover_units/vehicle.state"));
+  network_state_stale_s_ = declare_number(*this, "publisher.network.state_stale_s", 15.0);
+  if (!std::isfinite(network_state_stale_s_) || network_state_stale_s_ <= 0.0) {
+    RCLCPP_ERROR(this->get_logger(),
+      "publisher.network.state_stale_s must be a number above 0: using 15");
+    network_state_stale_s_ = 15.0;
+  }
+  RCLCPP_INFO(this->get_logger(),
+    "Rover network: request file '%s', state file '%s' (stale after %.0f s), "
+    "vehicle file '%s'", network_request_file_.c_str(), network_state_file_.c_str(),
+    network_state_stale_s_, vehicle_state_file_.c_str());
+  // The service treats the vehicle file as stale after 5 s (design D6); one
+  // missed write must not get there.
+  if (!vehicle_state_file_.empty() && heartbeat_interval_s_ > 2.5) {
+    RCLCPP_WARN(this->get_logger(),
+      "The vehicle file is rewritten only every %.1f s (publisher.heartbeat_interval_s): "
+      "rover-network.service treats it as stale after 5 s", heartbeat_interval_s_);
+  }
+  start_time_ = std::chrono::steady_clock::now();
 
   // ROS subscriber for health telemetry
   rclcpp::SubscriptionOptions sub_opts;
@@ -305,6 +357,7 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
         mqtt_client_->subscribe("rover/cmd/register_mode", cmd_qos_);
         mqtt_client_->subscribe("rover/cmd/unregister_mode", cmd_qos_);
         mqtt_client_->subscribe("rover/cmd/ekf_origin", cmd_qos_);
+        mqtt_client_->subscribe("rover/cmd/network", cmd_qos_);
       } catch (const mqtt::exception & e) {
         RCLCPP_WARN(this->get_logger(), "MQTT subscribe failed: %s", e.what());
       }
@@ -367,6 +420,7 @@ void TelemetryPublisher::connect_mqtt()
       mqtt_client_->subscribe("rover/cmd/register_mode", cmd_qos_);
       mqtt_client_->subscribe("rover/cmd/unregister_mode", cmd_qos_);
       mqtt_client_->subscribe("rover/cmd/ekf_origin", cmd_qos_);
+      mqtt_client_->subscribe("rover/cmd/network", cmd_qos_);
       RCLCPP_INFO(this->get_logger(), "Subscribed to rover/cmd/* topics (QoS %d)",
         cmd_qos_);
     } catch (const mqtt::exception & e) {
@@ -483,6 +537,9 @@ void TelemetryPublisher::dispatch_command(const std::string & cmd_id, int cmd_ty
       break;
     case rover_monitor_proto::CMD_SET_EKF_ORIGIN:
       handle_set_ekf_origin(cmd_id, payload);
+      break;
+    case rover_monitor_proto::CMD_SET_NETWORK_MODE:
+      handle_set_network_mode(cmd_id, payload);
       break;
     default:
       RCLCPP_WARN(this->get_logger(), "Unknown command type %d for cmd_id=%s",
@@ -1313,6 +1370,121 @@ void TelemetryPublisher::finish_ekf_origin_request(int status, const std::string
   ekf_origin_cmd_id_.clear();
 }
 
+void TelemetryPublisher::handle_set_network_mode(const std::string & cmd_id,
+  const std::string & payload)
+{
+  rover_monitor_proto::RoverCommand cmd;
+  cmd.ParseFromString(payload);
+  if (!cmd.has_set_network_mode()) {
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_REJECTED, "Missing set_network_mode field");
+    return;
+  }
+
+  const std::string & mode = cmd.set_network_mode().mode();
+  if (!network::is_valid_mode(mode)) {
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_REJECTED, network::unknown_mode_message(mode));
+    return;
+  }
+
+  // A switch drops the page's connection, Disarm and E-STOP included, so never
+  // while armed. What PX4 last reported counts: armed and then silent is still
+  // armed. rover-network.service checks the vehicle file again (rule 8).
+  if (px4_armed_) {
+    const bool heard = px4_status_fresh(std::chrono::steady_clock::now());
+    RCLCPP_WARN(this->get_logger(), "SET_NETWORK_MODE refused: cmd_id=%s mode=%s, PX4 %s",
+      cmd_id.c_str(), mode.c_str(), heard ? "armed" : "armed when last heard, silent now");
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_REJECTED,
+      heard ? network::kRefusedArmed : network::kRefusedArmedNoStatus);
+    return;
+  }
+
+  // Without the service nobody picks the request up, and "accepted" would
+  // promise a switch that never comes.
+  const int64_t now_epoch_s = epoch_now_s();
+  const std::optional<network::NetworkState> state =
+    network::load_network_state(network_state_file_, now_epoch_s, network_state_stale_s_);
+  if (!state) {
+    RCLCPP_WARN(this->get_logger(),
+      "SET_NETWORK_MODE refused: cmd_id=%s mode=%s, no fresh state in '%s'",
+      cmd_id.c_str(), mode.c_str(), network_state_file_.c_str());
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_REJECTED, network::kRefusedNoService);
+    return;
+  }
+
+  const std::string error = network::write_file_atomically(
+    network_request_file_, network::format_request(cmd_id, mode, now_epoch_s));
+  if (!error.empty()) {
+    RCLCPP_ERROR(this->get_logger(), "SET_NETWORK_MODE failed: cmd_id=%s mode=%s: %s",
+      cmd_id.c_str(), mode.c_str(), error.c_str());
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_FAILED,
+      "The request could not be handed to the rover's network service: " + error);
+    return;
+  }
+
+  RCLCPP_INFO(this->get_logger(),
+    "SET_NETWORK_MODE command: cmd_id=%s mode=%s (was mode=%s, active=%s): request in %s",
+    cmd_id.c_str(), mode.c_str(), state->mode.c_str(), state->active.c_str(),
+    network_request_file_.c_str());
+  // The only answer: the page loses its connection during a switch and
+  // follows the outcome in RoverHealth.network.
+  send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+    rover_monitor_proto::ACK_ACCEPTED, network::accepted_message(mode, state));
+}
+
+bool TelemetryPublisher::px4_status_fresh(std::chrono::steady_clock::time_point now) const
+{
+  return px4_status_time_.time_since_epoch().count() != 0 &&
+         now - px4_status_time_ <= kPx4StatusGap;
+}
+
+void TelemetryPublisher::write_vehicle_state()
+{
+  if (vehicle_state_file_.empty()) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  // Just after a start PX4 has not reported yet, and "armed=0" would be a
+  // guess. The previous file stays until PX4 has had the time to report.
+  if (px4_status_time_.time_since_epoch().count() == 0 && now - start_time_ < kPx4StatusGap) {
+    return;
+  }
+  const std::string error = network::write_file_atomically(vehicle_state_file_,
+    network::format_vehicle_state(epoch_now_s(), px4_armed_, px4_status_fresh(now)));
+  if (error != vehicle_state_error_) {
+    if (error.empty()) {
+      RCLCPP_INFO(this->get_logger(), "Vehicle file %s is written again",
+        vehicle_state_file_.c_str());
+    } else {
+      RCLCPP_WARN(this->get_logger(),
+        "Vehicle file not written (%s): rover-network.service cannot tell whether the "
+        "rover is armed", error.c_str());
+    }
+    vehicle_state_error_ = error;
+  }
+}
+
+void TelemetryPublisher::read_network_state()
+{
+  network_state_ =
+    network::load_network_state(network_state_file_, epoch_now_s(), network_state_stale_s_);
+  std::string summary = "no fresh state, the page shows no network";
+  if (network_state_) {
+    summary = "mode=" + network_state_->mode + " active=" + network_state_->active +
+      " ssid='" + network_state_->ssid + "' clients=" +
+      std::to_string(network_state_->clients) + " last_result=" + network_state_->last_result;
+  }
+  if (summary != network_state_summary_) {
+    RCLCPP_INFO(this->get_logger(), "Rover network (%s): %s",
+      network_state_file_.c_str(), summary.c_str());
+    network_state_summary_ = summary;
+  }
+}
+
 void TelemetryPublisher::publish_vehicle_command(uint32_t command, float param1,
   float param2, double param5, double param6, float param7)
 {
@@ -1470,6 +1642,22 @@ std::string TelemetryPublisher::serialise_health(
     readiness->set_bench_mode(msg.readiness.bench_mode);
   }
 
+  // Rover network (design D6). Left out without a fresh state from
+  // rover-network.service, so the Control Center can tell "no network
+  // service" from a real state.
+  if (network_state_) {
+    const int32_t revert_in_s = network::revert_in_s(network_state_->revert_at, epoch_now_s());
+    auto * network_status = pb.mutable_network();
+    network_status->set_mode(network_state_->mode);
+    network_status->set_active(network_state_->active);
+    network_status->set_ssid(network_state_->ssid);
+    network_status->set_address(network_state_->address);
+    network_status->set_clients(network_state_->clients);
+    network_status->set_detail(network_state_->detail);
+    network_status->set_revert_in_s(revert_in_s);
+    network_status->set_last_result(network_state_->last_result);
+  }
+
   std::string payload;
   pb.SerializeToString(&payload);
   return payload;
@@ -1509,6 +1697,12 @@ void TelemetryPublisher::on_health(rover_monitor::msg::RoverHealth::ConstSharedP
 
 void TelemetryPublisher::on_heartbeat_timer()
 {
+  // The rover network files wait neither for the broker nor for health data:
+  // rover-network.service needs the armed state also while no page can reach
+  // the rover, which is when the rover's own network matters most.
+  write_vehicle_state();
+  read_network_state();
+
   if (!latest_health_) { return; }
 
   mqtt_connected_ = mqtt_client_ && mqtt_client_->is_connected();
