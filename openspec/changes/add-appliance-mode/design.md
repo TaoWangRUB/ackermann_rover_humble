@@ -213,6 +213,113 @@ supervisor".
   brings it up without persistence and removes it after a timeout unless
   confirmed, because Wi-Fi is the only way to reach the rover.
 
+### D6. Rover network: home Wi-Fi or the rover's own, chosen on the page
+
+Found 2026-11-22: the Intel 8265 driver refuses a second (access point)
+interface next to a connected station (EBUSY), so the rover's own network
+runs on wlan0 itself and replaces the station connection while it is up.
+D5's `install_rover_hotspot.sh` (virtual ap0) is replaced.
+
+Owner: `rover-network.service` on the rover host (root, Python 3.8 standard
+library, independent of rover-stack.target), `scripts/rover_units/network_mode.py`
+with the rules in `network_mode_policy.py` (no I/O, unit tests with a fake
+clock). It drives NetworkManager with `nmcli`.
+
+Modes (the operator's choice, persisted in /etc/rover-network/mode, default
+`auto`):
+- `auto`: home Wi-Fi when a known network connects, otherwise the rover's own
+  network.
+- `rover`: always the rover's own network.
+- `home`: never the rover's own network.
+
+The rover's own network: NetworkManager profile `rover-ap` on wlan0, mode ap,
+WPA2-PSK, band bg, channel 6, `ipv4.method shared`, 10.43.0.1/24,
+autoconnect no (only the service starts it). SSID and channel in
+/etc/default/rover-network; the password only in the profile (root, 0600),
+given to the installer, never in the repository.
+
+Rules, evaluated every second:
+1. `rover`: the rover network is up; nothing else.
+2. `home`: the rover network is down; NetworkManager connects known networks.
+3. `auto`, station connected: stay.
+4. `auto`, no station connection for 60 s: start the rover network.
+5. `auto`, on the rover network: every 300 s, if no device has been joined for
+   120 s and the rover is disarmed (vehicle.state fresh), stop the rover
+   network and let NetworkManager try the known networks for 45 s; if none
+   connects, start the rover network again.
+6. After a request that starts the rover network: if no device joins within
+   180 s, go back to the mode before the request (`last_result=reverted`).
+7. After a request that leaves the rover network: if no station connection
+   comes within 90 s, start the rover network again (`reverted`).
+8. A request while vehicle.state says armed (fresh) is refused (`refused`):
+   switching drops the page's connection, E-STOP and Disarm included.
+   rover_monitor refuses first; this is the second line.
+9. While the state says `active=rover` or `switching`, rover-wifi-watchdog
+   does nothing.
+
+Request file (contract with rover_monitor), written atomically (temp file +
+rename) by telemetry_publisher, consumed (removed) by the service within 1 s:
+`/dev/shm/rover_units/network.request`
+
+    id=<cmd_id>
+    mode=rover
+    requested=<epoch s>
+
+State file, written atomically every 2 s by the service; stale after 15 s:
+`/dev/shm/rover_units/network.state`
+
+    updated=<epoch s>
+    mode=auto
+    active=rover            # home | rover | switching | none
+    ssid=rover              # network the rover is on, or offers
+    address=10.43.0.1       # the rover's address on it
+    clients=1               # devices joined to the rover network
+    detail=<plain words for the operator>
+    revert_at=<epoch s, 0 = none>
+    last_id=<cmd_id of the last request>
+    last_result=ok          # "" | ok | reverted | failed | refused
+    rover_ssid=rover        # the rover network's name, also while on home Wi-Fi
+
+rover_monitor refuses the command when this file is missing or stale (no
+service would pick the request up), and while PX4 reports armed or was armed
+when it last answered.
+
+As built (2026-11-22), beyond the rules above:
+- Every switch into home is guarded by rule 7, also a rule 6 revert to home;
+  without a station within 90 s the mode becomes `auto` and the rover network
+  comes back, so a revert to an out-of-range network cannot leave the rover
+  with no network.
+- Choosing `auto` while on the rover network leaves it at once (rule 7 guard).
+- An unconfirmed switch is kept in /etc/rover-network/pending; after a restart
+  or reboot its watch starts again with the full time.
+- A device confirms rule 6 only once it got an address and talked to the
+  rover; joining alone does not.
+- A stale or missing vehicle.state blocks leaving the rover network (rule 5
+  and requests): without the robot software the rover stays on its own network.
+- `nmcli device connect` is never used (it may pick the always-available access
+  point profile); the best saved station profile in range is brought up
+  explicitly. rover-wifi-watchdog does the same.
+- nmcli 1.22 refuses `connection.uuid` on `connection add`: NetworkManager
+  picks the profile's UUID and the installer reads it back by name.
+
+Vehicle file, written atomically every heartbeat by telemetry_publisher
+(stale after 5 s): `/dev/shm/rover_units/vehicle.state`
+
+    updated=<epoch s>
+    armed=0
+    px4_connected=1
+
+Telemetry: telemetry_publisher reads network.state at each heartbeat and fills
+`RoverHealth.network` (protobuf only; no ROS message change). Stale or missing:
+the field is left unset. Command: `CMD_SET_NETWORK_MODE` on
+`rover/cmd/network` (QoS 2), `RoverCommand.set_network_mode.mode`; the rover
+refuses it while armed and acks ACCEPTED once the request file is written
+(the page loses its connection during a switch, so no completion ack).
+Control Center: gate refuses while armed or with stale telemetry; a Network
+card shows the network and the three modes, with a confirm step that says
+where to reconnect. The rover-hosted Control Center's mirror bridge carries
+`rover/cmd/network` in.
+
 ## Risks / Trade-offs
 
 - The drive mode is now selected without a click. Mitigation: only from Hold,

@@ -43,6 +43,15 @@ Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
 - [x] 6.2 `install_rover_control_center.sh` with the mirror bridge and a dry-run.
 - [ ] 6.3 `install_rover_hotspot.sh` with a trial that undoes itself. Tried on the rover 2026-11-22: the trial failed safely (removed itself, station untouched); the kernel refused to bring ap0 up (EBUSY), see below.
 
+## 6b. Rover network chosen on the page (design D6, user's go 2026-11-22)
+
+- [x] 6b.1 Contract: NetworkStatus, SetNetworkMode, CMD_SET_NETWORK_MODE in both protos; request/state/vehicle files in design D6.
+- [x] 6b.2 rover-network.service: policy (rules 1-8) + executor + installer `install_rover_network.sh` (profile `rover-ap` on wlan0); replaces `install_rover_hotspot.sh`.
+- [x] 6b.3 rover-wifi-watchdog stands down while the rover network is up (rule 9).
+- [x] 6b.4 rover_monitor: command `rover/cmd/network` (refused while armed), request file, vehicle file, `RoverHealth.network`.
+- [x] 6b.5 Control Center: gate, gateway topic, Network card with confirm step and countdown; mirror bridge carries `rover/cmd/network`.
+- [ ] 6b.6 Rover, disarmed: install in `auto` (stays on home Wi-Fi), switch to the rover network from the page, a phone joins `rover` and opens 10.43.0.1:8080, switch back; revert after 180 s without a device. Done 2026-11-22: installed in `auto`, the rover stayed on PangMi (rule 3), both pages show the network status, a `set_network_mode auto` from the page went page -> rover_monitor (ack 72 ms) -> service (`last_result=ok`). Pending: the phone test (the user does it later), i.e. whether NetworkManager 1.22 runs the access point on the 8265's wlan0.
+
 ## 7. Verification
 
 - [x] 7.1 Build and unit tests in the dev container (`px4_bringup`, `rover_monitor`, `realsense_camera_bringup`), Control Center and supervisor tests on the host.
@@ -92,3 +101,8 @@ Branch: `task/motion-control-tuning`. See `design.md` for the contracts.
   resource busy", no kernel message). Options: the rover's own network only
   when no known network is in range (access point on wlan0, no concurrency
   needed), or a USB Wi-Fi adapter for the rover's network.
+- The rover also knows the open network "aohostels FREE Wifi" (autoconnect
+  yes): in `auto` it counts as home when it connects, even if it blocks access
+  to the rover. Suggested to the user: turn its autoconnect off.
+- Mode `home` never starts the rover network by itself: if the home network
+  disappears in that mode, only the USB cable or a keyboard gets in.
