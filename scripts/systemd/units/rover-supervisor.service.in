@@ -1,0 +1,57 @@
+[Unit]
+Description=Rover: supervisor (restarts a part that failed or runs without delivering, within limits; never while armed; never arms)
+PartOf=rover-stack.target
+# After the container unit, but not Requires=: a failed container unit is one
+# of the things it starts again, and the unit states it watches need no
+# container.
+After=rover-container.service
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+# Rules, limits and settle times: scripts/rover_units/supervisor_policy.py
+# (design: openspec/changes/add-appliance-mode/design.md, D4). What it decides
+# and does: journalctl -u rover-supervisor; what it reports to the Control
+# Center: /dev/shm/rover_units/supervisor.state (scripts/rover_units/status.sh
+# prints it).
+#
+# WORKING ON A UNIT BY HAND: a unit you stop looks to the supervisor like one
+# that never started, and it starts it again after 30 s. Pause it first:
+#   touch /dev/shm/rover_units/supervisor.pause   # nothing is started, stopped or counted
+#   rm /dev/shm/rover_units/supervisor.pause      # watching again, symptoms counted from zero
+# The pause file is in RAM and is gone after a reboot.
+#
+# ROVER_SUPERVISOR_MODE in /etc/default/rover-stack, then
+# `sudo systemctl restart rover-supervisor`:
+#   active    act (default)
+#   dry-run   decide and log "DRY-RUN ... would be ...", run nothing
+#   off       watch nothing (the process stays up and says so)
+
+[Service]
+# Root, because it starts, stops and restarts system units, and the rover's
+# sudo asks for a password: nothing unattended can rely on it. A polkit rule
+# for the stack's user is not an option either: Ubuntu 20.04's polkit (0.105)
+# only reads .pkla files, which cannot limit the grant to rover-* units.
+# The health feed (health_feed.py in the container) must not run as root:
+# docker compose and scripts/lib/dc.sh need the stack user's .env, groups and
+# UID, and as root they would leave root-owned files in the checkout. So
+# supervisor.py starts it, and stops it, as @USER@ with
+# `runuser -u @USER@ -- unit_exec.sh supervisor-feed ...` (runuser needs no
+# password as root and takes the user's groups, including docker), exactly as
+# the other units run their component. Nothing else runs as root, and it never
+# writes into the checkout (no bytecode: -B).
+WorkingDirectory=@REPO@
+Environment=ROVER_SUPERVISOR_MODE=active
+EnvironmentFile=-/etc/default/rover-stack
+ExecStart=/usr/bin/python3 -B @REPO@/scripts/rover_units/supervisor.py --feed-user @USER@
+# Stops a health feed left behind by a supervisor that was killed and removes
+# the state file, so the Control Center sees "no supervisor" at once.
+ExecStopPost=/usr/bin/python3 -B @REPO@/scripts/rover_units/supervisor.py --cleanup --feed-user @USER@
+# SIGTERM to the supervisor only: it stops its feed and the step it is running
+# in order (the journal names what was left undone), then the rest is killed.
+KillMode=mixed
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=rover-stack.target
