@@ -1,0 +1,46 @@
+# Control Center image for small ARM boards (the rover's Xavier NX, the TX1).
+# The same as Dockerfile minus the Node stage: it serves the UI build that is
+# tracked in git (ui/dist), so the board needs no `npm install` and no vite
+# build. Rebuild ui/dist on a development machine (`npm run build` in ui/) and
+# commit it whenever ui/src changes; this image serves whatever is checked out.
+#
+# Keep every line up to the UI copy in step with Dockerfile: identical
+# instructions also let Docker reuse the layers of an image built from it.
+#
+#   docker build -f Dockerfile.prebuilt -t rover-control-center:prebuilt .
+# On the rover this is done by scripts/install_rover_control_center.sh.
+FROM python:3.11-slim
+WORKDIR /app
+
+# Install protoc for proto generation
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    protobuf-compiler && \
+    rm -rf /var/lib/apt/lists/*
+
+# Python dependencies
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy application code
+COPY main.py .
+COPY cc/ cc/
+COPY proto/ proto/
+COPY config/ config/
+
+# Generate Python protobuf stubs
+RUN protoc --python_out=proto/ --proto_path=proto/ proto/rover_health.proto
+
+# Copy the prebuilt UI (tracked in git)
+COPY ui/dist /app/static
+
+# A checkout taken while ui/dist was being rebuilt can hold an index.html
+# whose script or stylesheet is missing: the page would load blank. Fail the
+# build instead.
+RUN test -f /app/static/index.html || { echo "ui/dist/index.html is missing"; exit 1; }; \
+    for ref in $(grep -o '/assets/[^"]*' /app/static/index.html); do \
+        test -f "/app/static${ref}" || { echo "ui/dist/index.html refers to ${ref}, which is not in ui/dist"; exit 1; }; \
+    done
+
+EXPOSE 8080
+
+CMD ["python", "main.py"]
