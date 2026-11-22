@@ -21,6 +21,11 @@
  *   mount offset), which misaligns it with other odom sources (e.g.
  *   robot_localization EKF) that define origin at base_link.
  *
+ * Invalid input:
+ *   A message whose pose is not finite (a T265 that lost tracking sends NaN)
+ *   is dropped: nothing is published, no TF is sent and it never becomes the
+ *   latched origin.
+ *
  * Velocity (rigid-body, lever-arm corrected, all quaternions [x,y,z,w]):
  *   v_B  = R_BC * (v_C + ω_C × pos_CB)
  *   ω_B  = R_BC * ω_C
@@ -47,6 +52,8 @@
 
 #include <optional>
 #include <string>
+
+#include "realsense_camera_bringup/odom_validity.hpp"
 
 using nav_msgs::msg::Odometry;
 using geometry_msgs::msg::TransformStamped;
@@ -196,6 +203,19 @@ private:
 
   void callback(const Odometry::SharedPtr msg)
   {
+    // Drop poses that are not finite. A NaN in TF makes every consumer reject
+    // each transform (TF_NAN_INPUT, over 1,000 log lines a minute), and a NaN
+    // latched as origin below would turn all later output into NaN until this
+    // node restarts.
+    if (!realsense_camera_bringup::odom_pose_is_valid(*msg)) {
+      ++dropped_invalid_;
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 30000,
+        "Dropping odometry with a non-finite pose from %s (%zu so far): "
+        "no output and no TF until the source tracks again.",
+        input_topic_.c_str(), dropped_invalid_);
+      return;
+    }
+
     // Rate limiting — skip processing if below minimum interval
     if (min_interval_ns_ > 0) {
       int64_t now_ns = now().nanoseconds();
@@ -333,6 +353,7 @@ private:
   double      max_rate_hz_;
   int64_t     min_interval_ns_ = 0;
   int64_t     last_pub_time_ns_ = 0;
+  size_t      dropped_invalid_ = 0;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 
   bool               tf_cached_      = false;

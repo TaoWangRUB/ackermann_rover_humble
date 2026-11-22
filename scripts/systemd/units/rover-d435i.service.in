@@ -1,8 +1,11 @@
 [Unit]
-Description=Rover: D435i depth camera (waits for its own USB device; after the T265, so its reset can't stall the D435i)
+Description=Rover: D435i depth camera (waits for its own USB device; after the T265, which re-enumerates on the shared USB hub)
 PartOf=rover-stack.target
-# A T265 (re)start begins with its hardware reset, which stalls a streaming
-# D435i on the shared hub: stop the D435i with it and start it again after.
+# After the T265 and restarted with it: the two share a USB hub, and when the
+# T265 re-enumerates (firmware load at every boot, hardware reset with
+# ROVER_T265_HW_RESET=true) a D435i that is already open stalls or crashes
+# (ea7333e, c6c06b0, 84a8ee7). Its infrared projector is also the only thing
+# the T265 can see in a dark room, see rover-t265.
 PartOf=rover-t265.service
 Requires=rover-container.service
 Wants=rover-t265.service
