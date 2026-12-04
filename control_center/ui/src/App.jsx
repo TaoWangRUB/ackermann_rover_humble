@@ -661,6 +661,7 @@ function EgoPlot({
         onPointerUp={onUp}
         onPointerCancel={onUp}
         onPointerLeave={() => setPointer(null)}
+        onDragStart={(event) => event.preventDefault()}
       >
         {costmapDraw && (
           <g className="ego-costmap" transform={`matrix(${costmapDraw.matrix.map((v) => v.toFixed(4)).join(' ')})`}>
