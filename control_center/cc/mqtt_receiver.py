@@ -11,6 +11,7 @@ try:
 except ImportError:
     _PAHO_V2 = False
 
+from cc.ego import EGO_COSTMAP_TOPIC, EGO_TOPIC
 from cc.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
@@ -133,6 +134,21 @@ class MQTTReceiver:
                     self._bus.emit("evt.health.px4", data=health.px4), self._loop)
                 asyncio.run_coroutine_threadsafe(
                     self._bus.emit("evt.health.jetson", data=health.jetson), self._loop)
+
+            elif topic == EGO_TOPIC:
+                # Motion state for the ego view; comes under rover/health/#,
+                # which every Control Center config subscribes to.
+                ego = pb.EgoState()
+                ego.ParseFromString(payload)
+                asyncio.run_coroutine_threadsafe(
+                    self._bus.emit("evt.ego", data=ego), self._loop)
+
+            elif topic == EGO_COSTMAP_TOPIC:
+                # The costmap around the rover, for the ego view.
+                costmap = pb.EgoCostmap()
+                costmap.ParseFromString(payload)
+                asyncio.run_coroutine_threadsafe(
+                    self._bus.emit("evt.ego_costmap", data=costmap), self._loop)
 
             elif topic == "rover/alerts":
                 health = pb.RoverHealth()

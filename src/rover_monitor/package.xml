@@ -19,10 +19,19 @@
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>nav2_msgs</depend>
+  <depend>map_msgs</depend>
   <depend>action_msgs</depend>
 
-  <!-- TF2 for SLAM latency -->
+  <!-- TF2 for SLAM latency and the ego view -->
+  <depend>tf2</depend>
   <depend>tf2_ros</depend>
+
+  <!-- The ego view reads the rover's outline from its URDF -->
+  <depend>urdf</depend>
+
+  <!-- The ego view's costmap layer is sent zlib-compressed -->
+  <build_depend>zlib</build_depend>
+  <exec_depend>zlib</exec_depend>
 
   <!-- PX4 messages -->
   <depend>px4_msgs</depend>

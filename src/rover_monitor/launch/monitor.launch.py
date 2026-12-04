@@ -151,6 +151,21 @@ def _build_container(context):
                 {'use_intra_process_comms': True},
             ],
         ),
+        # The ego view (rover/health/ego): only the telemetry publisher sends
+        # it anywhere, so it runs with it.
+        ComposableNode(
+            package='rover_monitor',
+            plugin='rover_monitor::EgoProbe',
+            name='ego_probe',
+            parameters=[
+                config_file,
+                {'use_sim_time': use_sim_time},
+            ],
+            extra_arguments=[
+                {'use_intra_process_comms': True},
+            ],
+            condition=IfCondition(enable_telemetry),
+        ),
         ComposableNode(
             package='rover_monitor',
             plugin='rover_monitor::TelemetryPublisher',

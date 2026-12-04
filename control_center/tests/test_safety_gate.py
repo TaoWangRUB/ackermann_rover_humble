@@ -238,7 +238,7 @@ class FakeMqtt:
         self.published.append((topic, payload, qos))
 
 
-def send(cmd_type: str, health: pb.RoverHealth) -> tuple[str | None, FakeMqtt]:
+def send(cmd_type: str, health: pb.RoverHealth, params: dict | None = None) -> tuple[str | None, FakeMqtt]:
     """Send a command through the gateway. Return the refusal (or None) and what was published."""
     async def run() -> tuple[str | None, FakeMqtt]:
         bus = EventBus()
@@ -246,7 +246,7 @@ def send(cmd_type: str, health: pb.RoverHealth) -> tuple[str | None, FakeMqtt]:
         mqtt = FakeMqtt()
         gateway = CommandGateway(bus, mqtt, SafetyGate(cache, {}), {})
         try:
-            await gateway.send_command(cmd_type, {})
+            await gateway.send_command(cmd_type, params or {})
         except ValueError as exc:
             return str(exc), mqtt
         return None, mqtt
@@ -276,3 +276,32 @@ def test_disarm_is_published_while_arming_is_refused():
     refusal, mqtt = send("disarm", samples.check_battery_dark())
     assert refusal is None
     assert [topic for topic, _, _ in mqtt.published] == ["rover/cmd/disarm"]
+
+
+# ── A Nav2 goal carries its frame ────────────────────────────────────
+
+
+def _published_goal(mqtt: FakeMqtt) -> pb.NavGoal:
+    assert len(mqtt.published) == 1
+    topic, payload, _qos = mqtt.published[0]
+    assert topic == "rover/cmd/goal"
+    command = pb.RoverCommand()
+    command.ParseFromString(payload)
+    assert command.cmd_type == pb.CMD_NAV_GOAL
+    return command.nav_goal
+
+
+def test_goal_from_the_ego_view_keeps_its_frame_and_pose():
+    # The ego view's goal tool places goals in odom when SLAM has no map pose.
+    refusal, mqtt = send("nav_goal", samples.armed_with_warning(), {
+        "latitude": 2.5, "longitude": -0.75, "altitude": 0.0, "yaw_deg": 90.0, "frame_id": "odom"})
+    assert refusal is None
+    goal = _published_goal(mqtt)
+    assert (goal.latitude, goal.longitude, goal.yaw_deg) == (2.5, -0.75, 90.0)
+    assert goal.frame_id == "odom"
+
+
+def test_goal_without_a_frame_leaves_it_empty_so_the_rover_uses_map():
+    refusal, mqtt = send("nav_goal", samples.armed_with_warning(), {"latitude": 1.0, "longitude": 2.0})
+    assert refusal is None
+    assert _published_goal(mqtt).frame_id == ""

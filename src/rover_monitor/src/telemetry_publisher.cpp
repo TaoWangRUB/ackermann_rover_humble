@@ -155,6 +155,13 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
   }
   start_time_ = std::chrono::steady_clock::now();
 
+  // The ego view goes under rover/health/ so that every Control Center
+  // subscription (rover/health/#) and the rover-hosted Control Center's
+  // mirror bridge take it without a change. An empty topic turns it off.
+  ego_topic_ = this->declare_parameter("publisher.ego_topic", std::string("rover/health/ego"));
+  ego_costmap_topic_ = this->declare_parameter("publisher.ego_costmap_topic",
+    std::string("rover/health/ego_costmap"));
+
   // ROS subscriber for health telemetry
   rclcpp::SubscriptionOptions sub_opts;
   sub_opts.callback_group = cb_group_;
@@ -162,6 +169,17 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
   health_sub_ = this->create_subscription<rover_monitor::msg::RoverHealth>(
     "/monitor/health", 1,
     std::bind(&TelemetryPublisher::on_health, this, std::placeholders::_1), sub_opts);
+
+  if (!ego_topic_.empty()) {
+    ego_sub_ = this->create_subscription<rover_monitor::msg::EgoState>(
+      "/monitor/ego", 1,
+      std::bind(&TelemetryPublisher::on_ego, this, std::placeholders::_1), sub_opts);
+  }
+  if (!ego_costmap_topic_.empty()) {
+    ego_costmap_sub_ = this->create_subscription<rover_monitor::msg::EgoCostmap>(
+      "/monitor/ego_costmap", 1,
+      std::bind(&TelemetryPublisher::on_ego_costmap, this, std::placeholders::_1), sub_opts);
+  }
 
   // PX4 vehicle command publisher
   vehicle_cmd_pub_ = this->create_publisher<px4_msgs::msg::VehicleCommand>(
@@ -690,10 +708,13 @@ void TelemetryPublisher::handle_nav_goal(const std::string & cmd_id,
   }
 
   const auto & goal = cmd.nav_goal();
+  // The ego view sends the frame it placed the goal in; the Navigation card
+  // sends none and means "map".
+  const std::string goal_frame = goal.frame_id().empty() ? std::string("map") : goal.frame_id();
   RCLCPP_INFO(this->get_logger(),
-    "NAV_GOAL command: cmd_id=%s x=%.3f y=%.3f z=%.3f yaw=%.1f",
+    "NAV_GOAL command: cmd_id=%s x=%.3f y=%.3f z=%.3f yaw=%.1f in %s",
     cmd_id.c_str(), goal.latitude(), goal.longitude(),
-    goal.altitude(), goal.yaw_deg());
+    goal.altitude(), goal.yaw_deg(), goal_frame.c_str());
 
   if (!nav2_client_->wait_for_action_server(std::chrono::seconds(1))) {
     {
@@ -723,7 +744,7 @@ void TelemetryPublisher::handle_nav_goal(const std::string & cmd_id,
 
   NavigateToPose::Goal nav_goal;
   nav_goal.pose.header.stamp = this->now();
-  nav_goal.pose.header.frame_id = "map";
+  nav_goal.pose.header.frame_id = goal_frame;
   nav_goal.pose.pose.position.x = goal.latitude();
   nav_goal.pose.pose.position.y = goal.longitude();
   nav_goal.pose.pose.position.z = goal.altitude();
@@ -1692,6 +1713,140 @@ void TelemetryPublisher::on_health(rover_monitor::msg::RoverHealth::ConstSharedP
         "MQTT alert publish failed: %s", e.what());
       mqtt_connected_ = false;
     }
+  }
+}
+
+std::string TelemetryPublisher::serialise_ego(const rover_monitor::msg::EgoState & msg) const
+{
+  rover_monitor_proto::EgoState pb;
+  pb.set_seq(msg.seq);
+  pb.set_timestamp(msg.timestamp);
+  pb.set_base_frame(msg.base_frame);
+
+  pb.set_cmd_valid(msg.cmd_valid);
+  pb.set_cmd_vx(msg.cmd_vx);
+  pb.set_cmd_wz(msg.cmd_wz);
+  pb.set_cmd_age_ms(msg.cmd_age_ms);
+  pb.set_cmd_topic(msg.cmd_topic);
+
+  pb.set_odom_valid(msg.odom_valid);
+  pb.set_odom_vx(msg.odom_vx);
+  pb.set_odom_vy(msg.odom_vy);
+  pb.set_odom_wz(msg.odom_wz);
+  pb.set_odom_age_ms(msg.odom_age_ms);
+  pb.set_odom_topic(msg.odom_topic);
+
+  pb.set_map_valid(msg.map_valid);
+  pb.set_map_x(msg.map_x);
+  pb.set_map_y(msg.map_y);
+  pb.set_map_yaw(msg.map_yaw);
+
+  auto copy_path = [](const rover_monitor::msg::EgoPath & in, rover_monitor_proto::EgoPath * out) {
+      out->mutable_x()->Reserve(static_cast<int>(in.x.size()));
+      out->mutable_y()->Reserve(static_cast<int>(in.y.size()));
+      for (const float x : in.x) {out->add_x(x);}
+      for (const float y : in.y) {out->add_y(y);}
+      out->set_status(in.status);
+      out->set_age_ms(in.age_ms);
+      out->set_frame_id(in.frame_id);
+    };
+  copy_path(msg.global_plan, pb.mutable_global_plan());
+  copy_path(msg.local_plan, pb.mutable_local_plan());
+
+  pb.set_goal_valid(msg.goal_valid);
+  pb.set_goal_x(msg.goal_x);
+  pb.set_goal_y(msg.goal_y);
+  pb.set_goal_yaw(msg.goal_yaw);
+
+  // Left out until the probe has read the URDF: the page then draws a
+  // placeholder instead of an outline it would have to guess.
+  if (msg.geometry.valid) {
+    auto * geometry = pb.mutable_geometry();
+    geometry->set_robot_name(msg.geometry.robot_name);
+    for (const auto & wheel_msg : msg.geometry.wheels) {
+      auto * wheel = geometry->add_wheels();
+      wheel->set_x(wheel_msg.x);
+      wheel->set_y(wheel_msg.y);
+      wheel->set_radius(wheel_msg.radius);
+      wheel->set_width(wheel_msg.width);
+      wheel->set_steerable(wheel_msg.steerable);
+    }
+    geometry->set_has_body(msg.geometry.has_body);
+    geometry->set_body_min_x(msg.geometry.body_min_x);
+    geometry->set_body_max_x(msg.geometry.body_max_x);
+    geometry->set_body_min_y(msg.geometry.body_min_y);
+    geometry->set_body_max_y(msg.geometry.body_max_y);
+    geometry->set_wheelbase_m(msg.geometry.wheelbase_m);
+    geometry->set_max_steer_rad(msg.geometry.max_steer_rad);
+  }
+
+  pb.set_costmap_pose_valid(msg.costmap_pose_valid);
+  pb.set_costmap_frame(msg.costmap_frame);
+  pb.set_costmap_x(msg.costmap_x);
+  pb.set_costmap_y(msg.costmap_y);
+  pb.set_costmap_yaw(msg.costmap_yaw);
+  pb.set_odom_pose_valid(msg.odom_pose_valid);
+  pb.set_odom_frame(msg.odom_frame);
+  pb.set_odom_pose_x(msg.odom_pose_x);
+  pb.set_odom_pose_y(msg.odom_pose_y);
+  pb.set_odom_pose_yaw(msg.odom_pose_yaw);
+
+  std::string payload;
+  pb.SerializeToString(&payload);
+  return payload;
+}
+
+std::string TelemetryPublisher::serialise_ego_costmap(
+  const rover_monitor::msg::EgoCostmap & msg) const
+{
+  rover_monitor_proto::EgoCostmap pb;
+  pb.set_seq(msg.seq);
+  pb.set_timestamp(msg.timestamp);
+  pb.set_source_topic(msg.source_topic);
+  pb.set_frame_id(msg.frame_id);
+  pb.set_resolution(msg.resolution);
+  pb.set_width(msg.width);
+  pb.set_height(msg.height);
+  pb.set_origin_x(msg.origin_x);
+  pb.set_origin_y(msg.origin_y);
+  pb.set_origin_yaw(msg.origin_yaw);
+  pb.set_age_ms(msg.age_ms);
+  pb.set_encoding(msg.encoding);
+  pb.set_cells(msg.cells.data(), msg.cells.size());
+
+  std::string payload;
+  pb.SerializeToString(&payload);
+  return payload;
+}
+
+void TelemetryPublisher::on_ego_costmap(rover_monitor::msg::EgoCostmap::ConstSharedPtr msg)
+{
+  mqtt_connected_ = mqtt_client_ && mqtt_client_->is_connected();
+  if (!mqtt_connected_) { return; }
+
+  const std::string payload = serialise_ego_costmap(*msg);
+  try {
+    mqtt_client_->publish(ego_costmap_topic_, payload.data(), payload.size(), telemetry_qos_,
+      false);
+  } catch (const mqtt::exception & e) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+      "MQTT ego costmap publish failed: %s", e.what());
+    mqtt_connected_ = false;
+  }
+}
+
+void TelemetryPublisher::on_ego(rover_monitor::msg::EgoState::ConstSharedPtr msg)
+{
+  mqtt_connected_ = mqtt_client_ && mqtt_client_->is_connected();
+  if (!mqtt_connected_) { return; }
+
+  const std::string payload = serialise_ego(*msg);
+  try {
+    mqtt_client_->publish(ego_topic_, payload.data(), payload.size(), telemetry_qos_, false);
+  } catch (const mqtt::exception & e) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+      "MQTT ego publish failed: %s", e.what());
+    mqtt_connected_ = false;
   }
 }
 

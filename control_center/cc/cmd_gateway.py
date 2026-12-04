@@ -131,6 +131,8 @@ class CommandGateway:
             cmd.nav_goal.longitude = params.get("longitude", 0.0)
             cmd.nav_goal.altitude = params.get("altitude", 0.0)
             cmd.nav_goal.yaw_deg = params.get("yaw_deg", 0.0)
+            # The frame of the pose; empty means "map" (the Navigation card).
+            cmd.nav_goal.frame_id = str(params.get("frame_id", "") or "")
         elif cmd_type == "set_mode":
             cmd.set_mode.mode_name = params.get("mode_name", "")
         elif cmd_type == "set_param":
