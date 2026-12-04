@@ -4,6 +4,8 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rover_monitor/msg/rover_health.hpp>
 #include <rover_monitor/msg/nav2_status.hpp>
+#include <rover_monitor/msg/ego_costmap.hpp>
+#include <rover_monitor/msg/ego_state.hpp>
 #include <rover_monitor/network_files.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -45,6 +47,14 @@ private:
 
   // --- Outbound telemetry ---
   void on_health(rover_monitor::msg::RoverHealth::ConstSharedPtr msg);
+  // The ego view (EgoProbe, /monitor/ego): sent on as it comes, at the
+  // probe's rate, on ego_topic_ (QoS telemetry_qos_, not retained).
+  void on_ego(rover_monitor::msg::EgoState::ConstSharedPtr msg);
+  std::string serialise_ego(const rover_monitor::msg::EgoState & msg) const;
+  // The ego view's costmap layer (EgoProbe, /monitor/ego_costmap): sent on
+  // as it comes on ego_costmap_topic_ (QoS telemetry_qos_, not retained).
+  void on_ego_costmap(rover_monitor::msg::EgoCostmap::ConstSharedPtr msg);
+  std::string serialise_ego_costmap(const rover_monitor::msg::EgoCostmap & msg) const;
   void connect_mqtt();
   void on_nav2_status_timer();
   void publish_nav2_status();
@@ -122,8 +132,12 @@ private:
   // queue, so messages can be missed if multiple modes register together.
   void on_mode_announce(std_msgs::msg::String::ConstSharedPtr msg);
 
-  // ROS subscriber
+  // ROS subscribers
   rclcpp::Subscription<rover_monitor::msg::RoverHealth>::SharedPtr health_sub_;
+  rclcpp::Subscription<rover_monitor::msg::EgoState>::SharedPtr ego_sub_;
+  std::string ego_topic_{"rover/health/ego"};
+  rclcpp::Subscription<rover_monitor::msg::EgoCostmap>::SharedPtr ego_costmap_sub_;
+  std::string ego_costmap_topic_{"rover/health/ego_costmap"};
 
   // Callback group
   rclcpp::CallbackGroup::SharedPtr cb_group_;

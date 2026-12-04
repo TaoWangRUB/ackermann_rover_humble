@@ -19,10 +19,14 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(nav2_msgs REQUIRED)
+find_package(map_msgs REQUIRED)
 find_package(action_msgs REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(urdf REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(Protobuf REQUIRED)
+find_package(ZLIB REQUIRED)
 
 # Optional: px4_msgs may not be available in all build environments
 find_package(px4_msgs REQUIRED)
@@ -39,6 +43,11 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ReadinessItem.msg"
   "msg/Readiness.msg"
   "msg/RoverHealth.msg"
+  "msg/EgoWheel.msg"
+  "msg/EgoGeometry.msg"
+  "msg/EgoPath.msg"
+  "msg/EgoState.msg"
+  "msg/EgoCostmap.msg"
   DEPENDENCIES std_msgs
 )
 
@@ -57,6 +66,9 @@ add_library(${PROJECT_NAME}_components SHARED
   src/readiness.cpp
   src/network_files.cpp
   src/telemetry_publisher.cpp
+  src/ego_geometry.cpp
+  src/ego_costmap.cpp
+  src/ego_probe.cpp
   ${PROTO_SRCS}
 )
 
@@ -75,8 +87,11 @@ ament_target_dependencies(${PROJECT_NAME}_components
   std_msgs
   nav_msgs
   nav2_msgs
+  map_msgs
   action_msgs
+  tf2
   tf2_ros
+  urdf
   rclcpp_action
   px4_msgs
 )
@@ -84,6 +99,7 @@ ament_target_dependencies(${PROJECT_NAME}_components
 target_link_libraries(${PROJECT_NAME}_components
   ${Protobuf_LIBRARIES}
   PahoMqttCpp::paho-mqttpp3
+  ZLIB::ZLIB
 )
 
 # Use typesupport from generated messages
@@ -111,6 +127,10 @@ rclcpp_components_register_node(${PROJECT_NAME}_components
   PLUGIN "rover_monitor::TelemetryPublisher"
   EXECUTABLE telemetry_publisher
 )
+rclcpp_components_register_node(${PROJECT_NAME}_components
+  PLUGIN "rover_monitor::EgoProbe"
+  EXECUTABLE ego_probe
+)
 
 # --- Install ---
 install(TARGETS ${PROJECT_NAME}_components
@@ -137,8 +157,9 @@ install(DIRECTORY proto/
 
 # --- Tests ---
 # The readiness rules, the PX4 reason codes, the two text parsers, the
-# brightness sampler and the rover network files have no ROS dependencies, so
-# each test is built from the plain sources and runs without a ROS graph.
+# brightness sampler, the rover network files and the ego view's URDF outline,
+# path thinning and costmap layer have no ROS graph dependencies, so each test
+# is built from the plain sources and runs without a ROS graph.
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
 
@@ -147,10 +168,18 @@ if(BUILD_TESTING)
   ament_add_gtest(test_px4_preflight test/test_px4_preflight.cpp)
   ament_add_gtest(test_image_brightness test/test_image_brightness.cpp)
   ament_add_gtest(test_network_files test/test_network_files.cpp src/network_files.cpp)
+  ament_add_gtest(test_ego_geometry test/test_ego_geometry.cpp src/ego_geometry.cpp)
+  if(TARGET test_ego_geometry)
+    ament_target_dependencies(test_ego_geometry urdf)
+  endif()
+  ament_add_gtest(test_ego_costmap test/test_ego_costmap.cpp src/ego_costmap.cpp)
+  if(TARGET test_ego_costmap)
+    target_link_libraries(test_ego_costmap ZLIB::ZLIB)
+  endif()
 
   foreach(test_target
       test_readiness test_readiness_parsers test_px4_preflight test_image_brightness
-      test_network_files)
+      test_network_files test_ego_geometry test_ego_costmap)
     if(TARGET ${test_target})
       target_include_directories(${test_target} PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -182,8 +211,11 @@ ament_export_dependencies(
   std_msgs
   nav_msgs
   nav2_msgs
+  map_msgs
   action_msgs
+  tf2
   tf2_ros
+  urdf
   rclcpp_action
   px4_msgs
 )

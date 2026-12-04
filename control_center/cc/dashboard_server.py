@@ -7,6 +7,7 @@ import socket
 import sys
 from typing import Any
 
+from cc.ego import costmap_to_dict, ego_to_dict
 from cc.event_bus import EventBus
 from cc.telemetry_cache import TelemetryCache
 
@@ -155,6 +156,12 @@ class DashboardServer:
         self._health_ws_clients: set[Any] = set()
         self._alert_ws_clients: set[Any] = set()
         self._cmd_ack_ws_clients: set[Any] = set()
+        self._ego_ws_clients: set[Any] = set()
+        self._ego_costmap_ws_clients: set[Any] = set()
+        # Latest motion state and costmap (ego view) as the page reads them;
+        # None until the rover sends one (older rover software never does).
+        self._ego: dict | None = None
+        self._ego_costmap: dict | None = None
         self._hw_mode: dict[str, str] = {}
 
         if HAS_FASTAPI:
@@ -167,6 +174,8 @@ class DashboardServer:
         bus.subscribe("evt.alert", self._broadcast_alert)
         bus.subscribe("evt.cmd_ack_resolved", self._broadcast_cmd_ack)
         bus.subscribe("evt.px4_hw", self._on_px4_hw)
+        bus.subscribe("evt.ego", self._on_ego)
+        bus.subscribe("evt.ego_costmap", self._on_ego_costmap)
 
     def _build_app(self) -> None:
         self._app = FastAPI(title="Rover Control Center")
@@ -229,6 +238,16 @@ class DashboardServer:
             logger.info("HW mode updated: %s", self._hw_mode)
             return self._hw_mode
 
+        @self._app.get("/api/ego")
+        async def get_ego() -> dict:
+            # The latest motion state, or {} before the first one.
+            return self._ego or {}
+
+        @self._app.get("/api/ego_costmap")
+        async def get_ego_costmap() -> dict:
+            # The latest costmap around the rover, or {} before the first one.
+            return self._ego_costmap or {}
+
         @self._app.get("/api/health/history")
         async def get_health_history() -> dict:
             # Return current cache snapshot (InfluxDB has historical data)
@@ -281,6 +300,34 @@ class DashboardServer:
             except WebSocketDisconnect:
                 self._alert_ws_clients.discard(ws)
 
+        @self._app.websocket("/ws/ego")
+        async def ws_ego(ws: WebSocket) -> None:
+            await ws.accept()
+            self._ego_ws_clients.add(ws)
+            try:
+                # The last one first, as for health: the page tells a replay
+                # from a live message by its seq.
+                if self._ego is not None:
+                    await ws.send_text(json.dumps(self._ego, separators=(",", ":")))
+                while True:
+                    await ws.receive_text()
+            except WebSocketDisconnect:
+                self._ego_ws_clients.discard(ws)
+
+        @self._app.websocket("/ws/ego_costmap")
+        async def ws_ego_costmap(ws: WebSocket) -> None:
+            await ws.accept()
+            self._ego_costmap_ws_clients.add(ws)
+            try:
+                # The last costmap first: the rover sends none while Nav2
+                # leaves it unchanged, so a page opened then would wait.
+                if self._ego_costmap is not None:
+                    await ws.send_text(json.dumps(self._ego_costmap, separators=(",", ":")))
+                while True:
+                    await ws.receive_text()
+            except WebSocketDisconnect:
+                self._ego_costmap_ws_clients.discard(ws)
+
         @self._app.websocket("/ws/cmd_ack")
         async def ws_cmd_ack(ws: WebSocket) -> None:
             await ws.accept()
@@ -318,6 +365,32 @@ class DashboardServer:
     async def _on_px4_hw(self, data: Any = None, **kwargs: Any) -> None:
         if isinstance(data, dict):
             self._px4_hw = data
+
+    async def _on_ego(self, data: Any = None, **kwargs: Any) -> None:
+        if data is None:
+            return
+        self._ego = ego_to_dict(data)
+        await self._send_to_each(self._ego_ws_clients, self._ego)
+
+    async def _on_ego_costmap(self, data: Any = None, **kwargs: Any) -> None:
+        if data is None:
+            return
+        self._ego_costmap = costmap_to_dict(data)
+        await self._send_to_each(self._ego_costmap_ws_clients, self._ego_costmap)
+
+    @staticmethod
+    async def _send_to_each(clients: set[Any], message: dict) -> None:
+        """Sends one JSON message to every client; a client that fails is dropped."""
+        if not clients:
+            return
+        payload = json.dumps(message, separators=(",", ":"))
+        dead: set[Any] = set()
+        for ws in clients:
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                dead.add(ws)
+        clients -= dead
 
     async def _broadcast_health(self, data: Any = None, **kwargs: Any) -> None:
         if not self._health_ws_clients or not MessageToDict:

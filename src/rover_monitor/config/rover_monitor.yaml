@@ -54,6 +54,41 @@
           - "GPU-therm"
         gpu_load_path: "/sys/devices/gpu.0/load"
 
+    # --- Ego view (Control Center) ---
+    # The rover's motion state in base_link: commanded and measured velocity,
+    # Nav2's global plan and the controller's chosen trajectory, the outline
+    # from the URDF (ego_probe, sent as rover/health/ego). Write numbers with
+    # a decimal point where the default has one.
+    ego:
+      rate_hz: 5.0            # while commanded, moving or navigating
+      idle_rate_hz: 1.0       # otherwise
+      base_frame: "ackermann/base_link"
+      map_frame: "map"
+      odom_frame: "odom"      # the odometry frame: the page's odom view and the driven trail
+      cmd_vel_topic: "/cmd_vel"           # what PX4 executes
+      odom_topic: "/t265/odom_base"       # the odometry Nav2 uses
+      global_plan_topic: "/plan"
+      local_plan_topic: "/optimal_trajectory"  # MPPI, published with visualize: true
+      robot_description_topic: "/robot_description"
+      cmd_timeout_s: 1.0      # older: "no command" (RoverManual stops after 2 s)
+      odom_timeout_s: 0.5
+      global_plan_max_age_s: 5.0  # Nav2 replans about once a second while it drives
+      local_plan_max_age_s: 1.0   # MPPI sends one per control cycle (10 Hz)
+      tf_max_age_s: 5.0       # an older map -> base_link chain is not used
+      moving_speed_mps: 0.02
+      global_plan_max_points: 300
+      local_plan_max_points: 80
+      min_point_spacing_m: 0.05
+      # Nav2's local costmap (8 x 8 m at 5 cm = 25,600 cells) as one class per
+      # cell, zlib-compressed: about 1-3 KB per message. Sent as
+      # rover/health/ego_costmap only when Nav2 changed it. Empty topic: off.
+      costmap_topic: "/local_costmap/costmap"
+      costmap_updates_topic: "/local_costmap/costmap_updates"
+      costmap_rate_hz: 1.0        # while commanded, moving or navigating
+      costmap_idle_period_s: 5.0  # otherwise; 0.0 sends none while idle
+      costmap_max_age_s: 5.0      # unchanged for longer: not sent, pose invalid
+      costmap_downsample: 1       # 2 merges cells 2 x 2 (10 cm) for a slow link
+
     # --- Alert thresholds ---
     alerts:
       cam_stutter_delta_ms: 99.0

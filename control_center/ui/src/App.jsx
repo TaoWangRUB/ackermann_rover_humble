@@ -5,6 +5,14 @@ import {
   DEFAULT_MODE, buildReadinessView, cameraBrightness, getReadiness, isExternalMode, isTooDark,
 } from './readiness';
 import { buildNetworkView } from './network';
+import {
+  COST_CLASS_TEXT, DEFAULT_RANGE_M, DEFAULT_VIEW, EGO_RANGES_M, PREDICT_HORIZON_S, appendTrail, arrowPoints,
+  axesKey, baseToFrame, buildEgoView, costmapClassAt, costmapDrawing, decodeCostmapCells, describePoint,
+  fixedFrameOf, frameOriginLabel, frameOriginMarker, goalAnchor, goalCommandParams, goalWithHeading,
+  pendingGoalView, resolveView, roverMarker, roverMarkerLabel, savedFollow, savedView, trailInBase, viewAnchor,
+  goalLabel, goalMarker, lastHeading, makeTransform, nearestPoint, placeLabels, rangeRings,
+  roverShapes, savedRange, svgPoints, tipLabel, zoomIn, zoomOut,
+} from './ego';
 
 const WS_PROTO = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 const WS_BASE = `${WS_PROTO}//${window.location.host}`;
@@ -396,6 +404,722 @@ function ReadinessCard({ view }) {
               <span className="ready-note-part">{note.part || note.code}</span>
               <span>{note.text}</span>
             </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+// ── Ego view ─────────────────────────────────────────────────────────
+
+// The plot's width follows its column; its height follows the width.
+function useElementWidth() {
+  const ref = useRef(null);
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return undefined;
+    const update = () => setWidth(Math.round(element.getBoundingClientRect().width));
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return [ref, width];
+}
+
+function useSavedRange() {
+  const [rangeM, setRangeM] = useState(() => {
+    try { return savedRange(localStorage.getItem('cc-ego-range')); } catch { return DEFAULT_RANGE_M; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('cc-ego-range', String(rangeM)); } catch { /* storage unavailable */ }
+  }, [rangeM]);
+  return [rangeM, setRangeM];
+}
+
+// The view's frame: rover (base_link, forward up), odom or map.
+function useSavedView() {
+  const [mode, setMode] = useState(() => {
+    try { return savedView(localStorage.getItem('cc-ego-view')); } catch { return DEFAULT_VIEW; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('cc-ego-view', mode); } catch { /* storage unavailable */ }
+  }, [mode]);
+  return [mode, setMode];
+}
+
+// Whether a fixed view follows the rover (default) or is held at its frame's origin.
+function useSavedFollow() {
+  const [follow, setFollow] = useState(() => {
+    try { return savedFollow(localStorage.getItem('cc-ego-follow')); } catch { return true; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('cc-ego-follow', follow ? 'on' : 'off'); } catch { /* storage unavailable */ }
+  }, [follow]);
+  return [follow, setFollow];
+}
+
+// Where the rover has been, from the motion states as they arrive (ego.js
+// appendTrail keeps the last minute, in odom).
+function useTrail(ego) {
+  const [trail, setTrail] = useState([]);
+  useEffect(() => {
+    setTrail((current) => appendTrail(current, ego, Date.now()));
+  }, [ego]);
+  return trail;
+}
+
+// Whether the costmap layer is drawn. The rover sends it either way.
+function useSavedCostmapToggle() {
+  const [shown, setShown] = useState(() => {
+    try { return localStorage.getItem('cc-ego-costmap') !== 'off'; } catch { return true; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('cc-ego-costmap', shown ? 'on' : 'off'); } catch { /* storage unavailable */ }
+  }, [shown]);
+  return [shown, setShown];
+}
+
+// The costmap arrives compressed and is inflated asynchronously, so the
+// decoded cells follow the message in state: null until one is decoded, then
+// the latest message with its cells.
+function useDecodedCostmap(message) {
+  const [decoded, setDecoded] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    // /api/ego_costmap answers {} before the rover sent anything.
+    if (!message || typeof message.seq !== 'number') return undefined;
+    decodeCostmapCells(message).then((cells) => {
+      if (!cancelled) setDecoded(cells ? { ...message, cells } : null);
+    });
+    return () => { cancelled = true; };
+  }, [message]);
+  return decoded;
+}
+
+// The lines lie on top of each other while the rover follows its plan, so
+// they are told apart by width as well as colour: the local trajectory is a
+// wide see-through band, the measured line is wide, the command line thin.
+// Where all three coincide the command shows as a core inside the measured
+// line, inside the band.
+function SeriesLine({ points, kind }) {
+  if (!points) return null;
+  return <polyline className={`ego-line ego-${kind}`} points={points} />;
+}
+
+function Swatch({ kind }) {
+  if (kind === 'costmap') {
+    // The costmap's shades, light to dark: near an obstacle, too close, obstacle.
+    return (
+      <svg className="ego-swatch" width="26" height="12" aria-hidden="true">
+        <rect className="ego-cost ego-cost-near" x="1" y="1" width="8" height="10" />
+        <rect className="ego-cost ego-cost-tooClose" x="9" y="1" width="8" height="10" />
+        <rect className="ego-cost ego-cost-obstacle" x="17" y="1" width="8" height="10" />
+      </svg>
+    );
+  }
+  return (
+    <svg className="ego-swatch" width="26" height="12" aria-hidden="true">
+      {kind === 'goal'
+        ? <circle className="ego-goal" cx="13" cy="6" r="3.5" />
+        : <line className={`ego-line ego-${kind}`} x1="3" y1="6" x2="23" y2="6" />}
+    </svg>
+  );
+}
+
+// resolved: the view's frame and rotation (ego.js resolveView); trail: the
+// driven trail in base_link, or null.
+function EgoPlot({
+  view, width, height, rangeM, showCostmap, ego, resolved, anchor, trail, goalTool, pendingGoal, onPendingGoal,
+}) {
+  const [pointer, setPointer] = useState(null);
+  // While the goal tool is active: where the pointer went down and the goal
+  // anchored there, fixed in the world; the drag that follows sets the heading.
+  const [drag, setDrag] = useState(null);
+  const t = makeTransform({ width, height, rangeM, rotation: resolved.rotation, anchor });
+  const axes = axesKey(t, resolved);
+  // A goal placed in a fixed view is fixed in that view's frame.
+  const goalFrame = resolved.pose ? resolved.frame : null;
+  const pendingView = pendingGoalView(pendingGoal, ego, t);
+  const rings = rangeRings(t, rangeM);
+  // The costmap lies under everything else, in its own cell coordinates.
+  const costmapDraw = view.hasData && showCostmap ? costmapDrawing(view.costmap, t) : null;
+
+  const series = [];
+  const labels = [];
+  let shapes = null;
+  let goal = null;
+  let origin = null;
+  let rover = null;
+  if (view.hasData) {
+    const { command, measured, globalPlan, localPlan } = view;
+    if (trail) series.push({ key: 'trail', label: 'Driven trail', x: trail.x, y: trail.y });
+    if (localPlan.shown) series.push({ key: 'local', label: 'Local trajectory', x: localPlan.x, y: localPlan.y });
+    if (globalPlan.shown) series.push({ key: 'global', label: 'Global plan', x: globalPlan.x, y: globalPlan.y });
+    if (measured.arc.x.length) series.push({ key: 'meas', label: 'Measured, next 2 s', ...measured.arc });
+    if (command.arc.x.length) series.push({ key: 'cmd', label: 'Command, next 2 s', ...command.arc });
+    shapes = roverShapes(view.geometry, t, view.wheelSteerRad);
+    goal = goalMarker(view.goal, t);
+    origin = frameOriginMarker(resolved, t);
+    rover = roverMarker(t);
+    labels.push(
+      roverMarkerLabel(rover, t),
+      tipLabel(command.arc, t, 'left', 'cmd'),
+      tipLabel(measured.arc, t, 'right', 'meas'),
+      goalLabel(goal, t),
+      localPlan.shown
+        ? tipLabel({ x: localPlan.x, y: localPlan.y, endHeading: lastHeading(localPlan.x, localPlan.y) }, t, 'right', 'local')
+        : null,
+      frameOriginLabel(origin, t),
+    );
+  }
+  const placed = placeLabels(labels, width, height);
+  const arrows = series.filter((item) => item.key === 'cmd' || item.key === 'meas').map((item) => {
+    const n = item.x.length;
+    const [sx, sy] = t.toScreen(item.x[n - 1], item.y[n - 1]);
+    return { key: item.key, points: arrowPoints(sx, sy, t.angle(item.endHeading)) };
+  });
+  const near = pointer ? nearestPoint(series, pointer.sx, pointer.sy, t) : null;
+  const cellClass = pointer && costmapDraw
+    ? costmapClassAt(view.costmap.costmap, view.costmap.cells, view.costmap.pose, pointer.x, pointer.y)
+    : null;
+
+  const pointAt = (event) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    return { sx: event.clientX - box.left, sy: event.clientY - box.top };
+  };
+  const onPointer = (event) => {
+    const { sx, sy } = pointAt(event);
+    const [x, y] = t.toBase(sx, sy);
+    setPointer({ sx, sy, x, y });
+  };
+  const onDown = (event) => {
+    onPointer(event);
+    if (!goalTool) return;
+    const at = pointAt(event);
+    const anchor = goalAnchor(at.sx, at.sy, t, ego, goalFrame);
+    if (!anchor) return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    setDrag({ at, anchor });
+    onPendingGoal(goalWithHeading(anchor, at, at, t, ego));
+  };
+  const onMove = (event) => {
+    onPointer(event);
+    if (drag) onPendingGoal(goalWithHeading(drag.anchor, drag.at, pointAt(event), t, ego));
+  };
+  const onUp = (event) => {
+    if (!drag) return;
+    onPendingGoal(goalWithHeading(drag.anchor, drag.at, pointAt(event), t, ego));
+    setDrag(null);
+  };
+
+  const summary = view.hasData
+    ? `Ego view in ${resolved.frame}: command ${view.command.speed}, measured ${view.measured.speed}, `
+      + `global plan ${view.globalPlan.text}, local trajectory ${view.localPlan.text}.`
+    : 'Ego view: no motion data yet.';
+  const pointsFor = (key) => {
+    const item = series.find((s) => s.key === key);
+    return item ? svgPoints(item.x, item.y, t) : null;
+  };
+  // Room on the left for an axis that points left (base_link's y in the rover view).
+  const [axisX, axisY] = [42, height - 24];
+  // One axis of the corner key: a line with an arrowhead and its letter past the tip.
+  const axisArrow = (angle, letter) => {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const dx = cos * 28;
+    return (
+      <g key={letter}>
+        <line x1={axisX} y1={axisY} x2={axisX + cos * 20} y2={axisY + sin * 20} />
+        <polygon points={arrowPoints(axisX + cos * 22, axisY + sin * 22, angle, 6, 3)} />
+        <text x={axisX + dx} y={axisY + sin * 28} textAnchor={dx > 3 ? 'start' : dx < -3 ? 'end' : 'middle'} dominantBaseline="middle">
+          {letter}
+        </text>
+      </g>
+    );
+  };
+  const world = pointer && resolved.pose ? baseToFrame(resolved.pose, pointer.x, pointer.y) : null;
+
+  return (
+    <>
+      <svg
+        className={`ego-svg${goalTool ? ' is-goal-tool' : ''}`}
+        width={width}
+        height={height}
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={summary}
+        onPointerMove={onMove}
+        onPointerDown={onDown}
+        onPointerUp={onUp}
+        onPointerCancel={onUp}
+        onPointerLeave={() => setPointer(null)}
+      >
+        {costmapDraw && (
+          <g className="ego-costmap" transform={`matrix(${costmapDraw.matrix.map((v) => v.toFixed(4)).join(' ')})`}>
+            {['unknown', 'near', 'tooClose', 'obstacle'].map((name) => costmapDraw.paths[name] && (
+              <path key={name} className={`ego-cost ego-cost-${name}`} d={costmapDraw.paths[name]} />
+            ))}
+          </g>
+        )}
+        <g className="ego-grid">
+          <line className="ego-axis" x1={t.cx} y1="0" x2={t.cx} y2={height} />
+          <line className="ego-axis" x1="0" y1={t.cy} x2={width} y2={t.cy} />
+          {rings.map((ring) => (
+            <circle key={ring.radiusM} className="ego-ring" cx={t.cx} cy={t.cy} r={ring.radiusPx} />
+          ))}
+          {rings.filter((ring) => ring.label).map((ring) => (
+            <text key={`l${ring.radiusM}`} className="ego-ring-label" x={t.cx + ring.radiusPx + 3} y={t.cy - 4}>
+              {ring.label}
+            </text>
+          ))}
+        </g>
+
+        <SeriesLine points={pointsFor('trail')} kind="trail" />
+        <SeriesLine points={pointsFor('global')} kind="global" />
+        <SeriesLine points={pointsFor('local')} kind="local" />
+        <SeriesLine points={pointsFor('meas')} kind="meas" />
+        <SeriesLine points={pointsFor('cmd')} kind="cmd" />
+        {arrows.map((arrow) => (
+          <polygon key={arrow.key} className={`ego-arrow ego-${arrow.key}`} points={arrow.points} />
+        ))}
+
+        {origin && origin.inside && (
+          <g className="ego-frame-origin" aria-hidden="true">
+            {[origin.xAngle, origin.yAngle].map((angle) => (
+              <g key={angle}>
+                <line
+                  x1={origin.sx}
+                  y1={origin.sy}
+                  x2={origin.sx + Math.cos(angle) * 16}
+                  y2={origin.sy + Math.sin(angle) * 16}
+                />
+                <polygon points={arrowPoints(origin.sx + Math.cos(angle) * 18, origin.sy + Math.sin(angle) * 18, angle, 6, 3)} />
+              </g>
+            ))}
+            <circle cx={origin.sx} cy={origin.sy} r="3" />
+          </g>
+        )}
+        {origin && !origin.inside && (
+          <polygon className="ego-frame-origin-arrow" points={arrowPoints(origin.sx, origin.sy, origin.pointerAngle, 13, 6)} />
+        )}
+        {goal && goal.inside && (
+          <g className="ego-goal-mark">
+            <line
+              className="ego-goal-heading"
+              x1={goal.sx}
+              y1={goal.sy}
+              x2={goal.sx + Math.cos(t.angle(goal.heading)) * 14}
+              y2={goal.sy + Math.sin(t.angle(goal.heading)) * 14}
+            />
+            <circle className="ego-goal" cx={goal.sx} cy={goal.sy} r="6" />
+          </g>
+        )}
+        {goal && !goal.inside && (
+          <polygon className="ego-goal-arrow" points={arrowPoints(goal.sx, goal.sy, goal.pointerAngle, 13, 6)} />
+        )}
+        {rover && (
+          <polygon className="ego-rover-arrow" points={arrowPoints(rover.sx, rover.sy, rover.pointerAngle, 16, 7)} />
+        )}
+        {pendingView?.placed && pendingView.inside && (() => {
+          const angle = t.angle(pendingView.yaw);
+          return (
+            <g className="ego-pending-goal" aria-hidden="true">
+              <line
+                x1={pendingView.sx}
+                y1={pendingView.sy}
+                x2={pendingView.sx + Math.cos(angle) * 18}
+                y2={pendingView.sy + Math.sin(angle) * 18}
+              />
+              <polygon points={arrowPoints(pendingView.sx + Math.cos(angle) * 24, pendingView.sy + Math.sin(angle) * 24, angle, 9, 4.5)} />
+              <circle cx={pendingView.sx} cy={pendingView.sy} r="7" />
+            </g>
+          );
+        })()}
+
+        {shapes ? (
+          <g className="ego-rover">
+            {shapes.body && (
+              <rect
+                className="ego-body"
+                x={shapes.body.x}
+                y={shapes.body.y}
+                width={shapes.body.width}
+                height={shapes.body.height}
+                rx="2"
+                transform={shapes.body.rotateDeg ? `rotate(${shapes.body.rotateDeg.toFixed(1)} ${shapes.body.cx.toFixed(1)} ${shapes.body.cy.toFixed(1)})` : undefined}
+              />
+            )}
+            {shapes.wheels.map((wheel, index) => (
+              <rect
+                // The URDF's wheel order does not change.
+                key={index}
+                className="ego-wheel"
+                x={wheel.cx - wheel.width / 2}
+                y={wheel.cy - wheel.height / 2}
+                width={wheel.width}
+                height={wheel.height}
+                rx="1"
+                transform={wheel.rotateDeg ? `rotate(${wheel.rotateDeg.toFixed(1)} ${wheel.cx.toFixed(1)} ${wheel.cy.toFixed(1)})` : undefined}
+              />
+            ))}
+          </g>
+        ) : (
+          view.hasData && (
+            <polygon
+              className="ego-marker"
+              points={arrowPoints(t.ox + Math.cos(t.angle(0)) * 9, t.oy + Math.sin(t.angle(0)) * 9, t.angle(0), 18, 7)}
+            />
+          )
+        )}
+        <circle className="ego-origin" cx={t.ox} cy={t.oy} r="2.5" />
+
+        {placed.map((label) => (
+          <text key={label.text} className="ego-label" x={label.x} y={label.y} dominantBaseline="middle">{label.text}</text>
+        ))}
+
+        <g className="ego-axes-key" aria-hidden="true">
+          {axisArrow(axes.xAngle, 'x')}
+          {axisArrow(axes.yAngle, 'y')}
+          <text x={axisX + 8} y={axisY + 12}>{axes.label}</text>
+        </g>
+
+        {!view.hasData && (
+          <text className="ego-empty" x={width / 2} y={height / 2 - 30} textAnchor="middle">No motion data yet</text>
+        )}
+
+        {pointer && (
+          <g className="ego-crosshair" aria-hidden="true">
+            <line x1={pointer.sx} y1="0" x2={pointer.sx} y2={height} />
+            <line x1="0" y1={pointer.sy} x2={width} y2={pointer.sy} />
+            {near && (() => {
+              const [nx, ny] = t.toScreen(near.x, near.y);
+              return <circle className={`ego-near ego-${near.key}`} cx={nx} cy={ny} r="4.5" />;
+            })()}
+          </g>
+        )}
+      </svg>
+      {pointer && (
+        <div
+          className="ego-readout"
+          style={{
+            left: pointer.sx < width - 320 ? pointer.sx + 14 : undefined,
+            right: pointer.sx < width - 320 ? undefined : width - pointer.sx + 14,
+            top: pointer.sy < height - 70 ? pointer.sy + 14 : undefined,
+            bottom: pointer.sy < height - 70 ? undefined : height - pointer.sy + 14,
+          }}
+        >
+          <div className="mono">{describePoint(pointer.x, pointer.y)}</div>
+          {world && <div className="muted mono">{resolved.frame}: x {world.x.toFixed(2)}  y {world.y.toFixed(2)}</div>}
+          {cellClass && <div className="muted">Costmap here: {COST_CLASS_TEXT[cellClass]}</div>}
+          {near && (
+            <div className="ego-readout-near">
+              <Swatch kind={near.key} />
+              {near.label}
+              <span className="muted">
+                {near.key === 'cmd' || near.key === 'meas'
+                  ? ` · ${near.alongM.toFixed(2)} m along`
+                  : ` · ${near.alongM.toFixed(2)} m along the line`}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+// nav2: the rover's Nav2 status from the health telemetry (goal state, what
+// is left of the way, recoveries); slamLatencyMs: the age of the map position.
+function EgoReadouts({ view, nav2, slamLatencyMs }) {
+  const { command: c, measured: m } = view;
+  const nav = nav2 || {};
+  const leftText = nav.distanceRemainingM != null
+    ? `${num(nav.distanceRemainingM, 2)} m${nav.etaSeconds != null ? ` · ETA ${num(nav.etaSeconds, 0)} s` : ''}`
+    : '–';
+  const tfAge = slamLatencyMs == null || slamLatencyMs < 0 ? '–' : `${num(slamLatencyMs, 0)} ms`;
+  const rows = [
+    ['Speed', c.speed, m.speed],
+    ['Turn rate', c.rate, m.rate],
+    ['Turn radius', c.radius, m.radius],
+    ['Steering', c.steering, m.steering],
+    ['Sideways', c.sideways, m.sideways],
+    ['Updated', c.age, m.age],
+  ];
+  const ageOf = (plan) => (plan.age ? ` · ${plan.age}` : '');
+  return (
+    <div className="ego-readouts">
+      <table className="ego-table">
+        <thead>
+          <tr>
+            <th scope="col"><span className="sr-only">Quantity</span></th>
+            <th scope="col"><Swatch kind="cmd" />Command</th>
+            <th scope="col"><Swatch kind="meas" />Measured</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(([label, cmd, meas]) => (
+            <tr key={label}>
+              <th scope="row">{label}</th>
+              <td className="mono">{cmd}</td>
+              <td className="mono">{meas}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="note ego-topics">
+        Command from <span className="mono">{c.topic || '–'}</span>, measured from <span className="mono">{m.topic || '–'}</span>.
+        Steering is worked out from speed and turn rate with the URDF's wheelbase.
+      </p>
+      <div className="divider" />
+      <div className="kv">
+        <Row label="Nav2" value={nav.available ? 'READY' : 'UNAVAILABLE'} tone={nav.available ? 'ok' : 'crit'} />
+        <Row label="Goal" value={nav.goalStatusLabel || '–'} tone={nav.navigating ? 'accent' : 'idle'} />
+        <Row label="Distance left" value={leftText} />
+        <Row label="Recoveries" value={nav.numberOfRecoveries ?? 0} />
+        <Row label="Goal from here" value={view.goal.text} />
+        <Row label="Global plan" value={`${view.globalPlan.text}${ageOf(view.globalPlan)}`} />
+        <Row label="Local trajectory" value={`${view.localPlan.text}${ageOf(view.localPlan)}`} />
+        <Row label="Map position" value={view.map} />
+        <Row label="Map position age" value={tfAge} />
+        <Row label={`${view.odomFrame} position`} value={view.odomPosition} />
+        <Row label="Costmap" value={view.costmap.text} />
+      </div>
+    </div>
+  );
+}
+
+// canSendGoal: the rover takes Nav2 goals (armed, telemetry live); the reason
+// is shown otherwise. nav2 and slamLatencyMs come from the health telemetry:
+// the card is also the page's Nav2 status, with Set goal and Cancel goal.
+function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReason }) {
+  const { send, notify } = useCommands();
+  const [rangeM, setRangeM] = useSavedRange();
+  const [showCostmap, setShowCostmap] = useSavedCostmapToggle();
+  const [viewMode, setViewMode] = useSavedView();
+  const [follow, setFollow] = useSavedFollow();
+  const [plotRef, width] = useElementWidth();
+  const height = Math.round(Math.min(460, Math.max(280, width * 0.66)));
+  // The frame the plot is drawn in, from what the rover can be placed in now.
+  const resolved = resolveView(viewMode, view.hasData ? ego : null);
+  // A fixed view follows the rover, or is held at its frame's origin.
+  const held = !follow && !!resolved.pose;
+  const anchor = viewAnchor(resolved, follow, width, height);
+  const trail = useTrail(view.hasData ? ego : null);
+  const trailBase = view.hasData ? trailInBase(trail, ego) : null;
+  // The goal tool, like RViz's: click to place, drag for the heading, then
+  // send. The goal is fixed in the world: the view's frame, else map, else odom.
+  const [goalTool, setGoalTool] = useState(false);
+  const [pendingGoal, setPendingGoal] = useState(null);
+  const goalFrame = view.hasData ? fixedFrameOf(ego, resolved.pose ? resolved.frame : null) : null;
+  const pendingView = pendingGoal && width > 0
+    ? pendingGoalView(pendingGoal, ego, makeTransform({ width, height, rangeM, rotation: resolved.rotation, anchor }))
+    : null;
+  const fallbackOption = resolved.fallbackFrom
+    ? resolved.options.find((option) => option.mode === resolved.fallbackFrom) : null;
+  useEffect(() => {
+    if (!goalTool && !pendingGoal) return undefined;
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return;
+      if (pendingGoal) setPendingGoal(null); else setGoalTool(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [goalTool, pendingGoal]);
+  const sendPending = async () => {
+    if (!pendingGoal) return;
+    const ok = await send('nav_goal', goalCommandParams(pendingGoal));
+    if (ok) {
+      notify('Goal sent to Nav2.', 'ok');
+      setPendingGoal(null);
+      setGoalTool(false);
+    }
+  };
+  const legendState = (shown, text) => (shown ? null : <small> · {text}</small>);
+  // A plan the rover has but cannot place in base_link is not the same as no plan.
+  const planState = (plan) => (plan.status === 'no_transform' ? 'not shown' : 'none');
+
+  return (
+    <Card
+      title="Ego view"
+      tag={view.hasData ? view.tag : 'NO DATA'}
+      tagTone={view.hasData ? view.tagTone : 'idle'}
+      wide
+      stale={view.hasData && view.stale}
+      className="ego"
+    >
+      <div className="ego-layout">
+        <div className="ego-plot-col">
+          <div className="ego-legend">
+            <span className="ego-key">
+              <Swatch kind="cmd" />Command
+              {view.hasData && legendState(view.command.arc.x.length > 0, view.command.valid ? 'standing' : 'none')}
+            </span>
+            <span className="ego-key">
+              <Swatch kind="meas" />Measured
+              {view.hasData && legendState(view.measured.arc.x.length > 0, view.measured.valid ? 'standing' : 'none')}
+            </span>
+            <span className="ego-key">
+              <Swatch kind="global" />Global plan
+              {view.hasData && legendState(view.globalPlan.shown, planState(view.globalPlan))}
+            </span>
+            <span className="ego-key">
+              <Swatch kind="local" />Local trajectory
+              {view.hasData && legendState(view.localPlan.shown, planState(view.localPlan))}
+            </span>
+            <span className="ego-key"><Swatch kind="goal" />Goal</span>
+            <span className="ego-key" title="Where the rear axle went in the last minute, from the odometry">
+              <Swatch kind="trail" />Trail
+              {view.hasData && legendState(!!trailBase, 'none')}
+            </span>
+            <label
+              className="ego-key ego-key-toggle"
+              title="Nav2's local costmap under the rover. Light: near an obstacle. Mid: too close for the rover's centre. Dark: obstacle."
+            >
+              <input type="checkbox" checked={showCostmap} onChange={(event) => setShowCostmap(event.target.checked)} />
+              <Swatch kind="costmap" />Costmap
+              {view.hasData && legendState(view.costmap.shown, view.costmap.legend)}
+            </label>
+          </div>
+          <div className="ego-plot" ref={plotRef} style={{ height }}>
+            {width > 0 && (
+              <EgoPlot
+                view={view}
+                width={width}
+                height={height}
+                rangeM={rangeM}
+                showCostmap={showCostmap}
+                ego={ego}
+                resolved={resolved}
+                anchor={anchor}
+                trail={trailBase}
+                goalTool={goalTool}
+                pendingGoal={pendingGoal}
+                onPendingGoal={setPendingGoal}
+              />
+            )}
+            <div className="ego-tools">
+              <button
+                type="button"
+                className={`btn btn-sm${goalTool ? ' btn-primary' : ''}`}
+                aria-pressed={goalTool}
+                disabled={!goalFrame}
+                title={goalFrame
+                  ? 'Click on the plot to place a Nav2 goal, drag to set its heading'
+                  : "The rover's position in map or odom is unknown: no goal can be placed"}
+                onClick={() => { if (goalTool) setPendingGoal(null); setGoalTool(!goalTool); }}
+              >
+                Set goal
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!nav2?.navigating}
+                title={nav2?.navigating ? 'Stop the goal Nav2 is driving to' : 'Nav2 is not driving to a goal'}
+                onClick={() => send('cancel_goal')}
+              >
+                Cancel goal
+              </button>
+              <span className="ego-seg" role="group" aria-label="View frame">
+                {resolved.options.map((option) => (
+                  <button
+                    key={option.mode}
+                    type="button"
+                    className={`btn btn-sm${resolved.mode === option.mode ? ' btn-primary' : ''}`}
+                    aria-pressed={resolved.mode === option.mode}
+                    disabled={!option.available}
+                    title={option.title}
+                    onClick={() => setViewMode(option.mode)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </span>
+              {resolved.pose && (
+                <button
+                  type="button"
+                  className={`btn btn-sm${follow ? ' btn-primary' : ''}`}
+                  aria-pressed={follow}
+                  title={follow
+                    ? `The view follows the rover; press to hold it at the ${resolved.frame} origin`
+                    : `The view is held at the ${resolved.frame} origin; press to follow the rover`}
+                  onClick={() => setFollow(!follow)}
+                >
+                  Follow rover
+                </button>
+              )}
+            </div>
+            <div className="ego-zoom">
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="Zoom out"
+                disabled={rangeM === EGO_RANGES_M[EGO_RANGES_M.length - 1]}
+                onClick={() => setRangeM(zoomOut(rangeM))}
+              >
+                −
+              </button>
+              <span className="mono ego-range" title="How far ahead of the rover the view reaches">{rangeM} m</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="Zoom in"
+                disabled={rangeM === EGO_RANGES_M[0]}
+                onClick={() => setRangeM(zoomIn(rangeM))}
+              >
+                +
+              </button>
+            </div>
+          </div>
+          {fallbackOption && (
+            <p className="note tone-idle">
+              The {fallbackOption.label} view cannot be drawn: {fallbackOption.title.charAt(0).toLowerCase() + fallbackOption.title.slice(1)}.
+              Showing {resolved.mode === 'rover' ? 'the rover view' : resolved.frame} instead.
+            </p>
+          )}
+          {goalTool && !pendingGoal && (
+            <p className="note">Click on the plot to place a goal, drag to set its heading. Esc leaves the tool.</p>
+          )}
+          {pendingGoal && (
+            <div className="ego-goal-bar" role="group" aria-label="Pending goal">
+              <span className="ego-goal-text">Goal: {pendingView ? pendingView.text : '–'}</span>
+              <span className="ego-goal-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!canSendGoal || !pendingView?.placed}
+                  onClick={sendPending}
+                >
+                  Send goal
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => setPendingGoal(null)}>Clear</button>
+              </span>
+              {!canSendGoal && <small className="muted">{goalBlockedReason}</small>}
+            </div>
+          )}
+          <p className="note">
+            {resolved.mode === 'rover'
+              ? 'Seen from above in base_link: rear axle centre, forward is up, left is left. '
+              : held
+                ? `Seen from above in ${resolved.frame}, held at that frame's origin: its x axis points right and its y axis up, and the rover moves through the view. When the rover leaves the range, an arrow on the edge points at it with its distance from the origin. `
+                : `Seen from above in ${resolved.frame}, following the rover: that frame's x axis points right and its y axis up, so the rover turns in the middle. The frame's origin is marked; off screen, a grey arrow on the edge points at it with the distance. `}
+            The command and measured lines show where the rear axle goes in the next {PREDICT_HORIZON_S} s at that velocity;
+            MPPI's local trajectory covers the same 2 s. Grey cells are Nav2's local costmap: the darker, the
+            closer to an obstacle. The dotted trail is where the rear axle went in the last minute.
+          </p>
+        </div>
+        {view.hasData ? <EgoReadouts view={view} nav2={nav2} slamLatencyMs={slamLatencyMs} /> : <div className="ego-readouts" />}
+      </div>
+      {view.notes.length > 0 && (
+        <ul className="ego-notes">
+          {view.notes.map((note) => (
+            <li key={note.text} className={`note tone-${note.tone}`}>{note.text}</li>
           ))}
         </ul>
       )}
@@ -864,64 +1588,6 @@ function DriveCard({ canDrive }) {
   );
 }
 
-function NavigationCard({ nav2, slamLatencyMs, armed, stale }) {
-  const { send, notify } = useCommands();
-  const [mapX, setMapX] = useState('');
-  const [mapY, setMapY] = useState('');
-  const [yawDeg, setYawDeg] = useState('0');
-  const nav = nav2 || {};
-
-  const sendGoal = () => {
-    const x = Number(mapX);
-    const y = Number(mapY);
-    const yaw = Number(yawDeg || 0);
-    if (mapX === '' || mapY === '' || !Number.isFinite(x) || !Number.isFinite(y)) {
-      notify('Enter Map X and Map Y before sending a goal.', 'warn');
-      return;
-    }
-    // The command schema names the map coordinates latitude and longitude.
-    send('nav_goal', {
-      latitude: x,
-      longitude: y,
-      altitude: 0,
-      yaw_deg: Number.isFinite(yaw) ? yaw : 0,
-    });
-  };
-
-  const tfAge = slamLatencyMs == null || slamLatencyMs < 0 ? '–' : num(slamLatencyMs, 0);
-  return (
-    <Card title="Navigation · Nav2" tag={nav.available ? 'READY' : 'UNAVAILABLE'} tagTone={nav.available ? 'ok' : 'crit'} stale={stale}>
-      <div className="kv">
-        <Row label="Goal" value={nav.goalStatusLabel || '–'} tone={nav.navigating ? 'accent' : 'idle'} />
-        <Row label="Distance left" value={nav.distanceRemainingM != null ? num(nav.distanceRemainingM, 2) : '–'} unit="m" />
-        <Row label="ETA" value={nav.etaSeconds != null ? num(nav.etaSeconds, 0) : '–'} unit="s" />
-        <Row label="Recoveries" value={nav.numberOfRecoveries ?? 0} />
-        <Row label="Map position age" value={tfAge} unit="ms" />
-      </div>
-      <div className="divider" />
-      <div className="fields">
-        <div className="field">
-          <label className="label" htmlFor="nav-x">Map X (m)</label>
-          <input id="nav-x" type="number" step="any" value={mapX} onChange={(e) => setMapX(e.target.value)} />
-        </div>
-        <div className="field">
-          <label className="label" htmlFor="nav-y">Map Y (m)</label>
-          <input id="nav-y" type="number" step="any" value={mapY} onChange={(e) => setMapY(e.target.value)} />
-        </div>
-        <div className="field">
-          <label className="label" htmlFor="nav-yaw">Yaw (deg)</label>
-          <input id="nav-yaw" type="number" step="any" value={yawDeg} onChange={(e) => setYawDeg(e.target.value)} />
-        </div>
-      </div>
-      <div className="btn-row">
-        <button type="button" className="btn btn-primary" disabled={!armed || stale} onClick={sendGoal}>Send goal</button>
-        <button type="button" className="btn" onClick={() => send('cancel_goal')}>Cancel goal</button>
-      </div>
-      {(!armed || stale) && <p className="note">Goals are accepted once the rover is armed and telemetry is live.</p>}
-    </Card>
-  );
-}
-
 function RecordingCard({ diskFreeGb }) {
   const { send } = useCommands();
   return (
@@ -1079,12 +1745,27 @@ export default function App() {
   const readinessView = buildReadinessView({ health, link });
   // null for a rover that does not report its network: no card.
   const networkView = buildNetworkView({ health, link });
+  // /api/ego answers {} before the rover sent anything.
+  const egoMessage = useWebSocket('/ws/ego', '/api/ego');
+  const ego = egoMessage && typeof egoMessage.seq === 'number' ? egoMessage : null;
+  const egoLink = useLinkState(ego);
+  const costmapMessage = useWebSocket('/ws/ego_costmap', '/api/ego_costmap');
+  const costmap = useDecodedCostmap(costmapMessage);
+  const egoView = buildEgoView({ ego, link: egoLink, costmap });
 
   return (
     <CommandContext.Provider value={{ send, notify }}>
       <TopBar link={link} health={health} px4={px4} extMode={extMode} theme={theme} cycleTheme={cycleTheme} />
       <main className="page">
         <ReadinessCard view={readinessView} />
+        <EgoCard
+          view={egoView}
+          ego={ego}
+          nav2={health?.nav2}
+          slamLatencyMs={health?.slamLatencyMs}
+          canSendGoal={armed && link.live}
+          goalBlockedReason="Goals are accepted once the rover is armed and telemetry is live."
+        />
         <div className="grid">
           {/* The alerts card is short and its row is as tall as the cameras card,
               so the network card fits below it without moving any other card. */}
@@ -1097,7 +1778,6 @@ export default function App() {
           <ComputerCard jetson={health?.jetson} hwMode={hwMode.jetson} stale={stale} />
           <ModesCard px4={px4} extMode={extMode} />
           <DriveCard canDrive={armed && link.live} />
-          <NavigationCard nav2={health?.nav2} slamLatencyMs={health?.slamLatencyMs} armed={armed} stale={stale} />
           <OriginCard px4={px4} live={link.live} stale={stale} />
           <RecordingCard diskFreeGb={health?.jetson?.diskFreeGb} />
           <CommandLogCard ackData={ackData} />

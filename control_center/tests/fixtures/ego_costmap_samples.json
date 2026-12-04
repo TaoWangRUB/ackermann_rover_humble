@@ -1,0 +1,36 @@
+{
+ "warehouse": {
+  "seq": 97,
+  "timestamp": 1796000000400,
+  "sourceTopic": "/local_costmap/costmap",
+  "frameId": "odom",
+  "resolution": 0.05,
+  "width": 160,
+  "height": 160,
+  "origin": {
+   "x": -1.9,
+   "y": -4.7,
+   "yaw": 0.0
+  },
+  "ageMs": 410,
+  "encoding": "zlib-classes-1",
+  "cells": "eJzt1kEOAUEURVFdZf9rxkAiRtqVKPrcBfyc2ftzjrFdOy3a5EvxtfhafC2+Fl+Lr8XX4mvxtfhafC2+Fl+Lr8XX4mvxtfhafC2+Fl+Lr8XX4mvxtfhafC2+Fl+Lr8XX4mvxtfhafC2+Fl+Lr8XX4mvxtfhafC2+1lF923Nv3jmubzzGt7Obb97j2x1fi6/F1/oF3+r7sbZv9f9lbd+n4mvxtfhafC2+Fl+Lr8XX4mvxtfhafC2+Fl+Lr/Ut3/nF+Pj4+Pj4+Pj4+Pj+x3cBD44XXA=="
+ },
+ "open_floor": {
+  "seq": 98,
+  "timestamp": 1796000000400,
+  "sourceTopic": "/local_costmap/costmap",
+  "frameId": "odom",
+  "resolution": 0.05,
+  "width": 160,
+  "height": 160,
+  "origin": {
+   "x": -1.9,
+   "y": -4.7,
+   "yaw": 0.0
+  },
+  "ageMs": 120,
+  "encoding": "zlib-classes-1",
+  "cells": "eJztwTEBAAAAwqD1T20Hb6AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACA1wBkAAAB"
+ }
+}
