@@ -146,27 +146,18 @@ ARGUMENTS = [
         ),
         description='Parameter file used to configure Nav2 components.'
     ),
+    # Empty = ackermann_nav2_bringup picks its own tree for reversible_drive
+    # (no Spin, which an Ackermann rover cannot do; BackUp only when
+    # reversible). Nav2's default trees recover with Spin.
     DeclareLaunchArgument(
         'nav2_bt_xml',
-        default_value=TextSubstitution(
-            text=os.path.join(
-                get_package_share_directory('nav2_bt_navigator'),
-                'behavior_trees',
-                'navigate_to_pose_w_replanning_and_recovery.xml'
-            )
-        ),
-        description='Behavior Tree XML file for NavigateToPose.'
+        default_value='',
+        description='Behavior Tree XML file for NavigateToPose (empty = the rover\'s tree).'
     ),
     DeclareLaunchArgument(
         'nav2_through_poses_bt',
-        default_value=TextSubstitution(
-            text=os.path.join(
-                get_package_share_directory('nav2_bt_navigator'),
-                'behavior_trees',
-                'navigate_through_poses_w_replanning_and_recovery.xml'
-            )
-        ),
-        description='Behavior Tree XML file for NavigateThroughPoses.'
+        default_value='',
+        description='Behavior Tree XML file for NavigateThroughPoses (empty = the rover\'s tree).'
     ),
     DeclareLaunchArgument(
         'rviz_config',
