@@ -1791,54 +1791,59 @@ void TelemetryPublisher::on_nav2_action_status(
 {
   using action_msgs::msg::GoalStatus;
 
-  std::lock_guard<std::mutex> lock(nav2_mutex_);
-  // RCC path owns its goal; don't interfere.
-  if (active_nav2_goal_handle_ || !external_goal_active_) {
-    return;
-  }
-
-  for (const auto & status : msg->status_list) {
-    if (status.goal_info.goal_id.uuid != external_goal_uuid_) {
-      continue;
-    }
-    const auto s = status.status;
-    if (s == GoalStatus::STATUS_EXECUTING || s == GoalStatus::STATUS_ACCEPTED) {
-      // Feedback callback handles the progressive updates.
+  // publish_nav2_status() takes nav2_mutex_ itself, and std::mutex is not
+  // recursive: update under the lock, publish after releasing it. Publishing
+  // with the lock held deadlocked the whole monitor container as soon as a
+  // goal sent from the CLI or RViz finished.
+  {
+    std::lock_guard<std::mutex> lock(nav2_mutex_);
+    // RCC path owns its goal; don't interfere.
+    if (active_nav2_goal_handle_ || !external_goal_active_) {
       return;
     }
 
-    std::string label;
-    std::string feedback;
-    int32_t error_code = 0;
-    switch (s) {
-      case GoalStatus::STATUS_SUCCEEDED:
-        label = "SUCCEEDED"; feedback = "succeeded"; break;
-      case GoalStatus::STATUS_CANCELED:
-        label = "CANCELED";  feedback = "canceled";  break;
-      case GoalStatus::STATUS_CANCELING:
-        label = "CANCELING"; feedback = "canceling";
-        // Still active — don't clear external_goal_active_.
-        nav2_status_.goal_status_label = std::move(label);
-        nav2_status_.feedback_status = std::move(feedback);
-        publish_nav2_status();
+    for (const auto & status : msg->status_list) {
+      if (status.goal_info.goal_id.uuid != external_goal_uuid_) {
+        continue;
+      }
+      const auto s = status.status;
+      if (s == GoalStatus::STATUS_EXECUTING || s == GoalStatus::STATUS_ACCEPTED) {
+        // Feedback callback handles the progressive updates.
         return;
-      case GoalStatus::STATUS_ABORTED:
-        label = "ABORTED"; feedback = "aborted"; error_code = 4; break;
-      default:
-        label = "UNKNOWN"; feedback = "unknown"; error_code = 5; break;
-    }
+      }
+      if (s == GoalStatus::STATUS_CANCELING) {
+        // Still active — don't clear external_goal_active_.
+        nav2_status_.goal_status_label = "CANCELING";
+        nav2_status_.feedback_status = "canceling";
+        break;
+      }
 
-    nav2_status_.navigating = false;
-    nav2_status_.goal_status_label = std::move(label);
-    nav2_status_.feedback_status = std::move(feedback);
-    nav2_status_.distance_remaining_m = 0.0f;
-    nav2_status_.eta_seconds = 0.0f;
-    nav2_status_.number_of_poses_remaining = 0;
-    nav2_status_.error_code = error_code;
-    nav2_status_.error_msg.clear();
-    external_goal_active_ = false;
-    external_goal_uuid_.fill(0);
-    break;
+      std::string label;
+      std::string feedback;
+      int32_t error_code = 0;
+      switch (s) {
+        case GoalStatus::STATUS_SUCCEEDED:
+          label = "SUCCEEDED"; feedback = "succeeded"; break;
+        case GoalStatus::STATUS_CANCELED:
+          label = "CANCELED";  feedback = "canceled";  break;
+        case GoalStatus::STATUS_ABORTED:
+          label = "ABORTED"; feedback = "aborted"; error_code = 4; break;
+        default:
+          label = "UNKNOWN"; feedback = "unknown"; error_code = 5; break;
+      }
+
+      nav2_status_.navigating = false;
+      nav2_status_.goal_status_label = std::move(label);
+      nav2_status_.feedback_status = std::move(feedback);
+      nav2_status_.distance_remaining_m = 0.0f;
+      nav2_status_.eta_seconds = 0.0f;
+      nav2_status_.number_of_poses_remaining = 0;
+      nav2_status_.error_code = error_code;
+      nav2_status_.error_msg.clear();
+      external_goal_active_ = false;
+      external_goal_uuid_.fill(0);
+      break;
+    }
   }
   publish_nav2_status();
 }
