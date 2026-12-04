@@ -49,7 +49,17 @@ controller_server:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
       xy_goal_tolerance: 0.35
-      yaw_goal_tolerance: 0.5
+      # What the rover reaches, not what we wish for. Measured in the sim on
+      # 2026-12-04 (RoverManual, forward-only): with the critics below, goals
+      # that need a 90 deg heading change end 25-27 deg (0.44-0.47 rad) off,
+      # because RoverManual turns a yaw-rate command into a fixed steering
+      # angle (0.4 rad per 1 rad/s) whatever the speed, so the slow final arc
+      # is under-steered. 0.5 rad left no margin and the goal looped for ever
+      # (position reached, heading not accepted, Dubins replans a 0.45 m loop
+      # MPPI will not drive). Geometric bound with min_turning_r 0.45 m:
+      # xy_goal_tolerance / 0.45 = 0.78 rad. Tighten again once the rover
+      # drives closed-loop (PX4 speed + rate modes).
+      yaw_goal_tolerance: 0.6
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
       time_steps: 20
@@ -63,7 +73,11 @@ controller_server:
       vx_std: 0.6
       vy_std: 0.2
       wz_std: 0.4
-      vx_max: 2.0
+      # Measured in the sim 2026-12-04: the rover reaches 0.6 x the commanded
+      # speed (RoverManual throttle = v / 2.0 against a plant that tops out
+      # near 1.2 m/s), so 2.0 asked for a speed the rover never drives and
+      # MPPI's rollouts were sampled far above it.
+      vx_max: 1.0
       vx_min: -0.35
       vy_max: 0.5
       wz_max: 1.9
@@ -105,8 +119,14 @@ controller_server:
       GoalAngleCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 3.0
-        threshold_to_consider: 0.25
+        # An Ackermann rover can only correct its heading while it still has
+        # room to arc: active from 1.5 m out (3ec5a73 had cut it to 0.25 m, so
+        # the heading was only scored once the rover stood at the goal, where
+        # GoalCritic (weight 5) held it still) and heavier than GoalCritic.
+        # Sim 2026-12-04: arrival heading error on 90 deg goals 38-57 deg ->
+        # 25-27 deg, no more goal-end loops.
+        cost_weight: 8.0
+        threshold_to_consider: 1.5
       PreferForwardCritic:
         enabled: true
         cost_power: 1
@@ -129,13 +149,22 @@ controller_server:
         max_path_occupancy_ratio: 0.05
         trajectory_point_step: 4
         threshold_to_consider: 0.5
-        offset_from_furthest: 40
-        use_path_orientations: false
+        # 16 points = 0.8 m at the 5 cm path resolution (was 40 = 2 m), so the
+        # last arc before the goal is tracked instead of cut.
+        offset_from_furthest: 16
+        # Smac Hybrid paths carry real orientations; scoring them is the
+        # documented pairing for a feasible planner. 3ec5a73 (2026-03) had
+        # set false "prevents MPPI stall" in the same commit that replaced
+        # NavFn (whose paths have no orientations); re-tested 2026-12-04 in
+        # the sim with no stall.
+        use_path_orientations: true
       PathFollowCritic:
         enabled: true
         cost_power: 1
         cost_weight: 5.0
-        offset_from_furthest: 20
+        # 8 points = 0.4 m ahead (was 20 = 1 m): aiming 1 m ahead short-cut
+        # the 0.45 m final arc and arrived heading-off.
+        offset_from_furthest: 8
         threshold_to_consider: 1.4
       PathAngleCritic:
         enabled: true
