@@ -8,6 +8,15 @@
   point (px4_bringup config/px4_bridge.yaml, reversible_esc).
   Selected with reversible_drive:=false: a forward-only ESC cannot back up,
   so the recoveries are clearing the costmaps and waiting.
+
+  The plan is kept until the goal changes, the path is blocked (as in Nav2's
+  navigate_w_recovery_and_replanning_only_if_path_becomes_invalid.xml) or the
+  controller has failed on it, not replanned every second. Without the last
+  rule a rover that strayed from its plan never got a new one, and the
+  controller aborted the goal with "Resulting plan has 0 poses in it". The forward-only planner (Dubins, 0.45 m radius)
+  has no short exact path from a pose slightly off the final arc: replanned in
+  the last half metre it answered with a full circle of about 3.3 m, which
+  replaced the good plan and which MPPI does not drive (sim, 2026-12-04).
 -->
 <root BTCPP_format="4" main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
@@ -17,7 +26,20 @@
         <PlannerSelector selected_planner="{selected_planner}" default_planner="GridBased" topic_name="planner_selector"/>
         <RateController hz="1.0">
           <RecoveryNode number_of_retries="1" name="ComputePathToPose">
-            <ComputePathToPose goal="{goal}" path="{path}" planner_id="{selected_planner}" error_code_id="{compute_path_error_code}"/>
+            <Fallback name="ReplanOnlyWhenNeeded">
+              <ReactiveSequence name="KeepThePlan">
+                <Inverter>
+                  <GlobalUpdatedGoal/>
+                </Inverter>
+                <IsPathValid path="{path}"/>
+                <!-- 100 unknown, 103 invalid path, 104 patience exceeded, 105 failed to
+                     make progress, 106 no valid control, 107 controller timed out -->
+                <Inverter>
+                  <AreErrorCodesPresent error_code="{follow_path_error_code}" error_codes_to_check="100;103;104;105;106;107"/>
+                </Inverter>
+              </ReactiveSequence>
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="{selected_planner}" error_code_id="{compute_path_error_code}"/>
+            </Fallback>
             <Sequence>
               <WouldAPlannerRecoveryHelp error_code="{compute_path_error_code}"/>
               <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
