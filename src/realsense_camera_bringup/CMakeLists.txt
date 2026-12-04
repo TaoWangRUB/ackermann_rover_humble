@@ -235,6 +235,10 @@ if(BUILD_TESTING)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   )
   ament_target_dependencies(test_odom_validity nav_msgs)
+  ament_add_gtest(test_pose_twist test/test_pose_twist.cpp)
+  target_include_directories(test_pose_twist PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
 endif()
 
 ament_package()
