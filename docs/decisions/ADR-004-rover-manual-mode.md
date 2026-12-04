@@ -108,6 +108,16 @@ Set via launch arg (preferred): `reversible_drive:=true/false` in `px4_bringup.l
 The same arg is accepted by `nav2_bringup.launch.py` to align Nav2's `vx_min` and
 `min_velocity` with the ESC capability.
 
+**Amendment 2026-12-04 (reversible ESC start point).** Measured on the floor: the
+rover's ESC only turns the motor from 1600 µs forward and 1400 µs reverse
+(throttle ±0.25). The linear map put every Nav2 command up to 0.3 m/s inside that
+dead band, so the rover only steered. With `bidirectional_esc=true` the mapping
+now has a minimum throttle, a cap per direction and a speed dead band
+(`reversible_esc.*` in `px4_bridge.yaml`: 0.25, 0.4 forward, 0.3 reverse,
+0.05 m/s), and the steering is mirrored when reversing so that `angular.z` keeps
+its meaning as a turn rate. The unidirectional mapping is unchanged. The mapping
+lives in `rover_manual_mapping.hpp` and is unit-tested.
+
 The flight controller must carry the matching PWM profile, uploaded with
 `scripts/upload_params.sh` (unidirectional) or `scripts/upload_params.sh --reversible-drive`
 (bidirectional). Both rely on `CA_R_REV=1` (Motor 1 reversible):

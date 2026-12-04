@@ -117,6 +117,12 @@ if(BUILD_TESTING)
   # Rules of the automatic drive mode selection. Plain C++, no ROS.
   ament_add_gtest(test_drive_mode_selector test/test_drive_mode_selector.cpp)
 
+  # RoverManual's cmd_vel -> throttle/steering mapping. Plain C++, no ROS.
+  ament_add_gtest(test_rover_manual_mapping test/test_rover_manual_mapping.cpp)
+  target_include_directories(test_rover_manual_mapping PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+
   # The ROS side of it against fake PX4 topics. The test uses topic names of
   # its own; the isolated runner also gives it a ROS domain of its own when
   # the environment does not set one.
