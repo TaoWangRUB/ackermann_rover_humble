@@ -29,13 +29,13 @@ from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     GroupAction,
+    LogInfo,
     OpaqueFunction,
     SetEnvironmentVariable,
 )
 from launch.conditions import IfCondition
 from launch.substitutions import (
     LaunchConfiguration,
-    PathJoinSubstitution,
     PythonExpression,
 )
 from launch_ros.actions import (
@@ -119,21 +119,20 @@ ARGUMENTS = [
     ),
     DeclareLaunchArgument(
         'bt_xml',
-        default_value=PathJoinSubstitution([
-            get_package_share_directory('nav2_bt_navigator'),
-            'behavior_trees',
-            'navigate_to_pose_w_replanning_and_recovery.xml',
-        ]),
-        description='Behavior Tree XML for NavigateToPose',
+        default_value='',
+        description=(
+            'Behavior Tree XML for NavigateToPose. Empty = this package\'s '
+            'tree for reversible_drive (behavior_trees/: no Spin; BackUp only '
+            'when reversible)'
+        ),
     ),
     DeclareLaunchArgument(
         'navigate_through_poses_bt',
-        default_value=PathJoinSubstitution([
-            get_package_share_directory('nav2_bt_navigator'),
-            'behavior_trees',
-            'navigate_through_poses_w_replanning_and_recovery.xml',
-        ]),
-        description='Behavior Tree XML for NavigateThroughPoses',
+        default_value='',
+        description=(
+            'Behavior Tree XML for NavigateThroughPoses. Empty = this '
+            'package\'s tree for reversible_drive'
+        ),
     ),
 ]
 
@@ -161,8 +160,26 @@ def launch_setup(context, *args, **kwargs):
     use_respawn = LaunchConfiguration('use_respawn')
     log_level = LaunchConfiguration('log_level')
     is_reversible = LaunchConfiguration('reversible_drive').perform(context).lower() == 'true'
-    bt_xml = LaunchConfiguration('bt_xml')
-    navigate_through_poses_bt = LaunchConfiguration('navigate_through_poses_bt')
+    # Nav2's default trees recover with Spin, which an Ackermann rover cannot
+    # do (see the comment in the XML files).
+    drive = 'reversible' if is_reversible else 'forward_only'
+    bt_dir = os.path.join(
+        get_package_share_directory('ackermann_nav2_bringup'), 'behavior_trees')
+    bt_xml = (
+        LaunchConfiguration('bt_xml').perform(context)
+        or os.path.join(bt_dir, f'navigate_to_pose_{drive}.xml')
+    )
+    navigate_through_poses_bt = (
+        LaunchConfiguration('navigate_through_poses_bt').perform(context)
+        or os.path.join(bt_dir, f'navigate_through_poses_{drive}.xml')
+    )
+    # Reverse driving, when the ESC allows it (real rover, 2026-12-04): slow
+    # and only where the path needs it; forward stays preferred. RoverManual
+    # drives every command from 0.05 m/s up at the ESC's slowest setting
+    # (1600 us forward / 1400 us reverse, about 0.3 m/s), so a higher limit
+    # would only add throttle the small test area has no room for.
+    reverse_speed_limit = 0.3   # m/s, magnitude
+    forward_speed_limit = 0.5   # m/s, reversible mode only
 
     # Minimal set for CPU-constrained platforms (Xavier NX = 6 cores).
     # Removed: smoother_server (SmacPlannerHybrid has built-in smoothing),
@@ -192,24 +209,22 @@ def launch_setup(context, *args, **kwargs):
         'autostart': autostart,
         #'use_sim_time': use_sim_time,
         #'enable_stamped_cmd_vel': enable_stamped_cmd_vel,
-        'vx_min': '-1.0' if is_reversible else '0.0',
+        'vx_min': str(-reverse_speed_limit) if is_reversible else '0.0',
         # Planner motion model: Reeds-Shepp allows reverse arcs (bidirectional),
         # Dubin is forward-only arcs. Must match reversible_drive setting.
         'motion_model_for_search': 'REEDS_SHEPP' if is_reversible else 'DUBIN',
         # min_velocity is a float[] — RewrittenYaml only handles scalars, so it is
         # injected directly on the velocity_smoother node below.
     }
-    # Keep forward-only mode conservative. In reversible mode, reduce the
-    # reverse penalty so Smac can choose short reverse maneuvers instead of
-    # large forward-only arcs when they are geometrically better.
-    param_substitutions['planner_server.ros__parameters.GridBased.reverse_penalty'] = (
-        '1.05' if is_reversible else '2.0'
-    )
+    # Forward is preferred in both modes: a reverse segment costs twice as
+    # much to the planner (Nav2's default). Reversible mode used 1.05, which
+    # made reverse nearly free.
+    param_substitutions['planner_server.ros__parameters.GridBased.reverse_penalty'] = '2.0'
     if controller_type == 'mppi':
         # Forward-only mode keeps the strong forward preference. Reversible
-        # mode lets the Reeds-Shepp path decide when reverse is useful. The
-        # planner still has a small reverse_penalty, so forward motion remains
-        # preferred without MPPI dithering around zero velocity.
+        # mode lets the Reeds-Shepp path decide when reverse is useful; the
+        # planner charges reverse twice (reverse_penalty above), so forward
+        # stays preferred without MPPI dithering around zero velocity.
         param_substitutions[
             'controller_server.ros__parameters.FollowPath.PreferForwardCritic.cost_weight'
         ] = '0.0' if is_reversible else '10.0'
@@ -223,13 +238,21 @@ def launch_setup(context, *args, **kwargs):
         param_substitutions[
             'controller_server.ros__parameters.FollowPath.PathAlignCritic.offset_from_furthest'
         ] = '20' if is_reversible else '40'
+        if is_reversible:
+            param_substitutions[
+                'controller_server.ros__parameters.FollowPath.vx_max'
+            ] = str(forward_speed_limit)
     elif controller_type == 'rpp':
         param_substitutions[
             'controller_server.ros__parameters.FollowPath.allow_reversing'
         ] = 'true' if is_reversible else 'false'
     min_velocity_override = {
-        'min_velocity': [-2.0, 0.0, -2.0] if is_reversible else [0.0, 0.0, -2.0],
+        'min_velocity': (
+            [-reverse_speed_limit, 0.0, -2.0] if is_reversible else [0.0, 0.0, -2.0]
+        ),
     }
+    if is_reversible:
+        min_velocity_override['max_velocity'] = [forward_speed_limit, 0.0, 2.0]
 
     configured_params = ParameterFile(
         RewrittenYaml(
@@ -408,7 +431,15 @@ def launch_setup(context, *args, **kwargs):
         load_composable_nodes,
     ])
 
-    return [stdout_linebuf_envvar, ackermann_group]
+    drive_note = (
+        f'reversible: {-reverse_speed_limit} to {forward_speed_limit} m/s'
+        if is_reversible else 'forward only'
+    )
+    log_drive = LogInfo(msg=(
+        f'Nav2 drive: {drive_note}; trees {bt_xml}, {navigate_through_poses_bt}'
+    ))
+
+    return [stdout_linebuf_envvar, log_drive, ackermann_group]
 
 
 def generate_launch_description():
