@@ -119,14 +119,17 @@ controller_server:
       GoalAngleCritic:
         enabled: true
         cost_power: 1
-        # An Ackermann rover can only correct its heading while it still has
-        # room to arc: active from 1.5 m out (3ec5a73 had cut it to 0.25 m, so
-        # the heading was only scored once the rover stood at the goal, where
-        # GoalCritic (weight 5) held it still) and heavier than GoalCritic.
-        # Sim 2026-12-04: arrival heading error on 90 deg goals 38-57 deg ->
-        # 25-27 deg, no more goal-end loops.
+        # Heavier than GoalCritic, but only over the last 0.5 m. The planned
+        # path (Smac Hybrid) already ends with the arc that brings the rover
+        # to the goal heading, and PathAlignCritic tracks it; this critic
+        # only finishes the turn. From 1.5 m out (12e9aa3) it outweighed the
+        # position and the rover turned to the goal heading a metre early,
+        # then drove past the goal on a parallel line 0.45 m to the side (sim
+        # 2026-12-04, goal 5 m away with a 28 deg end turn: never reached;
+        # with 0.5 m it stays within 0.04 m of the plan). 3ec5a73's 0.25 m
+        # was too late: 90 deg goals arrived 38-57 deg off.
         cost_weight: 8.0
-        threshold_to_consider: 1.5
+        threshold_to_consider: 0.5
       PreferForwardCritic:
         enabled: true
         cost_power: 1
