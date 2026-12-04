@@ -39,6 +39,7 @@ const ALERT_TEXT = {
   SLAM_LATE: 'Map position is late',
   NET_DROP: 'Telemetry messages dropped',
   NAV2_GOAL_ERROR: 'Navigation goal failed',
+  NAV2_REVERSING: 'Navigation is driving backward',
 };
 const CAMERA_ALERT_TEXT = {
   DISCONNECTED: 'camera disconnected',
@@ -1596,8 +1597,9 @@ function DriveCard({ canDrive }) {
         </div>
       </div>
       <p className="note">
-        Forward only. Open loop: speed sets a throttle level, and the wheels start
-        turning at about 0.5 m/s.
+        Forward only. Open loop: speed sets a throttle level. Up to 0.5 m/s the
+        rover drives at its slowest setting (about 0.3 m/s); above that the
+        throttle rises a little and stops rising at 0.8 m/s.
       </p>
     </Card>
   );

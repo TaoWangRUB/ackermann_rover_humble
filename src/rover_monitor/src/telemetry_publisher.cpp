@@ -1235,7 +1235,10 @@ void TelemetryPublisher::handle_drive(const std::string & cmd_id,
   twist.header.stamp = this->now();
   twist.header.frame_id = "base_link";
   twist.twist.linear.x = speed;
-  twist.twist.angular.z = steering;
+  // The slider means wheel direction (positive = wheels left). RoverManual
+  // reads angular.z as a turn rate and, with a reversible ESC, mirrors the
+  // wheels when reversing; mirror here too so the slider keeps its meaning.
+  twist.twist.angular.z = speed < 0.0f ? -steering : steering;
   twist_pub_->publish(twist);
 
   // No ACK for drive — high-frequency, fire-and-forget

@@ -173,13 +173,14 @@ if(BUILD_TESTING)
     ament_target_dependencies(test_ego_geometry urdf)
   endif()
   ament_add_gtest(test_ego_costmap test/test_ego_costmap.cpp src/ego_costmap.cpp)
+  ament_add_gtest(test_nav2_reversing test/test_nav2_reversing.cpp)
   if(TARGET test_ego_costmap)
     target_link_libraries(test_ego_costmap ZLIB::ZLIB)
   endif()
 
   foreach(test_target
       test_readiness test_readiness_parsers test_px4_preflight test_image_brightness
-      test_network_files test_ego_geometry test_ego_costmap)
+      test_network_files test_ego_geometry test_ego_costmap test_nav2_reversing)
     if(TARGET ${test_target})
       target_include_directories(${test_target} PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -9,6 +9,9 @@
 #include <rover_monitor/msg/nav2_status.hpp>
 #include <rover_monitor/msg/rover_health.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
+#include "rover_monitor/nav2_reversing.hpp"
 #include "rover_monitor/readiness.hpp"
 
 #include <chrono>
@@ -66,6 +69,9 @@ private:
   rclcpp::Subscription<rover_monitor::msg::JetsonStatus>::SharedPtr jetson_sub_;
   rclcpp::Subscription<rover_monitor::msg::Nav2Status>::SharedPtr nav2_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr drive_mode_sub_;
+  // Nav2's velocity commands, for NAV2_REVERSING (one type per topic).
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr nav2_cmd_stamped_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr nav2_cmd_sub_;
 
   // Timer
   rclcpp::TimerBase::SharedPtr timer_;
@@ -108,6 +114,13 @@ private:
   float jetson_disk_error_gb_{1.0f};
   float slam_latency_warn_ms_{2000.0f};
   float wifi_signal_warn_dbm_{-75.0f};
+  // Steady clock: ROS time stands still or jumps under use_sim_time.
+  ReverseWatch reverse_watch_{0.05, 3.0};
+  static double steady_seconds()
+  {
+    return std::chrono::duration<double>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
 
   // Readiness
   readiness::Config readiness_config_;
