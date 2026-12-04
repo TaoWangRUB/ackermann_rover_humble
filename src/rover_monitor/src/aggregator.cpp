@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 
 namespace rover_monitor
 {
@@ -53,6 +54,15 @@ Aggregator::Aggregator(const rclcpp::NodeOptions & options)
     this->declare_parameter("readiness.depth_camera_id", std::string("d435i"));
   tracking_camera_id_ =
     this->declare_parameter("readiness.tracking_camera_id", std::string("t265"));
+
+  // Nav2 reverse-drive warning (NAV2_REVERSING)
+  const double reverse_threshold_mps =
+    declare_number("alerts.nav2_reverse_threshold_mps", 0.05);
+  const double reverse_hold_s = declare_number("alerts.nav2_reverse_hold_s", 3.0);
+  reverse_watch_ = ReverseWatch(reverse_threshold_mps, reverse_hold_s);
+  const std::string nav2_cmd_topic =
+    this->declare_parameter("aggregator.nav2_cmd_vel_topic", std::string("/cmd_vel_nav"));
+  const bool nav2_cmd_stamped = declare_switch("aggregator.nav2_cmd_vel_stamped", true);
 
   double rate_hz = this->get_parameter("aggregator.publish_rate_hz").as_double();
   cam_stale_timeout_ms_ = this->get_parameter("aggregator.cam_stale_timeout_ms").as_int();
@@ -123,6 +133,31 @@ Aggregator::Aggregator(const rclcpp::NodeOptions & options)
   drive_mode_sub_ = this->create_subscription<std_msgs::msg::String>(
     "/px4_modes/drive_mode_status", drive_mode_qos,
     std::bind(&Aggregator::on_drive_mode_status, this, std::placeholders::_1), sub_opts);
+
+  // Nav2's own velocity commands (controller and behaviours, before the
+  // smoother and the collision monitor; the Control Center's drive commands
+  // go to /cmd_vel and never count). Best effort matches any publisher, and
+  // only the latest command matters.
+  if (!nav2_cmd_topic.empty()) {
+    const auto cmd_qos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort();
+    if (nav2_cmd_stamped) {
+      nav2_cmd_stamped_sub_ = this->create_subscription<geometry_msgs::msg::TwistStamped>(
+        nav2_cmd_topic, cmd_qos,
+        [this](geometry_msgs::msg::TwistStamped::ConstSharedPtr msg) {
+          reverse_watch_.on_command(msg->twist.linear.x, steady_seconds());
+        }, sub_opts);
+    } else {
+      nav2_cmd_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
+        nav2_cmd_topic, cmd_qos,
+        [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+          reverse_watch_.on_command(msg->linear.x, steady_seconds());
+        }, sub_opts);
+    }
+    RCLCPP_INFO(
+      this->get_logger(),
+      "NAV2_REVERSING: %s commands at or below -%.2f m/s, held %.1f s",
+      nav2_cmd_topic.c_str(), std::fabs(reverse_threshold_mps), reverse_hold_s);
+  }
 
   // Initialize stamps
   auto now = this->now();
@@ -504,6 +539,12 @@ std::vector<std::string> Aggregator::evaluate_alerts(
 
   if (health.nav2.navigating && health.nav2.error_code != 0) {
     alerts.push_back("NAV2_GOAL_ERROR");
+  }
+
+  // Reverse driving is allowed with a reversible ESC, but forward is
+  // preferred: a warning, not an error.
+  if (reverse_watch_.active(steady_seconds())) {
+    alerts.push_back("NAV2_REVERSING");
   }
 
   return alerts;

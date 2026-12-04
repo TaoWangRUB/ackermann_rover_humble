@@ -12,6 +12,9 @@
       jetson_stale_timeout_ms: 4000
       slam_frame_id: "map"
       slam_child_frame_id: "odom"
+      # Nav2's own velocity commands, for the NAV2_REVERSING warning.
+      nav2_cmd_vel_topic: "/cmd_vel_nav"
+      nav2_cmd_vel_stamped: true
 
     # --- Probes ---
     # Camera topics are overridden by monitor.launch.py based on the
@@ -102,6 +105,11 @@
       jetson_disk_error_gb: 1.0
       slam_latency_warn_ms: 2000.0
       wifi_signal_warn_dbm: -75.0
+      # NAV2_REVERSING: a Nav2 command at or below minus this speed (the
+      # RoverManual dead band; smaller ones do not drive), shown for hold_s
+      # after the last one so a short BackUp is seen.
+      nav2_reverse_threshold_mps: 0.05
+      nav2_reverse_hold_s: 3.0
 
     # --- Readiness verdict ---
     # Can the rover be armed from the Control Center, and if not, why
