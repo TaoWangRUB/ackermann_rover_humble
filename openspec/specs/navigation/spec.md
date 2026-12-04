@@ -18,7 +18,11 @@ The system SHALL use the MPPI (Model Predictive Path Integral) controller with A
 
 #### Scenario: Reversible drive mode
 - **WHEN** `reversible_drive:=true`
-- **THEN** the motion model SHALL be REEDS_SHEPP (bidirectional arcs) with `vx_min: -0.35 m/s`
+- **THEN** the motion model SHALL be REEDS_SHEPP (bidirectional arcs) with `vx_min: -0.3 m/s` and `vx_max: 0.5 m/s`, the planner SHALL charge reverse segments twice (`reverse_penalty: 2.0`) so that forward stays preferred, and the health monitor SHALL raise the `NAV2_REVERSING` warning while Nav2 commands a reverse drive
+
+#### Scenario: Recoveries an Ackermann rover can perform
+- **WHEN** a goal needs a recovery
+- **THEN** the behaviour tree SHALL NOT use Spin (an Ackermann rover cannot turn in place), and SHALL use BackUp only with `reversible_drive:=true`
 
 ### Requirement: Costmap configuration
 The system SHALL maintain a global costmap (static layer + inflation from `/map`) and a local costmap (3 m × 3 m rolling window, voxel layer from `/scan`, inflation radius 0.70 m, robot radius 0.22 m).
