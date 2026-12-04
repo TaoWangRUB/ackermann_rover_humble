@@ -837,59 +837,74 @@ function EgoPlot({
 
 // nav2: the rover's Nav2 status from the health telemetry (goal state, what
 // is left of the way, recoveries); slamLatencyMs: the age of the map position.
+// The Nav2 rows come from the health telemetry, so they are shown even while
+// the rover sends no motion data (rover software without the ego view): the
+// card is the page's Nav2 status in either case.
 function EgoReadouts({ view, nav2, slamLatencyMs }) {
-  const { command: c, measured: m } = view;
   const nav = nav2 || {};
   const leftText = nav.distanceRemainingM != null
     ? `${num(nav.distanceRemainingM, 2)} m${nav.etaSeconds != null ? ` · ETA ${num(nav.etaSeconds, 0)} s` : ''}`
     : '–';
   const tfAge = slamLatencyMs == null || slamLatencyMs < 0 ? '–' : `${num(slamLatencyMs, 0)} ms`;
-  const rows = [
-    ['Speed', c.speed, m.speed],
-    ['Turn rate', c.rate, m.rate],
-    ['Turn radius', c.radius, m.radius],
-    ['Steering', c.steering, m.steering],
-    ['Sideways', c.sideways, m.sideways],
-    ['Updated', c.age, m.age],
-  ];
   const ageOf = (plan) => (plan.age ? ` · ${plan.age}` : '');
+  const motion = view.hasData ? view : null;
+  const rows = motion ? [
+    ['Speed', motion.command.speed, motion.measured.speed],
+    ['Turn rate', motion.command.rate, motion.measured.rate],
+    ['Turn radius', motion.command.radius, motion.measured.radius],
+    ['Steering', motion.command.steering, motion.measured.steering],
+    ['Sideways', motion.command.sideways, motion.measured.sideways],
+    ['Updated', motion.command.age, motion.measured.age],
+  ] : [];
   return (
     <div className="ego-readouts">
-      <table className="ego-table">
-        <thead>
-          <tr>
-            <th scope="col"><span className="sr-only">Quantity</span></th>
-            <th scope="col"><Swatch kind="cmd" />Command</th>
-            <th scope="col"><Swatch kind="meas" />Measured</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(([label, cmd, meas]) => (
-            <tr key={label}>
-              <th scope="row">{label}</th>
-              <td className="mono">{cmd}</td>
-              <td className="mono">{meas}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <p className="note ego-topics">
-        Command from <span className="mono">{c.topic || '–'}</span>, measured from <span className="mono">{m.topic || '–'}</span>.
-        Steering is worked out from speed and turn rate with the URDF's wheelbase.
-      </p>
-      <div className="divider" />
+      {motion && (
+        <>
+          <table className="ego-table">
+            <thead>
+              <tr>
+                <th scope="col"><span className="sr-only">Quantity</span></th>
+                <th scope="col"><Swatch kind="cmd" />Command</th>
+                <th scope="col"><Swatch kind="meas" />Measured</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(([label, cmd, meas]) => (
+                <tr key={label}>
+                  <th scope="row">{label}</th>
+                  <td className="mono">{cmd}</td>
+                  <td className="mono">{meas}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="note ego-topics">
+            Command from <span className="mono">{motion.command.topic || '–'}</span>, measured from <span className="mono">{motion.measured.topic || '–'}</span>.
+            Steering is worked out from speed and turn rate with the URDF's wheelbase.
+          </p>
+          <div className="divider" />
+        </>
+      )}
       <div className="kv">
         <Row label="Nav2" value={nav.available ? 'READY' : 'UNAVAILABLE'} tone={nav.available ? 'ok' : 'crit'} />
         <Row label="Goal" value={nav.goalStatusLabel || '–'} tone={nav.navigating ? 'accent' : 'idle'} />
         <Row label="Distance left" value={leftText} />
         <Row label="Recoveries" value={nav.numberOfRecoveries ?? 0} />
-        <Row label="Goal from here" value={view.goal.text} />
-        <Row label="Global plan" value={`${view.globalPlan.text}${ageOf(view.globalPlan)}`} />
-        <Row label="Local trajectory" value={`${view.localPlan.text}${ageOf(view.localPlan)}`} />
-        <Row label="Map position" value={view.map} />
+        {motion && (
+          <>
+            <Row label="Goal from here" value={motion.goal.text} />
+            <Row label="Global plan" value={`${motion.globalPlan.text}${ageOf(motion.globalPlan)}`} />
+            <Row label="Local trajectory" value={`${motion.localPlan.text}${ageOf(motion.localPlan)}`} />
+            <Row label="Map position" value={motion.map} />
+          </>
+        )}
         <Row label="Map position age" value={tfAge} />
-        <Row label={`${view.odomFrame} position`} value={view.odomPosition} />
-        <Row label="Costmap" value={view.costmap.text} />
+        {motion && (
+          <>
+            <Row label={`${motion.odomFrame} position`} value={motion.odomPosition} />
+            <Row label="Costmap" value={motion.costmap.text} />
+          </>
+        )}
       </div>
     </div>
   );
@@ -1114,7 +1129,7 @@ function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReaso
             closer to an obstacle. The dotted trail is where the rear axle went in the last minute.
           </p>
         </div>
-        {view.hasData ? <EgoReadouts view={view} nav2={nav2} slamLatencyMs={slamLatencyMs} /> : <div className="ego-readouts" />}
+        <EgoReadouts view={view} nav2={nav2} slamLatencyMs={slamLatencyMs} />
       </div>
       {view.notes.length > 0 && (
         <ul className="ego-notes">
