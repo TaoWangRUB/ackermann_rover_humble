@@ -267,7 +267,10 @@ h1, h2, h3, p { margin: 0; }
 .ego-key small { color: var(--muted); font-size: 11.5px; margin-left: -2px; }
 .ego-swatch { flex: none; display: inline-block; vertical-align: middle; }
 .ego-plot { position: relative; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
-.ego-svg { display: block; touch-action: pan-y; }
+/* The plot's labels are not selectable: a drag that sets a goal's heading
+   selected them, and the next press on a selected label started a native text
+   drag, which cancels the pointer (the heading then stayed as first placed). */
+.ego-svg { display: block; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
 .ego-axis { stroke: var(--line); stroke-width: 1; }
 .ego-ring { stroke: var(--line); stroke-width: 1; stroke-dasharray: 3 4; fill: none; }
 .ego-ring-label { fill: var(--muted); font-family: var(--font-mono); font-size: 10.5px; }
