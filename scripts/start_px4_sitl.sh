@@ -16,7 +16,8 @@
 # -1 to full reverse, so arming in RoverManual drove the sim rover backward.
 # --reversible-drive keeps the stock mapping (0 = stop, -1 = full reverse);
 # pass it together with start_ros2_nodes.sh --reversible-drive, and use it
-# when testing PX4's closed-loop rover modes (speed_*), which assume 0 = stop.
+# when testing PX4's closed-loop rover modes (speed_*), which assume 0 = stop:
+# without it their "stop" (throttle 0) is half speed forward.
 # Both ways the throttle rate limits are disabled as on the rover
 # (RO_ACCEL_LIM/RO_DECEL_LIM/RO_JERK_LIM = -1).
 #
@@ -91,10 +92,37 @@ fi
 # and the SITL limits then ramp it toward the setpoint: with the
 # unidirectional mapping above, 0 is half throttle, so the ramp jolted the
 # rover ~10 cm forward on every arm.
+# --- Rover geometry and speed loop (PX4's closed-loop modes, speed_*) ---
+# Airframe 51000 describes PX4's own gz_rover_ackermann (wheelbase 0.5 m,
+# 3.1 m/s at full throttle). The custom model is the real rover's size:
+# wheelbase 0.174 m, and full wheel output is 30 rad/s on 38.5 mm wheels =
+# 1.155 m/s. PX4's rate controller steers with atan(wheelbase * yaw rate /
+# speed), the speed estimated from the throttle through RO_MAX_THR_SPEED, so
+# both must be right or every turn comes out at the wrong radius. Speed loop,
+# measured in the sim on 2026-12-05 with /cmd_vel steps: with the airframe's
+# RO_SPEED_P 1.0 the rover overshot (0.50 m/s peak for 0.3) and oscillated
+# around 0.1 m/s; 0.1 holds 0.31 for 0.3 and 0.12 for 0.1 without overshoot.
+# RO_SPEED_TH 0.1 set the steering to zero below 0.1 m/s, where Nav2 drives
+# its tightest arcs; 0.03 keeps them (0.46 m radius for 0.45 asked at
+# 0.15 m/s). Set explicitly both ways, because SITL keeps parameters.
+if [[ "${OFFICIAL_MODEL}" == "1" ]]; then
+    ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.5
+      export PX4_PARAM_RO_MAX_THR_SPEED=3.1
+      export PX4_PARAM_RO_SPEED_P=1.0
+      export PX4_PARAM_RO_SPEED_I=0.01
+      export PX4_PARAM_RO_SPEED_TH=0.1"
+else
+    ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.174
+      export PX4_PARAM_RO_MAX_THR_SPEED=1.155
+      export PX4_PARAM_RO_SPEED_P=0.1
+      export PX4_PARAM_RO_SPEED_I=0.01
+      export PX4_PARAM_RO_SPEED_TH=0.03"
+fi
 SITL_PARAM_EXPORTS="export PX4_PARAM_SIM_GZ_WH_MIN1=${WHEEL_MIN1}
       export PX4_PARAM_RO_ACCEL_LIM=-1
       export PX4_PARAM_RO_DECEL_LIM=-1
-      export PX4_PARAM_RO_JERK_LIM=-1"
+      export PX4_PARAM_RO_JERK_LIM=-1
+      ${ROVER_PARAM_EXPORTS}"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     sed -n '2,/^set /{ /^#/s/^# \?//p }' "$0"
