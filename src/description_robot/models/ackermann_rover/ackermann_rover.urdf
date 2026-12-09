@@ -425,8 +425,15 @@
       <odom_frame>$odom</odom_frame>
       <robot_base_frame>$(arg ns)/base_link</robot_base_frame>
       <publish_link_pose>true</publish_link_pose>
-      <tf_topic>$(arg ns)/tf</tf_topic> 
+      <tf_topic>$(arg ns)/tf</tf_topic>
       <odom_topic>$(arg ns)/odom</odom_topic>
+      <!-- A name of its own for the odometry with covariance. The plugin's
+           default, /model/<model>/odometry_with_covariance, is what PX4 SITL's
+           gz_bridge reads and feeds to EKF2 as visual odometry, beside the VO
+           bridge. The real rover has only the VO bridge, so the simulator
+           keeps PX4 to that one source too. No colons in comments here,
+           because launch reads the expanded model text as YAML. -->
+      <odom_covariance_topic>$(arg ns)/odom_with_covariance</odom_covariance_topic>
       <publish_tf>false</publish_tf>
     </plugin>
 

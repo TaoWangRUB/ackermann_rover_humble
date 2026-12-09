@@ -134,6 +134,11 @@
         <publish_link_pose>true</publish_link_pose>
         <tf_topic>/${name}/tf</tf_topic>
         <odom_topic>/${name}/odom</odom_topic>
+        <!-- Not the plugin's default topic /model/<model>/odometry_with_covariance,
+             which PX4 SITL's gz_bridge would feed to EKF2 beside the VO bridge
+             (see ackermann_rover.urdf). No colons in comments here, because
+             launch reads the expanded model text as YAML. -->
+        <odom_covariance_topic>/${name}/odom_with_covariance</odom_covariance_topic>
         <publish_tf>true</publish_tf>
       </plugin>
     </gazebo>
