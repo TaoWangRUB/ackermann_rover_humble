@@ -149,6 +149,8 @@ ROVER_STACK_START_DELAY_S=20
 #ROVER_XRCE_DEVICE=/dev/ttyUSB0
 #ROVER_MAVLINK_DEVICE=/dev/ttyACM0
 #ROVER_T265_HW_RESET=false
+# USB id of the depth camera, any of these: D435i, D435.
+#ROVER_DEPTH_USB_ID=8086:0b3a,8086:0b07
 # The drive mode selects itself in PX4 while disarmed and in Hold; it never
 # arms (true or false; false: press Activate in the Control Center).
 #ROVER_AUTO_DRIVE_MODE=true
