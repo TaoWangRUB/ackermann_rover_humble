@@ -1,0 +1,80 @@
+# Frenet planner + pure pursuit (frenet_pursuit_controller::FrenetPursuitController).
+#
+# Reference block for the controller_server; every value here is the plugin's default, so a
+# parameter left out behaves the same. The values the rover stack runs with are in
+# src/ackermann_nav2_bringup/config/nav2_params_follow_lane.yaml (plugin id FollowLane, beside
+# MPPI; only what differs from these defaults, each from a measurement).
+# The control period starts as the controller_server's controller_frequency and is then
+# measured from the calls (in a slow simulation a cycle is longer in sim time).
+#
+# Units are in the names. The path may come in any frame (the lane route comes in `course`);
+# the planner works in the path's frame and gets the rover's pose there from TF each cycle.
+# Only the collision check uses the local costmap's frame.
+controller_server:
+  ros__parameters:
+    FollowLane:
+      plugin: "frenet_pursuit_controller::FrenetPursuitController"
+
+      # --- Speeds and limits -----------------------------------------------------------------
+      max_speed_mps: 0.5            # target speed on the lane (setSpeedLimit scales or caps it)
+      min_speed_mps: 0.30           # a commanded speed is 0 or at least this (the real ESC does
+                                    # not move below about 0.27 m/s); the profile never crawls
+      max_accel_mps2: 0.5           # speed profile acceleration limit
+      max_decel_mps2: 0.5           # speed profile deceleration limit (path end, obstacle)
+      max_lateral_accel_mps2: 1.0   # speed limit in curves: v <= sqrt(a_lat / |curvature|)
+      min_turning_radius_m: 0.45    # curvature limit 1 / r for candidates and for pure pursuit
+
+      # --- Frenet planner (Werling et al. 2010, low-speed form d(s)) -------------------------
+      horizon_min_s: 2.0            # candidate horizons T from horizon_min_s ...
+      horizon_max_s: 8.0            # ... to horizon_max_s ...
+      horizon_step_s: 0.5           # ... in this step (13 candidates per end offset)
+      lateral_end_offsets_m: [0.0]  # end offsets from the lane centre; v1 plans to the centre only
+      weight_jerk: 1.0              # cost: weight_jerk * integral of d'''(s)^2 ds
+      weight_time: 1.0              #     + weight_time * T
+      weight_end_offset: 100.0      #     + weight_end_offset * d_end^2
+      min_lateral_length_m: 0.3     # shortest arc length over which an offset is removed
+      collision_check: true         # check the trajectory's footprint in the local costmap
+      collision_check_length_m: 2.0 # arc length of the trajectory checked for collisions
+      obstacle_stop_margin_m: 0.10  # stop this far before the first footprint in collision
+
+      # --- Hold and re-plan ------------------------------------------------------------------
+      replan_every_n_cycles: 5      # the held trajectory is re-planned every n control cycles;
+                                    # at once on a new path, a changed speed limit, a collision
+                                    # on the held trajectory, or a tracking error beyond:
+      replan_max_lateral_error_m: 0.10
+      replan_max_heading_error_rad: 0.35
+      start_from_held_max_lateral_error_m: 0.04     # a re-plan starts from the held trajectory's
+      start_from_held_max_heading_error_rad: 0.15   # state while the error is below both, else
+                                                    # from the measured state
+      max_heading_error_rad: 1.2    # heading off the path beyond this: no valid control
+      max_distance_from_path_m: 1.0 # farther from the path than this: no valid control
+
+      # --- Pure pursuit (Coulter 1992), reference point = rear axle --------------------------
+      lookahead_time_s: 0.6         # look-ahead L = clamp(v * lookahead_time_s, min, max)
+      lookahead_min_m: 0.25
+      lookahead_max_m: 0.6
+      latency_s: 0.25               # the pose is predicted this far ahead (measured speed and
+                                    # yaw rate) before the target point is chosen; the default
+                                    # is the robust choice for an unmeasured drive (dead time
+                                    # 0.10 s + lag 0.15 s assumed): measure and set it
+      speed_latency_s: -1.0         # prediction used for the speed and the stop; negative means
+                                    # the same as latency_s
+
+      # --- Angular command ---------------------------------------------------------------------
+      angular_output: "yaw_rate"    # "yaw_rate": v * curvature (Nav2's convention);
+                                    # "steering": atan(wheel_base_m * curvature) /
+                                    # steering_per_angular_command, for a drive that turns the
+                                    # angular command into a fixed steering angle per unit
+                                    # whatever the speed (PX4 RoverManual through px4_bringup)
+      wheel_base_m: 0.174
+      steering_per_angular_command: 0.4   # steering angle (rad) per unit of angular command
+
+      # --- Reference line from the Nav2 path -------------------------------------------------
+      path_simplify_tolerance_m: 0.003  # Douglas-Peucker tolerance before the spline
+      path_knot_spacing_m: 0.25         # longest distance between spline knots
+
+      # --- Outputs ---------------------------------------------------------------------------
+      trajectory_topic: "optimal_trajectory"        # nav_msgs/Path, path frame (Control Center
+                                                    # ego view reads /optimal_trajectory)
+      lookahead_topic: "FollowLane/lookahead_point" # visualization_msgs/Marker (default is
+                                                    # <plugin id>/lookahead_point)

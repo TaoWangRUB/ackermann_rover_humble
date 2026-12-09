@@ -1,0 +1,9 @@
+<library path="frenet_pursuit_controller">
+  <class type="frenet_pursuit_controller::FrenetPursuitController" base_class_type="nav2_core::Controller">
+    <description>
+      Frenet planner (quintic lateral offset to the lane centre, horizon 2-8 s, held and
+      re-planned every N cycles) with pure pursuit on the held trajectory and latency
+      compensation. Forward only; meant for lane routes.
+    </description>
+  </class>
+</library>

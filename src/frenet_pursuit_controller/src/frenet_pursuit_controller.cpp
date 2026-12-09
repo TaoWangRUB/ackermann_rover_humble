@@ -1,0 +1,413 @@
+#include "frenet_pursuit_controller/frenet_pursuit_controller.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "nav2_costmap_2d/cost_values.hpp"
+#include "nav2_util/node_utils.hpp"
+#include "pluginlib/class_list_macros.hpp"
+#include "tf2/utils.h"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+
+// Humble has no controller_exceptions.hpp; its controllers throw PlannerException.
+#if __has_include("nav2_core/controller_exceptions.hpp")
+#include "nav2_core/controller_exceptions.hpp"
+#define FPC_THROW_INVALID_PATH(msg) throw nav2_core::InvalidPath(msg)
+#define FPC_THROW_TF_ERROR(msg) throw nav2_core::ControllerTFError(msg)
+#define FPC_THROW_NO_VALID_CONTROL(msg) throw nav2_core::NoValidControl(msg)
+#else
+#include "nav2_core/exceptions.hpp"
+#define FPC_THROW_INVALID_PATH(msg) throw nav2_core::PlannerException(msg)
+#define FPC_THROW_TF_ERROR(msg) throw nav2_core::PlannerException(msg)
+#define FPC_THROW_NO_VALID_CONTROL(msg) throw nav2_core::PlannerException(msg)
+#endif
+
+namespace frenet_pursuit_controller
+{
+
+namespace
+{
+
+template<typename T>
+T declareAndGet(
+  const rclcpp_lifecycle::LifecycleNode::SharedPtr & node, const std::string & name,
+  const T & default_value)
+{
+  nav2_util::declare_parameter_if_not_declared(node, name, rclcpp::ParameterValue(default_value));
+  T value = default_value;
+  node->get_parameter(name, value);
+  return value;
+}
+
+double yawOf(const geometry_msgs::msg::Quaternion & q)
+{
+  return tf2::getYaw(q);
+}
+
+}  // namespace
+
+void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node)
+{
+  const std::string p = plugin_name_ + ".";
+  FrenetPursuitParams fp;
+
+  // Speeds and limits.
+  auto & sp = fp.planner.speed;
+  sp.v_max = declareAndGet(node, p + "max_speed_mps", 0.5);
+  sp.v_min = declareAndGet(node, p + "min_speed_mps", 0.30);
+  sp.accel_max = declareAndGet(node, p + "max_accel_mps2", 0.5);
+  sp.decel_max = declareAndGet(node, p + "max_decel_mps2", 0.5);
+  sp.lateral_accel_max = declareAndGet(node, p + "max_lateral_accel_mps2", 1.0);
+  const double r_min = declareAndGet(node, p + "min_turning_radius_m", 0.45);
+  const double k_max = r_min > 1e-3 ? 1.0 / r_min : 1e3;
+  fp.planner.max_curvature = k_max;
+  fp.pursuit.max_curvature = k_max;
+
+  // Frenet planner.
+  fp.planner.horizon_min_s = declareAndGet(node, p + "horizon_min_s", 2.0);
+  fp.planner.horizon_max_s = declareAndGet(node, p + "horizon_max_s", 8.0);
+  fp.planner.horizon_step_s = declareAndGet(node, p + "horizon_step_s", 0.5);
+  fp.planner.lateral_end_offsets_m =
+    declareAndGet(node, p + "lateral_end_offsets_m", std::vector<double>{0.0});
+  if (fp.planner.lateral_end_offsets_m.empty()) {
+    fp.planner.lateral_end_offsets_m = {0.0};
+  }
+  fp.planner.weight_jerk = declareAndGet(node, p + "weight_jerk", fp.planner.weight_jerk);
+  fp.planner.weight_time = declareAndGet(node, p + "weight_time", fp.planner.weight_time);
+  fp.planner.weight_end_offset =
+    declareAndGet(node, p + "weight_end_offset", fp.planner.weight_end_offset);
+  fp.planner.min_lateral_length_m =
+    declareAndGet(node, p + "min_lateral_length_m", fp.planner.min_lateral_length_m);
+  fp.planner.collision_check_length_m =
+    declareAndGet(node, p + "collision_check_length_m", fp.planner.collision_check_length_m);
+  fp.planner.obstacle_stop_margin_m =
+    declareAndGet(node, p + "obstacle_stop_margin_m", fp.planner.obstacle_stop_margin_m);
+  sp.max_length_m = std::max(2.0, sp.v_max * fp.planner.horizon_max_s + 1.0);
+  collision_check_ = declareAndGet(node, p + "collision_check", true);
+
+  // Hold and re-plan.
+  fp.replan_every_n_cycles = declareAndGet(node, p + "replan_every_n_cycles", 5);
+  fp.replan_max_lateral_error_m =
+    declareAndGet(node, p + "replan_max_lateral_error_m", fp.replan_max_lateral_error_m);
+  fp.replan_max_heading_error_rad =
+    declareAndGet(node, p + "replan_max_heading_error_rad", fp.replan_max_heading_error_rad);
+  fp.start_from_held_max_lateral_error_m = declareAndGet(node,
+      p + "start_from_held_max_lateral_error_m", fp.start_from_held_max_lateral_error_m);
+  fp.start_from_held_max_heading_error_rad = declareAndGet(node,
+      p + "start_from_held_max_heading_error_rad", fp.start_from_held_max_heading_error_rad);
+  fp.max_heading_error_rad =
+    declareAndGet(node, p + "max_heading_error_rad", fp.max_heading_error_rad);
+  fp.max_distance_from_path_m =
+    declareAndGet(node, p + "max_distance_from_path_m", fp.max_distance_from_path_m);
+
+  // Pure pursuit.
+  fp.pursuit.lookahead_time_s = declareAndGet(node, p + "lookahead_time_s", fp.pursuit.lookahead_time_s);
+  fp.pursuit.lookahead_min_m = declareAndGet(node, p + "lookahead_min_m", fp.pursuit.lookahead_min_m);
+  fp.pursuit.lookahead_max_m = declareAndGet(node, p + "lookahead_max_m", fp.pursuit.lookahead_max_m);
+  fp.pursuit.latency_s = declareAndGet(node, p + "latency_s", fp.pursuit.latency_s);
+  fp.pursuit.speed_latency_s = declareAndGet(node, p + "speed_latency_s", fp.pursuit.speed_latency_s);
+
+  // Angular command: yaw rate, or a steering command for a drive that maps the angular
+  // command to a fixed steering angle per unit whatever the speed.
+  const std::string angular = declareAndGet(node, p + "angular_output", std::string("yaw_rate"));
+  if (angular == "yaw_rate") {
+    fp.angular_output = AngularOutput::kYawRate;
+  } else if (angular == "steering") {
+    fp.angular_output = AngularOutput::kSteering;
+  } else {
+    throw std::runtime_error("FrenetPursuitController: " + p + "angular_output must be "
+            "'yaw_rate' or 'steering', not '" + angular + "'");
+  }
+  fp.wheel_base_m = declareAndGet(node, p + "wheel_base_m", fp.wheel_base_m);
+  fp.steering_per_angular_command =
+    declareAndGet(node, p + "steering_per_angular_command", fp.steering_per_angular_command);
+  if (fp.angular_output == AngularOutput::kSteering &&
+    (fp.steering_per_angular_command <= 0.0 || fp.wheel_base_m <= 0.0))
+  {
+    throw std::runtime_error("FrenetPursuitController: angular_output 'steering' needs "
+            "wheel_base_m > 0 and steering_per_angular_command > 0");
+  }
+
+  // Reference line.
+  fp.reference.simplify_tolerance_m =
+    declareAndGet(node, p + "path_simplify_tolerance_m", fp.reference.simplify_tolerance_m);
+  fp.reference.max_knot_spacing_m =
+    declareAndGet(node, p + "path_knot_spacing_m", fp.reference.max_knot_spacing_m);
+
+  // The control period comes from the controller server.
+  double frequency = 10.0;
+  if (node->has_parameter("controller_frequency")) {
+    node->get_parameter("controller_frequency", frequency);
+  }
+  fp.control_period_s = frequency > 0.0 ? 1.0 / frequency : 0.1;
+
+  params_ = fp;
+}
+
+void FrenetPursuitController::configure(
+  const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
+  std::string name, std::shared_ptr<tf2_ros::Buffer> tf,
+  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros)
+{
+  auto node = parent.lock();
+  if (!node) {
+    throw std::runtime_error("FrenetPursuitController: unable to lock the node");
+  }
+  node_ = parent;
+  plugin_name_ = name;
+  tf_ = tf;
+  costmap_ros_ = costmap_ros;
+  logger_ = node->get_logger();
+  clock_ = node->get_clock();
+
+  loadParameters(node);
+  core_.setParams(params_);
+  core_.reset();
+  collision_checker_.setCostmap(costmap_ros_->getCostmap());
+
+  const std::string trajectory_topic =
+    declareAndGet(node, plugin_name_ + ".trajectory_topic", std::string("optimal_trajectory"));
+  const std::string lookahead_topic =
+    declareAndGet(node, plugin_name_ + ".lookahead_topic", plugin_name_ + "/lookahead_point");
+  trajectory_pub_ = node->create_publisher<nav_msgs::msg::Path>(trajectory_topic, 1);
+  lookahead_pub_ = node->create_publisher<visualization_msgs::msg::Marker>(lookahead_topic, 1);
+
+  const auto & sp = params_.planner.speed;
+  char angular[96];
+  if (params_.angular_output == AngularOutput::kSteering) {
+    std::snprintf(angular, sizeof(angular), "steering (%.3f rad per unit, wheel base %.3f m)",
+      params_.steering_per_angular_command, params_.wheel_base_m);
+  } else {
+    std::snprintf(angular, sizeof(angular), "yaw rate");
+  }
+  RCLCPP_INFO(logger_,
+    "%s: Frenet planner + pure pursuit, %.1f Hz, speed %.2f..%.2f m/s, horizon %.1f..%.1f s, "
+    "re-plan every %d cycles, look-ahead %.2f s in [%.2f, %.2f] m, latency %.3f s "
+    "(speed %.3f s), min turning radius %.2f m, angular output %s", plugin_name_.c_str(),
+    1.0 / params_.control_period_s,
+    sp.v_min, sp.v_max, params_.planner.horizon_min_s, params_.planner.horizon_max_s,
+    params_.replan_every_n_cycles, params_.pursuit.lookahead_time_s,
+    params_.pursuit.lookahead_min_m, params_.pursuit.lookahead_max_m, params_.pursuit.latency_s,
+    params_.pursuit.speed_latency_s < 0.0 ? params_.pursuit.latency_s :
+    params_.pursuit.speed_latency_s,
+    1.0 / params_.planner.max_curvature, angular);
+}
+
+void FrenetPursuitController::cleanup()
+{
+  trajectory_pub_.reset();
+  lookahead_pub_.reset();
+  std::lock_guard<std::mutex> lock(mutex_);
+  core_.reset();
+}
+
+void FrenetPursuitController::activate()
+{
+  trajectory_pub_->on_activate();
+  lookahead_pub_->on_activate();
+}
+
+void FrenetPursuitController::deactivate()
+{
+  trajectory_pub_->on_deactivate();
+  lookahead_pub_->on_deactivate();
+}
+
+void FrenetPursuitController::reset()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  core_.reset();
+  path_frame_.clear();
+}
+
+void FrenetPursuitController::setPlan(const nav_msgs::msg::Path & path)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (path.poses.size() < 2) {
+    FPC_THROW_INVALID_PATH("FrenetPursuitController: the path has fewer than two poses");
+  }
+  const std::string frame = path.header.frame_id.empty() ?
+    costmap_ros_->getGlobalFrameID() : path.header.frame_id;
+  if (frame != path_frame_) {
+    core_.reset();
+  }
+  std::vector<Point2> points;
+  points.reserve(path.poses.size());
+  for (const auto & ps : path.poses) {
+    points.push_back({ps.pose.position.x, ps.pose.position.y});
+  }
+  const std::string err = core_.setPath(points);
+  if (!err.empty()) {
+    FPC_THROW_INVALID_PATH("FrenetPursuitController: " + err);
+  }
+  path_frame_ = frame;
+}
+
+void FrenetPursuitController::setSpeedLimit(const double & speed_limit, const bool & percentage)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (speed_limit <= 0.0) {
+    core_.setSpeedLimit(0.0);  // nav2_costmap_2d::NO_SPEED_LIMIT
+  } else if (percentage) {
+    core_.setSpeedLimit(params_.planner.speed.v_max * speed_limit / 100.0);
+  } else {
+    core_.setSpeedLimit(speed_limit);
+  }
+}
+
+bool FrenetPursuitController::collides(double x, double y, double yaw)
+{
+  const double wx = tf_x_ + tf_cos_ * x - tf_sin_ * y;
+  const double wy = tf_y_ + tf_sin_ * x + tf_cos_ * y;
+  auto * costmap = costmap_ros_->getCostmap();
+  unsigned int mx = 0;
+  unsigned int my = 0;
+  if (!costmap->worldToMap(wx, wy, mx, my)) {
+    return false;  // outside the local costmap: nothing known there
+  }
+  const double cost = collision_checker_.footprintCostAtPose(wx, wy, yaw + tf_yaw_, footprint_);
+  if (cost == static_cast<double>(nav2_costmap_2d::NO_INFORMATION)) {
+    return false;  // unknown space is not an obstacle
+  }
+  return cost >= static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE);
+}
+
+geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommands(
+  const geometry_msgs::msg::PoseStamped & pose,
+  const geometry_msgs::msg::Twist & velocity,
+  nav2_core::GoalChecker * /*goal_checker*/)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!core_.hasPath()) {
+    FPC_THROW_INVALID_PATH("FrenetPursuitController: no path");
+  }
+
+  // The control period as it really is: the controller server's loop runs on wall time, so in
+  // a simulation slower than real time a cycle is longer in sim time than 1 / frequency.
+  const double t_call = clock_->now().seconds();
+  if (last_call_s_ >= 0.0) {
+    const double dt = t_call - last_call_s_;
+    if (dt > 0.5 * params_.control_period_s && dt < 1.0) {
+      measured_period_s_ = measured_period_s_ > 0.0 ? 0.8 * measured_period_s_ + 0.2 * dt : dt;
+      core_.setControlPeriod(measured_period_s_);
+    }
+  }
+  last_call_s_ = t_call;
+
+  // The rover's pose in the path frame (latest transform).
+  geometry_msgs::msg::PoseStamped in_path;
+  try {
+    const auto t = tf_->lookupTransform(path_frame_, pose.header.frame_id, tf2::TimePointZero);
+    tf2::doTransform(pose, in_path, t);
+  } catch (const tf2::TransformException & ex) {
+    FPC_THROW_TF_ERROR(std::string("FrenetPursuitController: no transform from ") +
+      pose.header.frame_id + " to " + path_frame_ + ": " + ex.what());
+  }
+  const Pose2 p{in_path.pose.position.x, in_path.pose.position.y, yawOf(in_path.pose.orientation)};
+
+  // Collision checks: path frame -> costmap frame.
+  CollisionFn collides_fn;
+  std::unique_ptr<std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t>> costmap_lock;
+  if (collision_check_) {
+    try {
+      const auto t = tf_->lookupTransform(costmap_ros_->getGlobalFrameID(), path_frame_,
+          tf2::TimePointZero);
+      tf_x_ = t.transform.translation.x;
+      tf_y_ = t.transform.translation.y;
+      tf_yaw_ = yawOf(t.transform.rotation);
+      tf_cos_ = std::cos(tf_yaw_);
+      tf_sin_ = std::sin(tf_yaw_);
+      collision_checker_.setCostmap(costmap_ros_->getCostmap());
+      footprint_ = costmap_ros_->getRobotFootprint();
+      costmap_lock = std::make_unique<std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t>>(
+        *(costmap_ros_->getCostmap()->getMutex()));
+      collides_fn = [this](double x, double y, double yaw) {return collides(x, y, yaw);};
+    } catch (const tf2::TransformException & ex) {
+      FPC_THROW_TF_ERROR(std::string("FrenetPursuitController: no transform from ") +
+        path_frame_ + " to " + costmap_ros_->getGlobalFrameID() + ": " + ex.what());
+    }
+  }
+
+  const StepResult r = core_.step(p, velocity.linear.x, velocity.angular.z, collides_fn);
+  costmap_lock.reset();
+
+  switch (r.status) {
+    case StepStatus::kOk:
+      break;
+    case StepStatus::kNoPath:
+      FPC_THROW_INVALID_PATH("FrenetPursuitController: no path");
+    case StepStatus::kOffPath:
+      FPC_THROW_NO_VALID_CONTROL("FrenetPursuitController: the rover is " +
+        std::to_string(std::fabs(r.lateral_error)) + " m from the path (more than " +
+        std::to_string(params_.max_distance_from_path_m) + " m)");
+    case StepStatus::kNeedsReversing:
+      FPC_THROW_NO_VALID_CONTROL("FrenetPursuitController: the rover heads " +
+        std::to_string(r.heading_error) + " rad off the path; following it would need "
+        "reversing, and this controller drives forward only");
+  }
+
+  const rclcpp::Time now = clock_->now();
+  publishTrajectory(r, now);
+  if (r.replan != ReplanReason::kNone) {
+    RCLCPP_DEBUG(logger_, "%s: re-planned (%s, from %s, period %.3f s): T %.1f s, S %.2f m, "
+      "cost %.3f, %d/%d feasible, %.0f us", plugin_name_.c_str(), toString(r.replan),
+      r.start_from_held ? "held" : "measured", core_.params().control_period_s, core_.trajectory().T, core_.trajectory().S,
+      core_.trajectory().cost, r.plan_stats.feasible, r.plan_stats.candidates, r.plan_time_us);
+  }
+  if (r.stopping_for_obstacle) {
+    RCLCPP_WARN_THROTTLE(logger_, *clock_, 2000, "%s: obstacle on the trajectory, stopping before it",
+      plugin_name_.c_str());
+  }
+
+  geometry_msgs::msg::TwistStamped cmd;
+  cmd.header.frame_id = costmap_ros_->getBaseFrameID();
+  cmd.header.stamp = now;
+  cmd.twist.linear.x = r.v;
+  cmd.twist.angular.z = r.angular;
+  return cmd;
+}
+
+void FrenetPursuitController::publishTrajectory(const StepResult & r, const rclcpp::Time & stamp)
+{
+  if (trajectory_pub_ && trajectory_pub_->is_activated()) {
+    nav_msgs::msg::Path msg;
+    msg.header.frame_id = path_frame_;
+    msg.header.stamp = stamp;
+    for (const Pose2 & q : core_.trajectoryPoses(r.s, 0.05, 1.0, 100)) {
+      geometry_msgs::msg::PoseStamped ps;
+      ps.header = msg.header;
+      ps.pose.position.x = q.x;
+      ps.pose.position.y = q.y;
+      ps.pose.orientation.z = std::sin(0.5 * q.yaw);
+      ps.pose.orientation.w = std::cos(0.5 * q.yaw);
+      msg.poses.push_back(ps);
+    }
+    trajectory_pub_->publish(msg);
+  }
+  if (lookahead_pub_ && lookahead_pub_->is_activated()) {
+    visualization_msgs::msg::Marker m;
+    m.header.frame_id = path_frame_;
+    m.header.stamp = stamp;
+    m.ns = plugin_name_ + "/lookahead";
+    m.id = 0;
+    m.type = visualization_msgs::msg::Marker::SPHERE;
+    m.action = visualization_msgs::msg::Marker::ADD;
+    m.pose.position.x = r.pursuit.target.x;
+    m.pose.position.y = r.pursuit.target.y;
+    m.pose.orientation.w = 1.0;
+    m.scale.x = m.scale.y = m.scale.z = 0.06;
+    m.color.r = 0.1f;
+    m.color.g = 0.9f;
+    m.color.b = 0.2f;
+    m.color.a = 1.0f;
+    m.lifetime = rclcpp::Duration::from_seconds(0.5);
+    lookahead_pub_->publish(m);
+  }
+}
+
+}  // namespace frenet_pursuit_controller
+
+PLUGINLIB_EXPORT_CLASS(frenet_pursuit_controller::FrenetPursuitController, nav2_core::Controller)

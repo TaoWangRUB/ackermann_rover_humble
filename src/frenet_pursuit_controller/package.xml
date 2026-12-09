@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>frenet_pursuit_controller</name>
+  <version>0.1.0</version>
+  <description>
+    Nav2 controller plugin for lane driving with an Ackermann rover: a Frenet
+    planner (lateral offset d(s) as a quintic to the lane centre, horizon 2 s
+    to 8 s, re-planned every few control cycles from the held trajectory) and
+    pure pursuit on the held trajectory with a speed-dependent look-ahead from
+    the pose predicted one system latency ahead. Forward only. The planner,
+    the tracker and a small vehicle model are a ROS-free library.
+  </description>
+  <maintainer email="dev@example.com">Dev</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>rclcpp_lifecycle</depend>
+  <depend>pluginlib</depend>
+  <depend>nav2_core</depend>
+  <depend>nav2_costmap_2d</depend>
+  <depend>nav2_util</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
+  <depend>tf2_geometry_msgs</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+    <nav2_core plugin="${prefix}/frenet_pursuit_controller.xml" />
+  </export>
+</package>

@@ -1,0 +1,90 @@
+cmake_minimum_required(VERSION 3.8)
+project(frenet_pursuit_controller LANGUAGES CXX)
+
+if(NOT CMAKE_CXX_STANDARD)
+  set(CMAKE_CXX_STANDARD 17)
+endif()
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_lifecycle REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(nav2_core REQUIRED)
+find_package(nav2_costmap_2d REQUIRED)
+find_package(nav2_util REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
+
+# Planner, tracker and vehicle model: no ROS dependencies (unit tested on their own).
+add_library(${PROJECT_NAME}_core STATIC
+  src/reference_line.cpp
+  src/frenet.cpp
+  src/speed_profile.cpp
+  src/frenet_planner.cpp
+  src/pure_pursuit.cpp
+  src/frenet_pursuit.cpp
+  src/vehicle_model.cpp)
+set_target_properties(${PROJECT_NAME}_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(${PROJECT_NAME}_core PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+
+# The Nav2 controller plugin.
+add_library(${PROJECT_NAME} SHARED src/frenet_pursuit_controller.cpp)
+target_link_libraries(${PROJECT_NAME} ${PROJECT_NAME}_core)
+ament_target_dependencies(${PROJECT_NAME}
+  rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_costmap_2d nav2_util
+  geometry_msgs nav_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
+
+pluginlib_export_plugin_description_file(nav2_core frenet_pursuit_controller.xml)
+
+install(TARGETS ${PROJECT_NAME} ${PROJECT_NAME}_core
+  EXPORT export_${PROJECT_NAME}
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin)
+install(DIRECTORY include/ DESTINATION include)
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+install(FILES frenet_pursuit_controller.xml DESTINATION share/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
+  # Library tests (no ROS graph).
+  foreach(t test_reference_line test_frenet_planner test_pure_pursuit test_closed_loop)
+    ament_add_gtest(${t} test/${t}.cpp TIMEOUT 300)
+    if(TARGET ${t})
+      target_link_libraries(${t} ${PROJECT_NAME}_core)
+      target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+    endif()
+  endforeach()
+
+  # The plugin loaded through pluginlib, with a costmap and a TF buffer filled by hand.
+  # pluginlib finds the plugin through the ament index of the install prefix.
+  ament_add_gtest(test_plugin test/test_plugin.cpp TIMEOUT 120
+    APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX})
+  if(TARGET test_plugin)
+    target_link_libraries(test_plugin ${PROJECT_NAME})
+    target_compile_definitions(test_plugin PRIVATE
+      FPC_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/follow_lane.yaml")
+    ament_target_dependencies(test_plugin
+      rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_costmap_2d nav_msgs tf2_ros)
+  endif()
+endif()
+
+ament_export_include_directories(include)
+ament_export_libraries(${PROJECT_NAME})
+ament_export_targets(export_${PROJECT_NAME})
+ament_export_dependencies(rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_costmap_2d nav2_util
+  geometry_msgs nav_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
+ament_package()

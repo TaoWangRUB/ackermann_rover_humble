@@ -1,0 +1,318 @@
+#include "frenet_pursuit_controller/frenet_pursuit.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+
+namespace frenet_pursuit_controller
+{
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+
+double microsSince(Clock::time_point t0)
+{
+  return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+}
+
+bool samePoints(const std::vector<Point2> & a, const std::vector<Point2> & b)
+{
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::fabs(a[i].x - b[i].x) > 1e-4 || std::fabs(a[i].y - b[i].y) > 1e-4) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+const char * toString(ReplanReason r)
+{
+  switch (r) {
+    case ReplanReason::kNone: return "none";
+    case ReplanReason::kNoTrajectory: return "no_trajectory";
+    case ReplanReason::kNewPath: return "new_path";
+    case ReplanReason::kSpeedLimit: return "speed_limit";
+    case ReplanReason::kTrackingError: return "tracking_error";
+    case ReplanReason::kCollision: return "collision";
+    case ReplanReason::kCycle: return "cycle";
+  }
+  return "?";
+}
+
+const char * toString(StepStatus s)
+{
+  switch (s) {
+    case StepStatus::kOk: return "ok";
+    case StepStatus::kNoPath: return "no_path";
+    case StepStatus::kOffPath: return "off_path";
+    case StepStatus::kNeedsReversing: return "needs_reversing";
+  }
+  return "?";
+}
+
+FrenetPursuit::FrenetPursuit(const FrenetPursuitParams & params)
+: params_(params), planner_(params.planner)
+{
+}
+
+void FrenetPursuit::setParams(const FrenetPursuitParams & params)
+{
+  params_ = params;
+  planner_.setParams(params.planner);
+}
+
+std::string FrenetPursuit::setPath(const std::vector<Point2> & points)
+{
+  if (ref_.valid() && samePoints(points, path_points_)) {
+    return "";
+  }
+  ReferenceLine ref;
+  const std::string err = ref.build(points, params_.reference);
+  if (!err.empty()) {
+    return err;
+  }
+  ref_ = std::move(ref);
+  path_points_ = points;
+  held_ = Trajectory{};
+  new_path_ = true;
+  located_ = false;
+  stopped_at_end_ = false;
+  cycles_since_plan_ = 0;
+  return "";
+}
+
+void FrenetPursuit::setSpeedLimit(double v)
+{
+  v = v > 0.0 ? v : 0.0;
+  if (std::fabs(v - speed_limit_) > 1e-3) {
+    speed_limit_ = v;
+    speed_limit_changed_ = true;
+  }
+}
+
+void FrenetPursuit::setControlPeriod(double period_s)
+{
+  if (period_s > 1e-3) {
+    params_.control_period_s = period_s;
+  }
+}
+
+void FrenetPursuit::reset()
+{
+  ref_ = ReferenceLine{};
+  path_points_.clear();
+  held_ = Trajectory{};
+  new_path_ = false;
+  speed_limit_changed_ = false;
+  located_ = false;
+  stopped_at_end_ = false;
+  cycles_since_plan_ = 0;
+}
+
+double FrenetPursuit::targetSpeed() const
+{
+  double vt = params_.planner.speed.v_max;
+  if (speed_limit_ > 0.0) {
+    vt = std::min(vt, speed_limit_);
+  }
+  // The drive cannot go slower than v_min; a lower limit is driven at v_min.
+  return std::max(vt, params_.planner.speed.v_min);
+}
+
+FrenetState FrenetPursuit::measuredState(const Pose2 & pose, double v, double yaw_rate, double s) const
+{
+  CartesianState c;
+  c.x = pose.x;
+  c.y = pose.y;
+  c.theta = pose.yaw;
+  c.v = std::max(0.0, v);
+  if (std::fabs(v) >= params_.min_speed_for_curvature_mps) {
+    const double k_max = params_.planner.max_curvature;
+    c.kappa = std::clamp(yaw_rate / v, -k_max, k_max);
+  }
+  FrenetState f = cartesianToFrenet(ref_, c, s - 0.05, s + 0.05);
+  f.v = c.v;
+  return f;
+}
+
+StepResult FrenetPursuit::step(
+  const Pose2 & pose, double v, double yaw_rate, const CollisionFn & collides)
+{
+  const auto t0 = Clock::now();
+  StepResult r;
+  if (!ref_.valid()) {
+    r.status = StepStatus::kNoPath;
+    return r;
+  }
+  const double dt = std::max(1e-3, params_.control_period_s);
+
+  // Where the vehicle is on the reference line.
+  ReferenceLine::Projection proj;
+  if (!located_) {
+    proj = ref_.project(pose.x, pose.y, ref_.sMin(),
+        std::min(ref_.length(), params_.initial_search_length_m));
+    if (proj.distance > params_.max_distance_from_path_m) {
+      proj = ref_.project(pose.x, pose.y, ref_.sMin(), ref_.sMax());
+    }
+  } else {
+    const double ahead = std::max(0.5, 3.0 * std::fabs(v) * dt + 0.3);
+    proj = ref_.project(pose.x, pose.y, s_vehicle_ - 0.3, s_vehicle_ + ahead);
+  }
+  if (proj.distance > params_.max_distance_from_path_m) {
+    r.status = StepStatus::kOffPath;
+    r.s = proj.s;
+    r.lateral_error = proj.d;
+    return r;
+  }
+  located_ = true;
+  s_vehicle_ = proj.s;
+  r.s = proj.s;
+  const RefPoint rp = ref_.at(proj.s);
+  if (std::fabs(normalizeAngle(pose.yaw - rp.theta)) > params_.max_heading_error_rad) {
+    r.status = StepStatus::kNeedsReversing;
+    r.heading_error = normalizeAngle(pose.yaw - rp.theta);
+    return r;
+  }
+
+  const auto tracking = [&](StepResult & out) {
+      const double d_traj = held_.d(proj.s);
+      const double th_traj = rp.theta + frenetHeadingOffset(rp, d_traj, held_.dd(proj.s));
+      out.lateral_error = proj.d - d_traj;
+      out.heading_error = normalizeAngle(pose.yaw - th_traj);
+    };
+
+  // Re-plan?
+  ++cycles_since_plan_;
+  ReplanReason reason = ReplanReason::kNone;
+  if (!held_.valid) {
+    reason = new_path_ ? ReplanReason::kNewPath : ReplanReason::kNoTrajectory;
+  } else {
+    tracking(r);
+    if (speed_limit_changed_) {
+      reason = ReplanReason::kSpeedLimit;
+    } else if (std::fabs(r.lateral_error) > params_.replan_max_lateral_error_m ||
+      std::fabs(r.heading_error) > params_.replan_max_heading_error_rad)
+    {
+      reason = ReplanReason::kTrackingError;
+    } else if (cycles_since_plan_ >= std::max(1, params_.replan_every_n_cycles)) {
+      reason = ReplanReason::kCycle;
+    } else if (collides) {
+      const double s_to = std::min(proj.s + params_.planner.collision_check_length_m,
+          held_.profile.sStop());
+      int checks = 0;
+      const double sc = planner_.firstCollision(ref_, held_, proj.s, s_to, collides, &checks);
+      r.plan_stats.collision_checks = checks;
+      if (!std::isinf(sc)) {
+        reason = ReplanReason::kCollision;
+      }
+    }
+  }
+
+  if (reason != ReplanReason::kNone) {
+    const auto tp = Clock::now();
+    const bool from_held = held_.valid &&
+      std::fabs(r.lateral_error) <= params_.start_from_held_max_lateral_error_m &&
+      std::fabs(r.heading_error) <= params_.start_from_held_max_heading_error_rad;
+    FrenetState start;
+    if (from_held) {
+      start.s = proj.s;
+      start.d = held_.d(proj.s);
+      start.dd = held_.dd(proj.s);
+      start.ddd = held_.ddd(proj.s);
+      start.v = held_.profile.speedAt(proj.s);
+    } else {
+      start = measuredState(pose, v, yaw_rate, proj.s);
+    }
+    PlanStats stats;
+    held_ = planner_.plan(ref_, start, targetSpeed(), ref_.length(), collides, &stats);
+    stats.collision_checks += r.plan_stats.collision_checks;
+    r.plan_stats = stats;
+    cycles_since_plan_ = 0;
+    new_path_ = false;
+    speed_limit_changed_ = false;
+    r.replan = reason;
+    r.start_from_held = from_held;
+    tracking(r);
+    r.plan_time_us = microsSince(tp);
+  }
+
+  // Track the held trajectory.
+  r.pursuit = purePursuit(ref_, held_, pose, v, yaw_rate, proj.s, params_.pursuit);
+  const double v_min = params_.planner.speed.v_min;
+  const double s_stop = held_.profile.sStop();
+  // Where the vehicle is when a speed command takes effect.
+  double s_speed = r.pursuit.s_predicted;
+  if (params_.pursuit.speed_latency_s >= 0.0) {
+    const double lat = params_.pursuit.speed_latency_s;
+    const Pose2 ps = predictPose(pose, std::max(0.0, v), yaw_rate, lat);
+    s_speed = ref_.project(ps.x, ps.y, proj.s - 0.3, proj.s + std::max(0.0, v) * lat + 0.5).s;
+  }
+  r.s_speed = s_speed;
+  r.remaining = s_stop - s_speed;
+  double v_cmd = 0.0;
+  // The predicted pose already includes the travel during the latency; stop
+  // when it is within half a cycle's travel of the stop.
+  const double half_cycle = 0.5 * std::max(std::max(0.0, v), v_min) * dt;
+  if (stopped_at_end_) {
+    v_cmd = 0.0;
+  } else if (r.remaining <= half_cycle) {
+    v_cmd = 0.0;
+    if (held_.obstacle_stop) {
+      r.stopping_for_obstacle = true;
+    } else {
+      stopped_at_end_ = true;
+    }
+  } else {
+    v_cmd = std::max(held_.profile.speedAt(s_speed), v_min);
+  }
+  r.v = v_cmd;
+  r.curvature = r.pursuit.curvature;
+  r.yaw_rate = v_cmd * r.curvature;
+  if (params_.angular_output == AngularOutput::kSteering &&
+    params_.steering_per_angular_command > 0.0)
+  {
+    // The drive sets a steering angle per unit of command whatever the speed: send the
+    // command for the steering angle of this curvature (also when stopping, the wheels
+    // keep their angle).
+    r.angular = std::atan(params_.wheel_base_m * r.curvature) / params_.steering_per_angular_command;
+  } else {
+    r.angular = r.yaw_rate;
+  }
+  r.stopped_at_end = stopped_at_end_;
+  r.stopping_for_obstacle = r.stopping_for_obstacle || held_.obstacle_stop;
+  r.status = StepStatus::kOk;
+  r.cycle_time_us = microsSince(t0);
+  return r;
+}
+
+std::vector<Pose2> FrenetPursuit::trajectoryPoses(
+  double s_from, double step, double min_length, std::size_t max_points) const
+{
+  std::vector<Pose2> out;
+  if (!held_.valid || !ref_.valid() || max_points == 0) {
+    return out;
+  }
+  step = std::max(0.01, step);
+  double s_to = std::max(held_.s_horizon, s_from + min_length);
+  s_to = std::min(s_to, held_.profile.sStop());
+  if (s_to < s_from) {
+    s_to = s_from;
+  }
+  const std::size_t n = std::min(max_points - 1,
+      static_cast<std::size_t>(std::ceil((s_to - s_from) / step)));
+  out.reserve(n + 1);
+  for (std::size_t i = 0; i <= n; ++i) {
+    const double s = (n == 0) ? s_from : s_from + (s_to - s_from) * static_cast<double>(i) / n;
+    const CartesianState c = held_.cartesian(ref_, s);
+    out.push_back({c.x, c.y, c.theta});
+  }
+  return out;
+}
+
+}  // namespace frenet_pursuit_controller
