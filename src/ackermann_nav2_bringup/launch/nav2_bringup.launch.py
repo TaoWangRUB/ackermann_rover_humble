@@ -138,6 +138,17 @@ ARGUMENTS = [
         ),
     ),
     DeclareLaunchArgument(
+        'lane_controller',
+        default_value='mppi',
+        choices=['mppi', 'frenet'],
+        description=(
+            'Controller of the lane trees (only with route_graph). mppi = as before: the lane '
+            'trees use FollowPath (the controller argument). frenet = FollowLane '
+            '(frenet_pursuit_controller, config/nav2_params_follow_lane.yaml) with its own tight '
+            'goal checker; the free-space trees keep FollowPath'
+        ),
+    ),
+    DeclareLaunchArgument(
         'navigate_through_poses_bt',
         default_value='',
         description=(
@@ -146,6 +157,47 @@ ARGUMENTS = [
         ),
     ),
 ]
+
+
+def _trees_for_follow_lane(nav_to_pose_xml, other_xmls):
+    """Copies of the behaviour trees for lane_controller:=frenet, in a new temporary directory.
+
+    The controller server then has two goal checkers, so every FollowPath node must name one.
+    In the lane tree the ControllerSelector's default becomes FollowLane and FollowPath gets
+    lane_goal_checker; FollowPath nodes of the other trees get general_goal_checker. The
+    package's tree files stay the single source; a tree that does not have the expected nodes
+    stops the launch instead of running with the wrong controller.
+    Returns (nav_to_pose copy, [copies of other_xmls]).
+    """
+    import tempfile
+    import xml.etree.ElementTree as ET
+
+    out_dir = tempfile.mkdtemp(prefix='ackermann_nav2_bringup-follow_lane-')
+
+    def rewrite(src, lane):
+        tree = ET.parse(src)
+        follow = list(tree.getroot().iter('FollowPath'))
+        if not follow:
+            raise RuntimeError(f'lane_controller:=frenet: no FollowPath node in {src}')
+        for node in follow:
+            if node.get('goal_checker_id'):
+                raise RuntimeError(
+                    f'lane_controller:=frenet: {src} already names a goal checker')
+            node.set('goal_checker_id', 'lane_goal_checker' if lane else 'general_goal_checker')
+        if lane:
+            selectors = list(tree.getroot().iter('ControllerSelector'))
+            if len(selectors) != 1 or selectors[0].get('default_controller') != 'FollowPath' or \
+                    any(n.get('controller_id') != selectors[0].get('selected_controller')
+                        for n in follow):
+                raise RuntimeError(
+                    f'lane_controller:=frenet: {src} does not select its controller with one '
+                    'ControllerSelector (default FollowPath) feeding every FollowPath')
+            selectors[0].set('default_controller', 'FollowLane')
+        dst = os.path.join(out_dir, os.path.basename(src))
+        tree.write(dst, encoding='unicode')
+        return dst
+
+    return rewrite(nav_to_pose_xml, True), [rewrite(x, False) for x in other_xmls]
 
 
 def launch_setup(context, *args, **kwargs):
@@ -190,6 +242,23 @@ def launch_setup(context, *args, **kwargs):
         LaunchConfiguration('navigate_through_poses_bt').perform(context)
         or os.path.join(bt_dir, f'navigate_through_poses_{drive}.xml')
     )
+    # Lane controller: FollowLane for the lane tree, only with lanes. mppi (default) changes
+    # nothing: same trees, same parameters.
+    lane_controller = LaunchConfiguration('lane_controller').perform(context)
+    follow_lane = lane_controller == 'frenet' and on_lanes
+    follow_lane_info = []
+    if lane_controller == 'frenet' and not on_lanes:
+        follow_lane_info.append(LogInfo(
+            msg='lane_controller:=frenet ignored: no route_graph (no lanes), FollowPath drives'))
+    if follow_lane:
+        if LaunchConfiguration('bt_xml').perform(context):
+            raise RuntimeError('lane_controller:=frenet needs the package\'s lane tree; '
+                               'bt_xml is set')
+        bt_xml, (navigate_through_poses_bt,) = _trees_for_follow_lane(
+            bt_xml, [navigate_through_poses_bt])
+        follow_lane_info.append(LogInfo(
+            msg=f'lane_controller:=frenet: the lane tree drives with FollowLane and '
+                f'lane_goal_checker ({bt_xml}); free space keeps FollowPath'))
     # Reverse driving, when the ESC allows it (real rover, 2026-12-04): slow
     # and only where the path needs it; forward stays preferred. RoverManual
     # drives every command from 0.05 m/s up at the ESC's slowest setting
@@ -278,6 +347,20 @@ def launch_setup(context, *args, **kwargs):
         allow_substs=True,
     )
 
+    controller_params = [configured_params]
+    if follow_lane:
+        controller_params.append(ParameterFile(
+            RewrittenYaml(
+                source_file=os.path.join(
+                    get_package_share_directory('ackermann_nav2_bringup'),
+                    'config', 'nav2_params_follow_lane.yaml'),
+                root_key=namespace,
+                param_rewrites={},
+                convert_types=True,
+            ),
+            allow_substs=True,
+        ))
+
     stdout_linebuf_envvar = SetEnvironmentVariable(
         'RCUTILS_LOGGING_BUFFERED_STREAM', '1'
     )
@@ -320,7 +403,7 @@ def launch_setup(context, *args, **kwargs):
                 output='screen',
                 respawn=use_respawn,
                 respawn_delay=2.0,
-                parameters=[configured_params],
+                parameters=controller_params,
                 arguments=['--ros-args', '--log-level', log_level],
                 remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
             ),
@@ -481,7 +564,7 @@ def launch_setup(context, *args, **kwargs):
         + (f'; route server on {route_graph}' if on_lanes else '')
     ))
 
-    return [stdout_linebuf_envvar, log_drive, ackermann_group]
+    return [stdout_linebuf_envvar, log_drive] + follow_lane_info + [ackermann_group]
 
 
 def generate_launch_description():

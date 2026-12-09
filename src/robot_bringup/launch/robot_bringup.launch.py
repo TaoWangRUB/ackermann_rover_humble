@@ -155,6 +155,13 @@ ARGUMENTS = [
         description='Nav2 path controller: mppi (sampling-based) or rpp (Regulated Pure Pursuit, lightweight).'
     ),
     DeclareLaunchArgument(
+        'lane_controller',
+        default_value='mppi',
+        choices=['mppi', 'frenet'],
+        description='Controller of the lane trees with a course that has lanes: mppi (as '
+                    'nav2_controller) or frenet (FollowLane, Frenet planner + pure pursuit).'
+    ),
+    DeclareLaunchArgument(
         'nav2_params_file',
         default_value=TextSubstitution(
             text=os.path.join(
@@ -843,6 +850,7 @@ def generate_launch_description() -> LaunchDescription:
             'route_graph': LaunchConfiguration('course_route_graph'),
             'reversible_drive': reversible_drive,
             'use_sim_time': use_sim_time,
+            'lane_controller': LaunchConfiguration('lane_controller'),
         }.items()
     )
 

@@ -39,6 +39,11 @@
 #                       YAW_DEG_PER_M more per metre driven, for TF, Nav2,
 #                       RTAB-Map and PX4 alike (robot_bringup sim_odom_drift).
 #                       Default off (exact odometry).
+#   --lane-controller mppi|frenet
+#                       controller of the lane goals (robot_bringup
+#                       lane_controller): mppi (default, as before) or frenet
+#                       (FollowLane: Frenet planner + pure pursuit, with a
+#                       tight goal checker). Free-space goals keep MPPI.
 #   --gui               Gazebo with its window (default: headless, the
 #                       Control Center is the view).
 #   --domain N          ROS domain of the session (default 78).
@@ -88,6 +93,7 @@ START_PLACE=""
 LANE_MARKINGS="true"
 SURVEY_ERROR=""
 ODOM_DRIFT=""
+LANE_CONTROLLER="mppi"
 MARKERS_FIRST_ONLY="false"
 GUI="false"
 DOMAIN="78"
@@ -107,6 +113,8 @@ while [[ $# -gt 0 ]]; do
         --markers-first-only) MARKERS_FIRST_ONLY="true"; shift ;;
         --sim-odom-drift)   need_value "$@"; ODOM_DRIFT="$2"; shift 2 ;;
         --sim-odom-drift=*) ODOM_DRIFT="${1#--sim-odom-drift=}"; shift ;;
+        --lane-controller)   need_value "$@"; LANE_CONTROLLER="$2"; shift 2 ;;
+        --lane-controller=*) LANE_CONTROLLER="${1#--lane-controller=}"; shift ;;
         --gui)       GUI="true"; shift ;;
         --domain)    need_value "$@"; DOMAIN="$2"; shift 2 ;;
         --domain=*)  DOMAIN="${1#--domain=}"; shift ;;
@@ -125,6 +133,8 @@ done
     || { echo "ERROR: --marker-survey-error must be SIGMA[,SEED], e.g. 0.03,7" >&2; exit 2; }
 [[ -z "${ODOM_DRIFT}" || "${ODOM_DRIFT}" =~ ^[0-9]*\.?[0-9]+,-?[0-9]*\.?[0-9]+$ ]] \
     || { echo "ERROR: --sim-odom-drift must be SCALE,YAW_DEG_PER_M, e.g. 1.02,0.3" >&2; exit 2; }
+[[ "${LANE_CONTROLLER}" == "mppi" || "${LANE_CONTROLLER}" == "frenet" ]] \
+    || { echo "ERROR: --lane-controller must be mppi or frenet" >&2; exit 2; }
 
 NAME="sim_session_${DOMAIN}"
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/${NAME}"
@@ -322,6 +332,7 @@ else
     echo "  Sim odometry:  Gazebo world pose; PX4 gets it through the VO bridge only"
 fi
 [[ -z "${ODOM_DRIFT}" ]] || echo "  TEST SETTING:  sim odometry drifts (scale, deg per metre) ${ODOM_DRIFT}"
+[[ "${LANE_CONTROLLER}" == "mppi" ]] || echo "  Lane goals:    ${LANE_CONTROLLER} controller (FollowLane); free space MPPI"
 echo "  RTAB-Map DB:   container:${CT_DIR}/rtabmap.db (new each start)"
 echo "  tmux session:  ${NAME}    logs: ${STATE_DIR}"
 echo ""
@@ -379,6 +390,7 @@ SIM_CMD+=" nav2:=true nav2_controller:=mppi reversible_drive:=true rviz:=false"
 # boot. PX4 gets it only through the VO bridge (the rover model keeps
 # Gazebo's own odometry away from PX4's gz_bridge), as on the rover.
 SIM_CMD+=" ${COURSE_ARGS}"
+[[ "${LANE_CONTROLLER}" == "mppi" ]] || SIM_CMD+=" lane_controller:=${LANE_CONTROLLER}"
 [[ -z "${ODOM_DRIFT}" ]] || SIM_CMD+=" sim_odom_drift:=${ODOM_DRIFT}"
 SIM_CMD+=" 'gazebo_args:=${GAZEBO_ARGS}'"
 new_window sim --ct "${SIM_CMD}"

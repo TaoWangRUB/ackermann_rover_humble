@@ -1,0 +1,43 @@
+# Lane controller overlay (nav2_bringup.launch.py lane_controller:=frenet, only with a course
+# that has lanes). Loaded for the controller_server after nav2_params.yaml; with
+# lane_controller:=mppi (default) this file is not used at all.
+#
+# FollowLane (frenet_pursuit_controller: Frenet planner + pure pursuit) drives the lane trees;
+# FollowPath (MPPI) stays loaded for the free-space trees. With two goal checkers every
+# FollowPath node must name one: the launch file gives the lane tree lane_goal_checker and
+# every other tree general_goal_checker (generated copies of the package's trees).
+#
+# All FollowLane parameters with their meaning and defaults:
+# src/frenet_pursuit_controller/config/follow_lane.yaml. Only values that differ from the
+# defaults are set here, each from a measurement in the simulator (2026-12-09, phase B of
+# change add-frenet-pursuit-controller, sim time, Gazebo's true pose).
+controller_server:
+  ros__parameters:
+    controller_plugins: ["FollowPath", "FollowLane"]
+    goal_checker_plugins: ["general_goal_checker", "lane_goal_checker"]
+    # Lane goals end where the route ends (the node nearest the goal), and the lane controller
+    # stops there: a tight tolerance instead of the 0.35 m MPPI needs.
+    lane_goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      stateful: True
+      xy_goal_tolerance: 0.10
+      yaw_goal_tolerance: 0.35
+    FollowLane:
+      plugin: "frenet_pursuit_controller::FrenetPursuitController"
+      # RoverManual (px4_bringup) drives every speed command from 0.05 to 0.5 m/s at the ESC's
+      # minimum throttle: 0.305 m/s measured in the sim. The profile plans with what the rover
+      # really drives, and a command is 0 or this speed.
+      max_speed_mps: 0.30
+      min_speed_mps: 0.30
+      # RoverManual turns the angular command into a steering angle per unit whatever the
+      # speed (measured: curvature for +0.3 rad/s 0.550 1/m at 0.31 m/s, 0.557 at 0.46 m/s);
+      # steering per unit 0.32 rad to the left, 0.36-0.45 to the right, mean 0.36.
+      angular_output: "steering"
+      wheel_base_m: 0.174
+      steering_per_angular_command: 0.36
+      # From the controller's output through velocity_smoother, collision_monitor and the drive
+      # (sim time): steering dead time 0.04-0.155 s (median 0.125), lag median 0.105 s; speed
+      # stop dead time 0.075-0.175 s, lag 0.04 s. Chosen with the closed-loop model of that
+      # plant at the simulator's control period (0.27 s, see the change's design).
+      latency_s: 0.15
+      speed_latency_s: 0.15
