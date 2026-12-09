@@ -14,7 +14,9 @@ generated on the rover. Only the world and the preview need OpenCV (marker
 pattern, textures); it is imported there and nowhere else.
 """
 
+import math
 import os
+import random
 import shlex
 from typing import Dict, List, Optional, Tuple
 
@@ -69,6 +71,37 @@ def localizer_params(course: Course, layout=None) -> Dict[str, object]:
     }
     p.update(semantic_map_params(course_outlines(course, layout)))
     return p
+
+
+def parse_survey_error(value: str) -> Optional[Tuple[float, int]]:
+    """'<sigma_m>[,<seed>]' -> (sigma_m, seed); empty -> None (off). Seed 1 when not given."""
+    value = (value or '').strip()
+    if not value:
+        return None
+    parts = [p.strip() for p in value.split(',')]
+    if len(parts) > 2 or not parts[0]:
+        raise ValueError(f'survey error {value!r}: expected <sigma_m>[,<seed>]')
+    sigma = float(parts[0])
+    seed = int(parts[1]) if len(parts) == 2 and parts[1] else 1
+    if not (sigma >= 0.0 and math.isfinite(sigma)):
+        raise ValueError(f'survey error {value!r}: sigma must be a number >= 0')
+    return sigma, seed
+
+
+def survey_error(params: Dict[str, object], sigma_m: float, seed: int) -> Dict[str, object]:
+    """TEST SETTING: the known marker positions of localizer_params shifted as
+    by a survey with a tape: each marker's x and y by its own normal error
+    (sigma_m per axis), fixed by seed, in marker id order. Returns the
+    changed marker_x, marker_y and the shifts {id: (dx, dy)}; the course file
+    and the simulated world keep the true positions."""
+    rng = random.Random(seed)
+    xs, ys, shifts = [], [], {}
+    for mid, x, y in zip(params['marker_ids'], params['marker_x'], params['marker_y']):
+        dx, dy = rng.gauss(0.0, sigma_m), rng.gauss(0.0, sigma_m)
+        xs.append(float(x) + dx)
+        ys.append(float(y) + dy)
+        shifts[int(mid)] = (dx, dy)
+    return {'marker_x': xs, 'marker_y': ys, 'shifts': shifts}
 
 
 def _num(v: float) -> str:

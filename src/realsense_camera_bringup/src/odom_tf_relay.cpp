@@ -47,6 +47,15 @@
  *       pass through, so a first sample taken while the rover still settles
  *       after the spawn leaves no height offset or tilt in odom. Inputs in
  *       a sensor frame (the real T265) keep the full origin alignment above.
+ *   sim_odom_drift (string, "")   TEST SETTING for the simulation, off when
+ *       empty: "scale,yaw_deg_per_m" (e.g. "1.02,0.3") makes the relayed
+ *       odometry of an input already in base_frame drift as a VIO does: too
+ *       long by scale along the path and turning yaw_deg_per_m more per
+ *       metre driven (odom_drift.hpp). Applied after the planar origin, to
+ *       the pose (x, y, yaw; z, roll and pitch unchanged), the TF and the
+ *       twist alike, so every consumer (RTAB-Map, Nav2, PX4's vision
+ *       odometry) gets the same drifting odometry. Ignored for sensor-frame
+ *       inputs (the real T265).
  */
 
 #include <rclcpp/rclcpp.hpp>
@@ -65,6 +74,7 @@
 #include <optional>
 #include <string>
 
+#include "realsense_camera_bringup/odom_drift.hpp"
 #include "realsense_camera_bringup/odom_validity.hpp"
 #include "realsense_camera_bringup/planar_origin.hpp"
 
@@ -87,6 +97,7 @@ public:
     declare_parameter("publish_tf", false);
     declare_parameter("max_rate_hz", 0.0);
     declare_parameter("latch_origin_for_base_frame_input", false);
+    declare_parameter("sim_odom_drift", std::string(""));
 
     input_topic_  = get_parameter("input_topic").as_string();
     output_topic_ = get_parameter("output_topic").as_string();
@@ -96,6 +107,12 @@ public:
     publish_tf_   = get_parameter("publish_tf").as_bool();
     max_rate_hz_  = get_parameter("max_rate_hz").as_double();
     latch_base_frame_input_ = get_parameter("latch_origin_for_base_frame_input").as_bool();
+    drift_ = realsense_camera_bringup::OdomDrift::parse(get_parameter("sim_odom_drift").as_string());
+    if (drift_.active()) {
+      RCLCPP_WARN(get_logger(),
+        "TEST SETTING sim_odom_drift: odometry of a base-frame input drifts, scale %.4f, "
+        "heading %.3f deg per metre driven", drift_.scale(), drift_.yaw_rad_per_m() * 180.0 / M_PI);
+    }
     min_interval_ns_ = (max_rate_hz_ > 0.0)
         ? static_cast<int64_t>(1.0e9 / max_rate_hz_)
         : 0;
@@ -249,6 +266,32 @@ private:
     out.pose.covariance = rotate_covariance(out.pose.covariance, R);
   }
 
+  // ── simulated drift (sim_odom_drift) ────────────────────────────────────
+
+  void apply_drift_in_place(Odometry & out)
+  {
+    auto & p = out.pose.pose.position;
+    auto & o = out.pose.pose.orientation;
+    const double yaw = realsense_camera_bringup::yaw_of(o.x, o.y, o.z, o.w);
+    const auto d = drift_.apply(realsense_camera_bringup::Planar{p.x, p.y, yaw});
+    const double off_m = std::hypot(d.x - p.x, d.y - p.y);
+    p.x = d.x;
+    p.y = d.y;
+    // Turn about the vertical by the yaw difference: roll and pitch stay.
+    const Eigen::Quaterniond q =
+      (Eigen::Quaterniond(Eigen::AngleAxisd(d.yaw - yaw, Eigen::Vector3d::UnitZ())) *
+      Eigen::Quaterniond(o.w, o.x, o.y, o.z)).normalized();
+    o.x = q.x();
+    o.y = q.y();
+    o.z = q.z();
+    o.w = q.w();
+    auto & v = out.twist.twist;
+    drift_.apply_twist(v.linear.x, v.linear.y, v.angular.z);
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 30000,
+      "sim_odom_drift: %.2f m driven, odometry off by %.3f m / %.2f deg from the exact pose",
+      drift_.distance_m(), off_m, std::remainder(d.yaw - yaw, 2.0 * M_PI) * 180.0 / M_PI);
+  }
+
   // ── main callback ────────────────────────────────────────────────────────
 
   void callback(const Odometry::SharedPtr msg)
@@ -286,6 +329,9 @@ private:
       }
       if (latch_base_frame_input_) {
         subtract_planar_origin_in_place(out);
+      }
+      if (drift_.active()) {
+        apply_drift_in_place(out);
       }
       pub_->publish(out);
       if (publish_tf_ && tf_broadcaster_) {
@@ -406,6 +452,7 @@ private:
   bool        publish_tf_;
   double      max_rate_hz_;
   bool        latch_base_frame_input_ = false;
+  realsense_camera_bringup::OdomDrift drift_;
   int64_t     min_interval_ns_ = 0;
   int64_t     last_pub_time_ns_ = 0;
   size_t      dropped_invalid_ = 0;

@@ -29,6 +29,30 @@
  * `not_initialised` again and course -> map is no longer published.
  * RTAB-Map's own map -> odom is never touched.
  *
+ * Lane poses (lane_pose_topic, empty = off, the default): with a topic set,
+ * a filter (course_map/course_map_filter.hpp) estimates course -> odom
+ * (odom_frame): it starts at the first valid marker fit, takes every later
+ * fit (composed with map -> odom from TF, by covariance intersection with R
+ * from marker_sigma_*, since RTAB-Map repeats the same landmarks each
+ * update) and every lane pose of lane_marking_localizer
+ * (geometry_msgs/PoseWithCovarianceStamped of base_frame in course_frame at
+ * the image stamp: h(T) = T composed with odom -> base_frame at that stamp
+ * from TF), gated on the Mahalanobis distance (chi-square, 3 dof,
+ * lane_gate_chi2). course -> map is then that estimate composed with the
+ * newest odom -> map, so RTAB-Map's corrections of map -> odom do not move
+ * the rover on the course while the lines hold it. When the fit is not
+ * valid or the landmarks are gone the filter is dropped and the state is
+ * not_initialised, as without lanes. The status then also has, before
+ * detail:
+ *   lane=on;lane_accepted=..;lane_rejected=..;lane_m2=..;
+ *   lane_innov_along_m=..;lane_innov_across_m=..;lane_innov_yaw_deg=..;
+ *   marker_fit_weight=..;
+ *   fused_minus_fit_x_m=..;fused_minus_fit_y_m=..;fused_minus_fit_yaw_deg=..
+ * (innovation of the last lane pose, along and across the rover's heading;
+ * marker_fit_weight = how much of the last marker fit the filter took, 0 to
+ * 1; x, y, yaw_deg are then the fused course -> map as sent). Off, node and
+ * status are exactly as before.
+ *
  * It also publishes the course's semantic map (lines, lanes, bays, markers,
  * places in course_frame) once at start on semantic_map_topic
  * (visualization_msgs/MarkerArray, reliable + transient local, depth 1),
@@ -49,12 +73,17 @@
 #include <vector>
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
+#include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include "course_map/course_map_filter.hpp"
 #include "course_map/rigid_fit_2d.hpp"
 #include "course_map/semantic_markers.hpp"
 
@@ -125,6 +154,47 @@ public:
     tf_future_dating_s_ = declare_parameter<double>("tf_future_dating_s", 0.2);
     const double status_period_s = declare_parameter<double>("status_period_s", 2.0);
 
+    // Lane poses from the painted lines (lane_marking_localizer). Empty = off.
+    const auto lane_topic = declare_parameter<std::string>("lane_pose_topic", "");
+    base_frame_ = declare_parameter<std::string>("base_frame", "ackermann/base_link");
+    odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
+    // The labels come right after RTAB-Map's update; its map -> odom of the
+    // same update reaches TF up to one tf_delay (0.05 s) later.
+    marker_tf_delay_s_ = declare_parameter<double>("marker_tf_delay_s", 0.1);
+    // TEST SETTING (default false): with lane poses, only the first valid
+    // marker fit counts (it starts the filter); later fits, valid or not, do
+    // not touch it, so odometry and lines alone carry the position. For
+    // measuring how far that goes without surveyed markers.
+    ignore_fits_after_first_ = declare_parameter<bool>("test_ignore_marker_fits_after_first", false);
+    // Error of the marker fit as the rover's position on the course: in the
+    // sim 0.05 to 0.15 m across the lane with exact odometry (landmarks and
+    // the rover's pose from RTAB-Map's graph), so a lane pose with its
+    // centimetres across wins there and the markers hold the position along.
+    // A bound, not a per-update noise: repeated fits do not shrink it.
+    const double marker_sigma_xy = declare_parameter<double>("marker_sigma_xy_m", 0.05);
+    const double marker_sigma_yaw = declare_parameter<double>("marker_sigma_yaw_deg", 1.0) * M_PI / 180.0;
+    marker_R_ = {marker_sigma_xy * marker_sigma_xy, 0, 0, 0, marker_sigma_xy * marker_sigma_xy, 0,
+      0, 0, marker_sigma_yaw * marker_sigma_yaw};
+    FilterOptions fo;
+    // Drift of course -> odom = drift of the odometry: a little with time,
+    // mostly with the distance driven and where the rover is. The per-metre
+    // values cover a poor VIO (2 % scale, 0.3 deg per metre heading: the
+    // sim_odom_drift test setting); the T265 on the rover is not measured.
+    const double q_xy = declare_parameter<double>("process_sigma_xy_m_per_sqrt_s", 0.003);
+    const double q_yaw = declare_parameter<double>("process_sigma_yaw_deg_per_sqrt_s", 0.05) * M_PI / 180.0;
+    const double q_along = declare_parameter<double>("process_sigma_along_m_per_sqrt_m", 0.02);
+    const double q_across = declare_parameter<double>("process_sigma_across_m_per_sqrt_m", 0.01);
+    const double q_yaw_m = declare_parameter<double>("process_sigma_yaw_deg_per_sqrt_m", 0.3) * M_PI / 180.0;
+    fo.q_xy = q_xy * q_xy;
+    fo.q_yaw = q_yaw * q_yaw;
+    fo.q_along_per_m = q_along * q_along;
+    fo.q_across_per_m = q_across * q_across;
+    fo.q_yaw_per_m = q_yaw_m * q_yaw_m;
+    // 3 degrees of freedom, 99 %.
+    fo.gate_chi2 = declare_parameter<double>("lane_gate_chi2", 11.345);
+    filter_ = CourseMapFilter(fo);
+    lane_tf_timeout_s_ = declare_parameter<double>("lane_tf_timeout_s", 0.05);
+
     if (ids.empty() || ids.size() != xs.size() || ids.size() != ys.size()) {
       throw std::invalid_argument(
         "course_localizer: marker_ids, marker_x and marker_y must be non-empty and of equal length "
@@ -148,6 +218,29 @@ public:
     labels_sub_ = create_subscription<visualization_msgs::msg::MarkerArray>(
       labels_topic, rclcpp::QoS(1).reliable(),
       [this](visualization_msgs::msg::MarkerArray::ConstSharedPtr msg) {on_labels(*msg);});
+    lane_on_ = !lane_topic.empty();
+    if (lane_on_) {
+      tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+      tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+      lane_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        lane_topic, rclcpp::QoS(10),
+        [this](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg) {on_lane_pose(*msg);});
+      // course -> map goes out with every map -> odom RTAB-Map sends, with its
+      // stamp, so the two never disagree in TF (with the 10 Hz timer and
+      // future-dated stamps a map -> odom jump showed for 0.1 s as a jump of
+      // the rover on the course).
+      tf_sub_ = create_subscription<tf2_msgs::msg::TFMessage>(
+        "/tf", rclcpp::QoS(100),
+        [this](tf2_msgs::msg::TFMessage::ConstSharedPtr msg) {on_tf(*msg);});
+      RCLCPP_INFO(get_logger(), "lane poses on %s: %s -> %s from a filter on markers and lines "
+        "(course -> %s; marker sigma %.3f m, %.2f deg; gate chi2 %.2f)", lane_topic.c_str(),
+        course_frame_.c_str(), map_frame_.c_str(), odom_frame_.c_str(), marker_sigma_xy,
+        marker_sigma_yaw * 180.0 / M_PI, fo.gate_chi2);
+      if (ignore_fits_after_first_) {
+        RCLCPP_WARN(get_logger(), "TEST SETTING test_ignore_marker_fits_after_first: only the first valid "
+          "marker fit counts; odometry and lines alone after it");
+      }
+    }
 
     tf_timer_ = create_wall_timer(
       std::chrono::duration<double>(1.0 / std::max(tf_rate_hz, 0.1)), [this]() {send_tf();});
@@ -226,8 +319,125 @@ private:
     }
     unknown_ = unknown;
     detail_ = fit_.valid ? "fit valid" : fit_.reason;
+    if (lane_on_ && ignore_fits_after_first_ && filter_.initialised()) {
+      // TEST SETTING: odometry and lines alone from here on; the fit is
+      // still computed and shown in the status, it no longer counts.
+      detail_ += " (ignored: test_ignore_marker_fits_after_first)";
+      publish_status(false);
+      return;
+    }
     set_initialised(fit_.valid);
+    if (lane_on_) {
+      if (fit_.valid) {
+        // Fused with the next map -> odom of this update (on_tf).
+        pending_fit_ = true;
+        pending_since_ = now();
+      } else {
+        pending_fit_ = false;
+        filter_.reset();
+        have_last_ob_ = false;
+      }
+    }
     publish_status(false);
+  }
+
+  // Every map -> odom RTAB-Map sends: fuse a waiting marker fit with it and
+  // send course -> map with its stamp.
+  void on_tf(const tf2_msgs::msg::TFMessage & msg)
+  {
+    for (const auto & t : msg.transforms) {
+      if (t.header.frame_id != map_frame_ || t.child_frame_id != odom_frame_) {
+        continue;
+      }
+      const auto & q = t.transform.rotation;
+      map_odom_ = Transform2{t.transform.translation.x, t.transform.translation.y,
+        std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))};
+      have_map_odom_ = true;
+      if (pending_fit_ && (now() - pending_since_).seconds() >= marker_tf_delay_s_) {
+        pending_fit_ = false;
+        if (fit_.valid) {
+          Transform2 ob;
+          if (odom_base_latest(ob)) {
+            predict_motion_to(ob);
+          }
+          // course -> odom = (course -> map) * (map -> odom)
+          marker_weight_ = 1.0 - filter_.update_fit(compose(fit_.transform, map_odom_), marker_R_,
+            now().seconds());
+          have_marker_weight_ = true;
+        }
+      }
+      if (filter_.initialised()) {
+        // course -> map = (course -> odom) * (odom -> map)
+        fused_ = compose(filter_.state(), inverse(map_odom_));
+      }
+      if (initialised_) {
+        send_course_map(t.header.stamp);
+      }
+    }
+  }
+
+  bool odom_base_latest(Transform2 & out)
+  {
+    try {
+      const auto t = tf_buffer_->lookupTransform(odom_frame_, base_frame_, tf2::TimePointZero);
+      const auto & q = t.transform.rotation;
+      out = Transform2{t.transform.translation.x, t.transform.translation.y,
+        std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))};
+      return true;
+    } catch (const tf2::TransformException &) {
+      return false;
+    }
+  }
+
+  // Process noise for the distance driven since the last update.
+  void predict_motion_to(const Transform2 & ob)
+  {
+    if (have_last_ob_) {
+      filter_.predict_motion(ob, std::hypot(ob.x - last_ob_.x, ob.y - last_ob_.y));
+    }
+    last_ob_ = ob;
+    have_last_ob_ = true;
+  }
+
+  void on_lane_pose(const geometry_msgs::msg::PoseWithCovarianceStamped & msg)
+  {
+    if (!initialised_ || !filter_.initialised()) {
+      return;
+    }
+    if (msg.header.frame_id != course_frame_) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 30000,
+        "lane pose in frame '%s', expected '%s': ignored", msg.header.frame_id.c_str(), course_frame_.c_str());
+      return;
+    }
+    const rclcpp::Time stamp(msg.header.stamp, get_clock()->get_clock_type());
+    geometry_msgs::msg::TransformStamped ob;
+    try {
+      ob = tf_buffer_->lookupTransform(odom_frame_, base_frame_, stamp,
+          rclcpp::Duration::from_seconds(lane_tf_timeout_s_));
+    } catch (const tf2::TransformException & e) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 30000, "lane pose ignored: no %s -> %s at its stamp: %s",
+        odom_frame_.c_str(), base_frame_.c_str(), e.what());
+      return;
+    }
+    auto yaw = [](const geometry_msgs::msg::Quaternion & q) {
+        return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+      };
+    const Transform2 z{msg.pose.pose.position.x, msg.pose.pose.position.y, yaw(msg.pose.pose.orientation)};
+    const Transform2 q{ob.transform.translation.x, ob.transform.translation.y, yaw(ob.transform.rotation)};
+    const auto & c = msg.pose.covariance;
+    const Mat3 R{c[0], c[1], c[5], c[6], c[7], c[11], c[30], c[31], c[35]};
+    predict_motion_to(q);
+    const auto up = filter_.update_lane(z, R, q, stamp.seconds());
+    (up.accepted ? lane_accepted_ : lane_rejected_)++;
+    const double h = z.yaw;
+    lane_m2_ = up.mahalanobis2;
+    lane_innov_along_ = std::cos(h) * up.innovation[0] + std::sin(h) * up.innovation[1];
+    lane_innov_across_ = -std::sin(h) * up.innovation[0] + std::cos(h) * up.innovation[1];
+    lane_innov_yaw_ = up.innovation[2];
+    have_lane_innov_ = true;
+    if (up.accepted && have_map_odom_) {
+      fused_ = compose(filter_.state(), inverse(map_odom_));
+    }
   }
 
   void on_status_timer()
@@ -239,6 +449,9 @@ private:
       unknown_.clear();
       detail_ = "no RTAB-Map landmarks for " + fixed(labels_timeout_s_, 0) + " s";
       set_initialised(false);
+      filter_.reset();
+      pending_fit_ = false;
+      have_last_ob_ = false;
     }
     publish_status(true);
   }
@@ -257,17 +470,24 @@ private:
 
   void send_tf()
   {
-    if (!initialised_) {
+    // With lane poses course -> map goes out with each map -> odom (on_tf).
+    if (lane_on_ || !initialised_) {
       return;
     }
+    send_course_map(now() + rclcpp::Duration::from_seconds(tf_future_dating_s_));
+  }
+
+  void send_course_map(const rclcpp::Time & stamp)
+  {
+    const Transform2 & T = published();
     geometry_msgs::msg::TransformStamped t;
-    t.header.stamp = now() + rclcpp::Duration::from_seconds(tf_future_dating_s_);
+    t.header.stamp = stamp;
     t.header.frame_id = course_frame_;
     t.child_frame_id = map_frame_;
-    t.transform.translation.x = fit_.transform.x;
-    t.transform.translation.y = fit_.transform.y;
-    t.transform.rotation.z = std::sin(fit_.transform.yaw / 2.0);
-    t.transform.rotation.w = std::cos(fit_.transform.yaw / 2.0);
+    t.transform.translation.x = T.x;
+    t.transform.translation.y = T.y;
+    t.transform.rotation.z = std::sin(T.yaw / 2.0);
+    t.transform.rotation.w = std::cos(T.yaw / 2.0);
     tf_broadcaster_->sendTransform(t);
   }
 
@@ -284,8 +504,26 @@ private:
       << ";max_error_m=" << fixed(fit_.max_error_m, 3)
       << ";baseline_m=" << fixed(fit_.baseline_m, 2);
     if (initialised_) {
-      s << ";x=" << fixed(fit_.transform.x, 3) << ";y=" << fixed(fit_.transform.y, 3)
-        << ";yaw_deg=" << fixed(fit_.transform.yaw * 180.0 / M_PI, 2);
+      const Transform2 & T = published();
+      s << ";x=" << fixed(T.x, 3) << ";y=" << fixed(T.y, 3)
+        << ";yaw_deg=" << fixed(T.yaw * 180.0 / M_PI, 2);
+    }
+    if (lane_on_) {
+      const bool fused = initialised_ && filter_.initialised() && have_map_odom_;
+      const Transform2 & T = published();
+      const double dyaw = std::atan2(std::sin(T.yaw - fit_.transform.yaw), std::cos(T.yaw - fit_.transform.yaw));
+      s << ";lane=on;lane_accepted=" << lane_accepted_ << ";lane_rejected=" << lane_rejected_
+        << ";lane_m2=" << (have_lane_innov_ ? fixed(lane_m2_, 2) : std::string())
+        << ";lane_innov_along_m=" << (have_lane_innov_ ? fixed(lane_innov_along_, 3) : std::string())
+        << ";lane_innov_across_m=" << (have_lane_innov_ ? fixed(lane_innov_across_, 3) : std::string())
+        << ";lane_innov_yaw_deg=" << (have_lane_innov_ ? fixed(lane_innov_yaw_ * 180.0 / M_PI, 2) : std::string())
+        << ";marker_fit_weight=" << (have_marker_weight_ ? fixed(marker_weight_, 3) : std::string())
+        << ";fused_minus_fit_x_m=" << (fused ? fixed(T.x - fit_.transform.x, 3) : std::string())
+        << ";fused_minus_fit_y_m=" << (fused ? fixed(T.y - fit_.transform.y, 3) : std::string())
+        << ";fused_minus_fit_yaw_deg=" << (fused ? fixed(dyaw * 180.0 / M_PI, 2) : std::string());
+    }
+    if (lane_on_ && ignore_fits_after_first_) {
+      s << ";test_markers_after_first=ignored";
     }
     s << ";detail=" << detail_;
     const std::string text = s.str();
@@ -296,6 +534,12 @@ private:
     std_msgs::msg::String msg;
     msg.data = text;
     status_pub_->publish(msg);
+  }
+
+  // course -> map as sent: the filter's with lane poses on, else the fit.
+  const Transform2 & published() const
+  {
+    return lane_on_ && filter_.initialised() && have_map_odom_ ? fused_ : fit_.transform;
   }
 
   std::map<int, Point2> known_;
@@ -314,6 +558,35 @@ private:
   std::vector<int> unknown_;
   std::string detail_;
   std::string last_status_;
+
+  bool lane_on_{false};
+  std::string base_frame_;
+  std::string odom_frame_;
+  double marker_tf_delay_s_{0.1};
+  bool ignore_fits_after_first_{false};
+  bool pending_fit_{false};
+  rclcpp::Time pending_since_;
+  Transform2 map_odom_;
+  bool have_map_odom_{false};
+  Transform2 fused_;
+  double marker_weight_{0.0};
+  bool have_marker_weight_{false};
+  Transform2 last_ob_;
+  bool have_last_ob_{false};
+  rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr tf_sub_;
+  CourseMapFilter filter_;
+  Mat3 marker_R_{};
+  double lane_tf_timeout_s_{0.05};
+  std::size_t lane_accepted_{0};
+  std::size_t lane_rejected_{0};
+  bool have_lane_innov_{false};
+  double lane_m2_{0.0};
+  double lane_innov_along_{0.0};
+  double lane_innov_across_{0.0};
+  double lane_innov_yaw_{0.0};
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr lane_sub_;
 
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;

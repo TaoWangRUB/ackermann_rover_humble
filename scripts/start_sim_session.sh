@@ -7,6 +7,7 @@
 #   ./scripts/start_sim_session.sh --start goal_bays     # another place of the course
 #   ./scripts/start_sim_session.sh --course none         # plain warehouse world
 #   ./scripts/start_sim_session.sh --course src/course_map/config/courses/hall.yaml
+#   ./scripts/start_sim_session.sh --lane-markings false # course position from markers only
 #   ./scripts/start_sim_session.sh --gui                 # with the Gazebo window
 #   ./scripts/start_sim_session.sh --domain 79           # another ROS domain
 #   ./scripts/stop_sim_session.sh [--domain N]           # stops it again
@@ -17,6 +18,27 @@
 #                       warehouse world without course. Default: hall.
 #   --start PLACE       place of the course the rover starts at (default: the
 #                       course's sim.start). Ignored with --course none.
+#   --lane-markings true|false
+#                       with a course that has painted lines: correct the
+#                       course position with the lines the camera sees
+#                       (robot_bringup lane_markings, default true); false =
+#                       from the markers alone. Ignored with --course none.
+#   --marker-survey-error SIGMA[,SEED]
+#                       TEST SETTING: the localiser gets every known marker
+#                       position shifted by a normal error of SIGMA m per axis
+#                       (fixed by SEED) while the world keeps the true markers
+#                       (robot_bringup course_marker_survey_error). Default off.
+#   --markers-first-only
+#                       TEST SETTING (with lane markings): only the first
+#                       marker fit counts; after it odometry and painted lines
+#                       alone carry the course position (robot_bringup
+#                       course_markers_first_only). Default off.
+#   --sim-odom-drift SCALE,YAW_DEG_PER_M
+#                       TEST SETTING: the simulated T265 odometry drifts like
+#                       a VIO, too long by SCALE along the path and turning
+#                       YAW_DEG_PER_M more per metre driven, for TF, Nav2,
+#                       RTAB-Map and PX4 alike (robot_bringup sim_odom_drift).
+#                       Default off (exact odometry).
 #   --gui               Gazebo with its window (default: headless, the
 #                       Control Center is the view).
 #   --domain N          ROS domain of the session (default 78).
@@ -63,6 +85,10 @@ source "${SCRIPT_DIR}/lib/dc.sh"
 
 COURSE="hall"
 START_PLACE=""
+LANE_MARKINGS="true"
+SURVEY_ERROR=""
+ODOM_DRIFT=""
+MARKERS_FIRST_ONLY="false"
 GUI="false"
 DOMAIN="78"
 STAGE_TIMEOUT="300"
@@ -74,6 +100,13 @@ while [[ $# -gt 0 ]]; do
         --course=*)  COURSE="${1#--course=}"; shift ;;
         --start)     need_value "$@"; START_PLACE="$2"; shift 2 ;;
         --start=*)   START_PLACE="${1#--start=}"; shift ;;
+        --lane-markings)   need_value "$@"; LANE_MARKINGS="$2"; shift 2 ;;
+        --lane-markings=*) LANE_MARKINGS="${1#--lane-markings=}"; shift ;;
+        --marker-survey-error)   need_value "$@"; SURVEY_ERROR="$2"; shift 2 ;;
+        --marker-survey-error=*) SURVEY_ERROR="${1#--marker-survey-error=}"; shift ;;
+        --markers-first-only) MARKERS_FIRST_ONLY="true"; shift ;;
+        --sim-odom-drift)   need_value "$@"; ODOM_DRIFT="$2"; shift 2 ;;
+        --sim-odom-drift=*) ODOM_DRIFT="${1#--sim-odom-drift=}"; shift ;;
         --gui)       GUI="true"; shift ;;
         --domain)    need_value "$@"; DOMAIN="$2"; shift 2 ;;
         --domain=*)  DOMAIN="${1#--domain=}"; shift ;;
@@ -86,6 +119,12 @@ done
 [[ "${DOMAIN}" =~ ^[0-9]+$ && "${DOMAIN}" -le 232 ]] || { echo "ERROR: --domain must be 0..232" >&2; exit 2; }
 [[ "${DOMAIN}" != "0" ]] || { echo "ERROR: domain 0 is the real rover's; pick another" >&2; exit 2; }
 [[ "${STAGE_TIMEOUT}" =~ ^[0-9]+$ ]] || { echo "ERROR: --timeout must be seconds" >&2; exit 2; }
+[[ "${LANE_MARKINGS}" == "true" || "${LANE_MARKINGS}" == "false" ]] \
+    || { echo "ERROR: --lane-markings must be true or false" >&2; exit 2; }
+[[ -z "${SURVEY_ERROR}" || "${SURVEY_ERROR}" =~ ^[0-9]*\.?[0-9]+(,[0-9]+)?$ ]] \
+    || { echo "ERROR: --marker-survey-error must be SIGMA[,SEED], e.g. 0.03,7" >&2; exit 2; }
+[[ -z "${ODOM_DRIFT}" || "${ODOM_DRIFT}" =~ ^[0-9]*\.?[0-9]+,-?[0-9]*\.?[0-9]+$ ]] \
+    || { echo "ERROR: --sim-odom-drift must be SCALE,YAW_DEG_PER_M, e.g. 1.02,0.3" >&2; exit 2; }
 
 NAME="sim_session_${DOMAIN}"
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/${NAME}"
@@ -219,13 +258,22 @@ if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
     else
         COURSE_ARG="${COURSE}"
     fi
-    COURSE_ARGS="course:=${COURSE_ARG}"
+    COURSE_ARGS="course:=${COURSE_ARG} lane_markings:=${LANE_MARKINGS}"
     COURSE_LABEL="${COURSE_ARG}"
     if [[ -n "${START_PLACE}" ]]; then
         COURSE_ARGS+=" start:=${START_PLACE}"
         COURSE_LABEL+=" (start: ${START_PLACE})"
     else
         COURSE_LABEL+=" (start: the course's own)"
+    fi
+    COURSE_LABEL+=", lane markings ${LANE_MARKINGS}"
+    if [[ -n "${SURVEY_ERROR}" ]]; then
+        COURSE_ARGS+=" course_marker_survey_error:=${SURVEY_ERROR}"
+        COURSE_LABEL+=", TEST SETTING marker survey error ${SURVEY_ERROR}"
+    fi
+    if [[ "${MARKERS_FIRST_ONLY}" == "true" ]]; then
+        COURSE_ARGS+=" course_markers_first_only:=true"
+        COURSE_LABEL+=", TEST SETTING markers: first fit only"
     fi
 fi
 
@@ -273,6 +321,7 @@ if [[ -n "${COURSE_ARGS}" ]]; then
 else
     echo "  Sim odometry:  Gazebo world pose; PX4 gets it through the VO bridge only"
 fi
+[[ -z "${ODOM_DRIFT}" ]] || echo "  TEST SETTING:  sim odometry drifts (scale, deg per metre) ${ODOM_DRIFT}"
 echo "  RTAB-Map DB:   container:${CT_DIR}/rtabmap.db (new each start)"
 echo "  tmux session:  ${NAME}    logs: ${STATE_DIR}"
 echo ""
@@ -330,6 +379,7 @@ SIM_CMD+=" nav2:=true nav2_controller:=mppi reversible_drive:=true rviz:=false"
 # boot. PX4 gets it only through the VO bridge (the rover model keeps
 # Gazebo's own odometry away from PX4's gz_bridge), as on the rover.
 SIM_CMD+=" ${COURSE_ARGS}"
+[[ -z "${ODOM_DRIFT}" ]] || SIM_CMD+=" sim_odom_drift:=${ODOM_DRIFT}"
 SIM_CMD+=" 'gazebo_args:=${GAZEBO_ARGS}'"
 new_window sim --ct "${SIM_CMD}"
 log "waiting for the rover's IMU in Gazebo (${IMU_TOPIC}) ..."

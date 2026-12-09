@@ -194,3 +194,35 @@ def test_replace_world_arg(args, expected):
 def test_two_worlds_refused():
     with pytest.raises(ValueError, match='more than one'):
         gen.replace_world_arg('a.sdf b.sdf', '/tmp/c.sdf')
+
+
+def test_survey_error_test_setting():
+    """course_marker_survey_error: '<sigma_m>[,<seed>]', each marker shifted by
+    its own normal error, the same for the same seed, off when empty."""
+    assert gen.parse_survey_error('') is None
+    assert gen.parse_survey_error('  ') is None
+    assert gen.parse_survey_error('0.03') == (0.03, 1)
+    assert gen.parse_survey_error('0.03,7') == (0.03, 7)
+    for bad in ('x', '0.03,7,1', '-0.1', ',3'):
+        with pytest.raises(ValueError):
+            gen.parse_survey_error(bad)
+    c = parse_course(minimal(), 'test.yaml')
+    p = gen.localizer_params(c)
+    a = gen.survey_error(p, 0.03, 7)
+    b = gen.survey_error(p, 0.03, 7)
+    assert a == b
+    assert gen.survey_error(p, 0.03, 8)['marker_x'] != a['marker_x']
+    assert sorted(a['shifts']) == sorted(p['marker_ids'])
+    for i, mid in enumerate(p['marker_ids']):
+        dx, dy = a['shifts'][mid]
+        assert a['marker_x'][i] == pytest.approx(p['marker_x'][i] + dx)
+        assert a['marker_y'][i] == pytest.approx(p['marker_y'][i] + dy)
+        assert abs(dx) < 0.03 * 5 and abs(dy) < 0.03 * 5
+    # sigma 0 leaves the markers where they are; the input is not changed.
+    z = gen.survey_error(p, 0.0, 7)
+    assert z['marker_x'] == p['marker_x'] and z['marker_y'] == p['marker_y']
+    # Over many markers the spread is about sigma.
+    many = {'marker_ids': list(range(1, 2001)), 'marker_x': [0.0] * 2000, 'marker_y': [0.0] * 2000}
+    s = gen.survey_error(many, 0.03, 3)
+    rms = math.sqrt(sum(v * v for v in s['marker_x'] + s['marker_y']) / 4000)
+    assert rms == pytest.approx(0.03, rel=0.1)

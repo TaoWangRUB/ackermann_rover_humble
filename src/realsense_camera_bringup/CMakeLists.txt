@@ -243,6 +243,10 @@ if(BUILD_TESTING)
   target_include_directories(test_planar_origin PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   )
+  ament_add_gtest(test_odom_drift test/test_odom_drift.cpp)
+  target_include_directories(test_odom_drift PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
 endif()
 
 ament_package()

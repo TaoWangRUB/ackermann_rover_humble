@@ -32,6 +32,9 @@ Position on a course map from markers, in the course's hall (simulation;
 the rover starts at the course's start place):
   ros2 launch robot_bringup robot_bringup.launch.py \\
       depth_camera:=d435i rtabmap:=true course:=hall
+
+  With a course that has painted lines, the lines the camera sees correct
+  that position (lane_marking_localizer; lane_markings:=false = markers only).
 """
 
 import math
@@ -295,6 +298,38 @@ ARGUMENTS = [
                     'Without a course it does nothing.',
     ),
     DeclareLaunchArgument(
+        'lane_markings',
+        default_value='true',
+        choices=['true', 'false'],
+        description='With a course that has painted lines: correct the course position with the '
+                    'lines the colour camera sees (lane_marking_localizer; course_localizer fuses its '
+                    'poses with the marker fit). false = the marker fit alone, as before.',
+    ),
+    DeclareLaunchArgument(
+        'course_marker_survey_error',
+        default_value='',
+        description='TEST SETTING, empty = off. "<sigma_m>[,<seed>]": course_localizer gets every known '
+                    'marker position shifted by its own normal error (sigma_m per axis, fixed by seed, '
+                    'default 1) while the simulated world keeps the true markers, as with markers '
+                    'measured with a tape on a real floor.',
+    ),
+    DeclareLaunchArgument(
+        'course_markers_first_only',
+        default_value='false',
+        choices=['true', 'false'],
+        description='TEST SETTING, needs lane_markings: only the first valid marker fit counts (it '
+                    'starts course_localizer\'s filter); after it odometry and painted lines alone carry '
+                    'the course position (course_localizer test_ignore_marker_fits_after_first).',
+    ),
+    DeclareLaunchArgument(
+        'sim_odom_drift',
+        default_value='',
+        description='TEST SETTING, simulation only, empty = off. "<scale>,<yaw_deg_per_m>" (e.g. '
+                    '1.02,0.3): the simulated T265 odometry (sim_t265_odom_relay) drifts as a VIO does, '
+                    'too long by scale along the path and turning yaw_deg_per_m more per metre driven; '
+                    'TF odom -> base_link, /t265/odom_base and so PX4\'s vision odometry all get it.',
+    ),
+    DeclareLaunchArgument(
         'sim_odom_origin',
         default_value='auto',
         choices=['auto', 'start', 'world'],
@@ -421,13 +456,64 @@ def _course_setup(context):
                                f'(sim odometry starts at {"zero" if latch else "the world pose"})'))
     if LaunchConfiguration('rtabmap').perform(context) != 'true':
         actions.append(LogInfo(msg='course: rtabmap:=false, so no landmarks: the position stays unknown'))
+    use_sim_time = LaunchConfiguration('use_sim_time').perform(context) == 'true'
+    localizer_overrides = {'use_sim_time': use_sim_time}
+
+    # Test setting: known marker positions as measured with a tape.
+    from course_map.generate import localizer_params, parse_survey_error, survey_error
+    from course_map.course import load_course
+    survey = parse_survey_error(LaunchConfiguration('course_marker_survey_error').perform(context))
+    if survey is not None:
+        sigma, seed = survey
+        shifted = survey_error(localizer_params(load_course(course_path)), sigma, seed)
+        localizer_overrides.update(marker_x=shifted['marker_x'], marker_y=shifted['marker_y'])
+        actions.append(LogInfo(msg=f'course: TEST SETTING course_marker_survey_error sigma {sigma} m seed {seed}: '
+                                   'course_localizer gets the markers shifted by ' + ', '.join(
+                                       f'{mid}: ({dx:+.3f}, {dy:+.3f})' for mid, (dx, dy)
+                                       in sorted(shifted['shifts'].items())) + ' m; the world keeps them true'))
+
+    # Lane markings: with painted lines in the course and lane_markings:=true.
+    lines = 0
+    if 'lane_map' in files:
+        import json
+        with open(files['lane_map'], encoding='utf-8') as f:
+            lines = len(json.load(f).get('lines', []))
+    lane_on = LaunchConfiguration('lane_markings').perform(context) == 'true' and lines > 0
+    if lane_on:
+        depth_camera = LaunchConfiguration('depth_camera').perform(context)
+        # The colour camera RTAB-Map uses (see its topics below).
+        if use_gazebo:
+            image_topic, info_topic = f'/{depth_camera}/image', f'/{depth_camera}/camera_info'
+        else:
+            image_topic, info_topic = f'{depth_camera}/color/image_raw', f'{depth_camera}/color/camera_info'
+        localizer_overrides.update(lane_pose_topic='/lane_marking/pose', base_frame='ackermann/base_link')
+        if LaunchConfiguration('course_markers_first_only').perform(context) == 'true':
+            localizer_overrides.update(test_ignore_marker_fits_after_first=True)
+            actions.append(LogInfo(msg='course: TEST SETTING course_markers_first_only: after the first '
+                                       'marker fit only odometry and lines'))
+        actions.append(LogInfo(msg=f'course: {lines} painted lines; the lines seen on {image_topic} '
+                                   'correct the course position (lane_markings:=false = markers only)'))
+        actions.append(Node(
+            package='course_map',
+            executable='lane_marking_localizer',
+            name='lane_marking_localizer',
+            output='screen',
+            parameters=[{'use_sim_time': use_sim_time, 'image_topic': image_topic,
+                         'camera_info_topic': info_topic, 'base_frame': 'ackermann/base_link',
+                         'course_frame': load_course(course_path).frame_id,
+                         # Gazebo's camera_info has the principal point half a
+                         # pixel off the ROS convention (measured: 0.13 deg yaw
+                         # and 4 mm of floor error without this).
+                         'pixel_offset_px': -0.5 if use_gazebo else 0.0}],
+        ))
+    elif lines > 0:
+        actions.append(LogInfo(msg='course: lane_markings:=false, the course position from the markers alone'))
     actions.append(Node(
         package='course_map',
         executable='course_localizer',
         name='course_localizer',
         output='screen',
-        parameters=[files['localizer_params'],
-                    {'use_sim_time': LaunchConfiguration('use_sim_time').perform(context) == 'true'}],
+        parameters=[files['localizer_params'], localizer_overrides],
     ))
     return actions
 
@@ -678,6 +764,8 @@ def generate_launch_description() -> LaunchDescription:
             'max_rate_hz': 30.0,
             # sim_odom_origin (set in _course_setup): start at zero like the real T265.
             'latch_origin_for_base_frame_input': LaunchConfiguration('sim_odom_latch_origin'),
+            # TEST SETTING (empty = off): drift like a VIO, see the argument.
+            'sim_odom_drift': LaunchConfiguration('sim_odom_drift'),
         }],
     )
 
