@@ -127,10 +127,25 @@ dc_resolve_dds_mode() {
     echo "DDS over Tailscale: whitelisting tailscale0 ${ts_ip}, static peers '${ROS_STATIC_PEERS:-}'." >&2
 }
 
-# ── wrappers ───────────────────────────────────────────────────────────
-# dcomp  — run docker compose (returns to caller; safe for multi-call scripts)
-# xdcomp — exec docker compose (replaces current process; use as last command)
-#           Needed because `exec` only works with external commands, not functions.
+# ── environment for commands run in the container ──────────────────────
+# DC_EXEC_ENV: optional space-separated NAME=VALUE list (no spaces inside a
+# value; an empty value is allowed). Every `dcomp exec` / `xdcomp exec` then
+# gets one `-e NAME=VALUE` per item, so the start_*.sh scripts run unchanged
+# on another ROS domain or gz partition, e.g. from start_sim_session.sh:
+#   DC_EXEC_ENV="ROS_DOMAIN_ID=78 ROS_STATIC_PEERS=" ./scripts/start_px4_sitl.sh
+# Not read from .env / .env.local (set it per command). Unset = no change.
+_dc_args=()
+dc_exec_args() {
+    _dc_args=("$@")
+    [[ "${1:-}" == "exec" && -n "${DC_EXEC_ENV:-}" ]] || return 0
+    local kv items extra=()
+    read -r -a items <<< "${DC_EXEC_ENV}"
+    for kv in "${items[@]}"; do
+        extra+=(-e "${kv}")
+    done
+    _dc_args=(exec "${extra[@]}" "${@:2}")
+}
+
 # ── compose file set ───────────────────────────────────────────────────
 # macOS (Docker Desktop) needs the overrides in docker/docker-compose.mac.yml
 # (no nvidia runtime, no host networking, no udev). Add it automatically there
@@ -141,11 +156,17 @@ if [[ "$(uname -s)" == "Darwin" && -f "${COMPOSE_MAC_FILE}" ]]; then
     DC_FILES+=(-f "${COMPOSE_MAC_FILE}")
 fi
 
+# ── wrappers ───────────────────────────────────────────────────────────
+# dcomp  — run docker compose (returns to caller; safe for multi-call scripts)
+# xdcomp — exec docker compose (replaces current process; use as last command)
+#           Needed because `exec` only works with external commands, not functions.
 dcomp() {
     dc_resolve_dds_mode || return 1
-    "${DC_CMD[@]}" "${DC_FILES[@]}" "$@"
+    dc_exec_args "$@"
+    "${DC_CMD[@]}" "${DC_FILES[@]}" "${_dc_args[@]}"
 }
 xdcomp() {
     dc_resolve_dds_mode || return 1
-    exec "${DC_CMD[@]}" "${DC_FILES[@]}" "$@"
+    dc_exec_args "$@"
+    exec "${DC_CMD[@]}" "${DC_FILES[@]}" "${_dc_args[@]}"
 }

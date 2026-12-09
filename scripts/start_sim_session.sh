@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+# Start a driving simulator session: the simulated rover with the real motion
+# chain (PX4 SITL), viewed and driven from the Control Center web page.
+#
+# Usage (from host, dev container running):
+#   ./scripts/start_sim_session.sh                       # hall course, headless
+#   ./scripts/start_sim_session.sh --start goal_bays     # another place of the course
+#   ./scripts/start_sim_session.sh --course none         # plain warehouse world
+#   ./scripts/start_sim_session.sh --course src/course_map/config/courses/hall.yaml
+#   ./scripts/start_sim_session.sh --gui                 # with the Gazebo window
+#   ./scripts/start_sim_session.sh --domain 79           # another ROS domain
+#   ./scripts/stop_sim_session.sh [--domain N]           # stops it again
+#
+# Options:
+#   --course NAME|PATH  course of course_map (name in course_map/config/courses
+#                       or a file inside this repository); none = the plain
+#                       warehouse world without course. Default: hall.
+#   --start PLACE       place of the course the rover starts at (default: the
+#                       course's sim.start). Ignored with --course none.
+#   --gui               Gazebo with its window (default: headless, the
+#                       Control Center is the view).
+#   --domain N          ROS domain of the session (default 78).
+#   --timeout S         longest wait per stage in seconds (default 300).
+#
+# Stages, each started only when the one before is ready (it waits for data,
+# not for a fixed time), with the wall time of each printed at the end:
+#   1. MicroXRCE-DDS agent (scripts/start_microxrce_agent.sh, UDP 8888)
+#   2. Simulation: robot_bringup with Gazebo (headless unless --gui), the
+#      course, RTAB-Map and Nav2. Ready when the rover's IMU in Gazebo
+#      carries data and Gazebo answers a service call.
+#   3. rover_monitor with telemetry to the MQTT broker on this machine, so
+#      the Control Center shows the rover while the rest comes up. Ready when
+#      /monitor/health carries data and the page's /api/status is fresh.
+#   4. PX4 SITL (scripts/start_px4_sitl.sh --reversible-drive), attached to
+#      the running Gazebo. Ready when PX4's vehicle status reaches ROS.
+#   5. px4_bringup: RoverManual drive mode + VO bridge, as the rover boots it.
+#      Ready when the mode is announced, odometry reaches PX4 and the
+#      Control Center shows PX4 connected.
+#   6. Nav2 active (bt_navigator), RTAB-Map publishing.
+#
+# Drive configuration = what the rover boots into (scripts/systemd/units):
+# RoverManual (px4_bringup mode_type:=manual), reversible ESC
+# (reversible_drive:=true: Nav2 may reverse, prefers forward), the drive mode
+# selects itself while disarmed in Hold (auto_activate:=true), never arms.
+#
+# Isolation: every process runs with ROS_DOMAIN_ID=<domain>,
+# ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST and no ROS_STATIC_PEERS (the laptop
+# normally peers with the real rover), Gazebo and PX4 in their own gz
+# partition (sim_session_<domain>) bound to the loopback address
+# (GZ_IP=127.0.0.1, so a Wi-Fi roam cannot cut Gazebo's transport). Each
+# process carries SIM_SESSION=sim_session_<domain> in its environment;
+# stop_sim_session.sh stops exactly those. The RTAB-Map database is a
+# throwaway file in the container (/tmp/sim_session_<domain>/rtabmap.db,
+# new each start); .rtabmap/rover.db is not used.
+#
+# The panes run in the tmux session sim_session_<domain> (tmux attach -t
+# sim_session_78; PX4's pxh> shell is in window px4). Logs and stage times:
+# ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/ on the host.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/dc.sh"
+
+COURSE="hall"
+START_PLACE=""
+GUI="false"
+DOMAIN="78"
+STAGE_TIMEOUT="300"
+
+need_value() { [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: $1 needs a value" >&2; exit 2; }; }
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --course)    need_value "$@"; COURSE="$2"; shift 2 ;;
+        --course=*)  COURSE="${1#--course=}"; shift ;;
+        --start)     need_value "$@"; START_PLACE="$2"; shift 2 ;;
+        --start=*)   START_PLACE="${1#--start=}"; shift ;;
+        --gui)       GUI="true"; shift ;;
+        --domain)    need_value "$@"; DOMAIN="$2"; shift 2 ;;
+        --domain=*)  DOMAIN="${1#--domain=}"; shift ;;
+        --timeout)   need_value "$@"; STAGE_TIMEOUT="$2"; shift 2 ;;
+        --timeout=*) STAGE_TIMEOUT="${1#--timeout=}"; shift ;;
+        -h|--help)   sed -n '2,/^set /{ /^#/s/^# \?//p }' "$0"; exit 0 ;;
+        *) echo "Unknown argument: $1 (see --help)" >&2; exit 2 ;;
+    esac
+done
+[[ "${DOMAIN}" =~ ^[0-9]+$ && "${DOMAIN}" -le 232 ]] || { echo "ERROR: --domain must be 0..232" >&2; exit 2; }
+[[ "${DOMAIN}" != "0" ]] || { echo "ERROR: domain 0 is the real rover's; pick another" >&2; exit 2; }
+[[ "${STAGE_TIMEOUT}" =~ ^[0-9]+$ ]] || { echo "ERROR: --timeout must be seconds" >&2; exit 2; }
+
+NAME="sim_session_${DOMAIN}"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/${NAME}"
+CT_DIR="/tmp/${NAME}"                 # in the container: RTAB-Map DB + params
+CC_URL="${CC_URL:-http://localhost:8080}"
+WORLD="warehouse"                     # Gazebo world name (the hall keeps it too)
+IMU_TOPIC="/world/${WORLD}/model/ackermann/link/base_link/sensor/imu_sensor/imu"
+AGENT_PORT=8888
+
+# Exec only: compose `up` is never called here, so the host-side Tailscale
+# resolution of dc.sh (which needs tailscale0 up) is not needed.
+export ROS_DDS_MODE=local
+
+# Environment of every process of the session (dc.sh passes it to each
+# `dcomp exec`, including those of the start_*.sh scripts).
+SESSION_ENV="SIM_SESSION=${NAME} ROS_DOMAIN_ID=${DOMAIN} ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_STATIC_PEERS= GZ_PARTITION=${NAME} GZ_IP=127.0.0.1"
+if [[ "${GUI}" == "true" ]]; then
+    SESSION_ENV+=" DISPLAY=${DISPLAY:-:0}"
+fi
+export DC_EXEC_ENV="${SESSION_ENV}"
+
+ROS_PREFIX='export CUDA_HOME=/usr/local/cuda CUDA_PATH=/usr/local/cuda; source /opt/ros/${ROS_DISTRO}/setup.bash; source /workspace/install/setup.bash;'
+
+# ── helpers ────────────────────────────────────────────────────────────
+T0=$(date +%s)
+STAGE_T0=${T0}
+STAGE_LINES=()
+log()  { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+fail() {
+    log "FAILED: $*"
+    # Show the end of the log the message names, if any.
+    local f
+    f=$(grep -o "${STATE_DIR}/[a-z_0-9]*\.log" <<< "$*" | head -1) || true
+    if [[ -n "${f}" && -f "${f}" ]]; then
+        echo "--- last lines of ${f}:"
+        sed 's/\x1b\[[0-9;]*m//g' "${f}" | tail -15
+    fi
+    echo ""
+    echo "The session is left as it is for a look (tmux attach -t ${NAME}; logs in ${STATE_DIR})."
+    echo "Stop it with: ./scripts/stop_sim_session.sh --domain ${DOMAIN}"
+    exit 1
+}
+stage_done() {
+    local now; now=$(date +%s)
+    local line
+    line=$(printf '%-34s %4ds (at +%ds)' "$1" "$((now - STAGE_T0))" "$((now - T0))")
+    STAGE_LINES+=("${line}")
+    echo "${line}" >> "${STATE_DIR}/stages.txt"
+    log "READY: $1 ($((now - STAGE_T0)) s)"
+    STAGE_T0=${now}
+}
+# Run a command in the container with the session environment.
+in_ct() {
+    dcomp exec -T ackermann_slam bash -c "${ROS_PREFIX} $1" 2>>"${STATE_DIR}/checks.log"
+}
+# Start a tmux window running a stage. $1 window name, then either
+# `--script <repo script> [args]` (run with the session environment) or
+# `--ct '<command in the container>'`. The pane's output goes to a log too.
+new_window() {
+    local win="$1" kind="$2"; shift 2
+    local script="${STATE_DIR}/${win}.sh"
+    {
+        echo '#!/usr/bin/env bash'
+        echo "cd $(printf '%q' "${PROJECT_DIR}")"
+        echo "export DC_EXEC_ENV=$(printf '%q' "${SESSION_ENV}")"
+        if [[ "${kind}" == "--script" ]]; then
+            printf '%q ' "$@"; echo
+        else
+            echo 'source scripts/lib/dc.sh'
+            echo 'export ROS_DDS_MODE=local'
+            echo "dcomp exec ackermann_slam bash -c $(printf '%q' "${ROS_PREFIX} $1")"
+        fi
+        echo "echo; echo '[${win} exited]'; sleep infinity"
+    } > "${script}"
+    chmod +x "${script}"
+    tmux new-window -d -t "${NAME}:" -n "${win}" "${script}"
+    tmux pipe-pane -t "${NAME}:${win}" -o "cat >> '${STATE_DIR}/${win}.log'"
+}
+# Wait (in the container) until a topic matching an extended regex carries
+# a message. $1 regex, $2 label, $3 extra echo arguments (e.g. QoS flags).
+wait_topic_data() {
+    local regex="$1" label="$2" extra="${3:-}"
+    log "waiting for ${label} ..."
+    in_ct "deadline=\$((SECONDS + ${STAGE_TIMEOUT}));
+        while (( SECONDS < deadline )); do
+            t=\$(ros2 topic list --no-daemon 2>/dev/null | grep -Em1 '${regex}') || t=''
+            if [[ -n \"\$t\" ]] && timeout 8 ros2 topic echo --once ${extra} \"\$t\" >/dev/null 2>&1; then
+                echo \"\$t\"; exit 0
+            fi
+            sleep 1
+        done; exit 1" >/dev/null
+}
+
+# ── preconditions ──────────────────────────────────────────────────────
+if ! dcomp ps --services --filter status=running 2>/dev/null | grep -qx ackermann_slam; then
+    echo "ERROR: the dev container (compose service ackermann_slam) is not running." >&2
+    echo "       Start it first (ROS_DDS_MODE=local is enough for the simulation)." >&2
+    exit 1
+fi
+if tmux has-session -t "${NAME}" 2>/dev/null; then
+    echo "ERROR: tmux session ${NAME} exists: a session on domain ${DOMAIN} is running." >&2
+    echo "       Stop it first: ./scripts/stop_sim_session.sh --domain ${DOMAIN}" >&2
+    exit 1
+fi
+# grep exits 2 for the environ files of other users' processes even when it
+# found matches, so its output is tested, not its status.
+if [[ -n "$(grep -lsz -x "SIM_SESSION=${NAME}" /proc/[0-9]*/environ 2>/dev/null || true)" ]]; then
+    echo "ERROR: processes of ${NAME} are still running. Stop them first:" >&2
+    echo "       ./scripts/stop_sim_session.sh --domain ${DOMAIN}" >&2
+    exit 1
+fi
+if ss -Hlun "sport = :${AGENT_PORT}" | grep -q .; then
+    echo "ERROR: UDP port ${AGENT_PORT} is taken (another MicroXRCE agent?). PX4 SITL needs it." >&2
+    exit 1
+fi
+if pgrep -x px4 >/dev/null; then
+    echo "ERROR: a PX4 SITL (px4) is already running on this machine; one at a time." >&2
+    exit 1
+fi
+
+# Course argument: a name, a file inside the repository, or none.
+COURSE_ARGS=""
+COURSE_LABEL="none (plain ${WORLD} world)"
+if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
+    if [[ "${COURSE}" == */* || -f "${COURSE}" ]]; then
+        host_path="$(realpath -e "${COURSE}" 2>/dev/null)" \
+            || { echo "ERROR: course file ${COURSE} not found" >&2; exit 2; }
+        [[ "${host_path}" == "${PROJECT_DIR}/"* ]] \
+            || { echo "ERROR: the course file must be inside ${PROJECT_DIR} (the container sees only that)" >&2; exit 2; }
+        COURSE_ARG="/workspace/${host_path#"${PROJECT_DIR}/"}"
+    else
+        COURSE_ARG="${COURSE}"
+    fi
+    COURSE_ARGS="course:=${COURSE_ARG}"
+    COURSE_LABEL="${COURSE_ARG}"
+    if [[ -n "${START_PLACE}" ]]; then
+        COURSE_ARGS+=" start:=${START_PLACE}"
+        COURSE_LABEL+=" (start: ${START_PLACE})"
+    else
+        COURSE_LABEL+=" (start: the course's own)"
+    fi
+fi
+
+GZ_WORLD_FILE="/workspace/install/description_robot/share/description_robot/worlds/${WORLD}.sdf"
+if [[ "${GUI}" == "true" ]]; then
+    GAZEBO_ARGS="-r ${GZ_WORLD_FILE}"
+else
+    GAZEBO_ARGS="-s -r ${GZ_WORLD_FILE}"
+fi
+
+rm -rf "${STATE_DIR}"
+mkdir -p "${STATE_DIR}"
+
+# A wrong course or place would only show as a launch error in the sim pane
+# and a stage timeout: check both first (same lookup as robot_bringup).
+if [[ -n "${COURSE_ARGS}" ]]; then
+    check=$(in_ct "python3 - '${COURSE_ARG}' '${START_PLACE}' <<'EOF'
+import os, sys
+from ament_index_python.packages import get_package_share_directory
+from course_map.course import load_course
+value, place = sys.argv[1], sys.argv[2]
+path = value
+if not os.path.isfile(path):
+    name = value if value.endswith('.yaml') else value + '.yaml'
+    path = os.path.join(get_package_share_directory('course_map'), 'config', 'courses', name)
+if not os.path.isfile(path):
+    print('no course file or course named ' + value); sys.exit(1)
+course = load_course(path)
+names = sorted(p.name for p in course.places)
+if place and place != 'none' and place not in names:
+    print('course %s has no place %s (places: %s)' % (course.name, place, ', '.join(names))); sys.exit(1)
+EOF
+") || { echo "ERROR: ${check:-course check failed}" >&2; exit 2; }
+fi
+: > "${STATE_DIR}/stages.txt"
+
+echo "Simulator session ${NAME}"
+echo "  Course:        ${COURSE_LABEL}"
+echo "  Gazebo:        $([[ "${GUI}" == "true" ]] && echo "with window (DISPLAY ${DISPLAY:-:0})" || echo headless)"
+echo "  ROS domain:    ${DOMAIN} (localhost discovery, no static peers)"
+echo "  gz partition:  ${NAME} (GZ_IP=127.0.0.1)"
+echo "  Drive:         RoverManual, reversible ESC, mode selects itself while disarmed"
+if [[ -n "${COURSE_ARGS}" ]]; then
+    echo "  Sim odometry:  starts at zero where the rover is placed; PX4 gets it through the VO bridge only"
+else
+    echo "  Sim odometry:  Gazebo world pose; PX4 gets it through the VO bridge only"
+fi
+echo "  RTAB-Map DB:   container:${CT_DIR}/rtabmap.db (new each start)"
+echo "  tmux session:  ${NAME}    logs: ${STATE_DIR}"
+echo ""
+
+# Throwaway RTAB-Map database and the parameter file that points to it.
+in_ct "rm -rf '${CT_DIR}' && mkdir -p '${CT_DIR}' && printf '%s\n' '/**:' '  ros__parameters:' '    database_path: \"${CT_DIR}/rtabmap.db\"' > '${CT_DIR}/rtabmap_db.yaml'" \
+    || fail "could not prepare ${CT_DIR} in the container"
+
+tmux new-session -d -s "${NAME}" -n info \
+    "echo 'Simulator session ${NAME}: windows agent, sim, px4 (pxh> shell), px4_bringup, monitor.'; echo 'Stop: ./scripts/stop_sim_session.sh --domain ${DOMAIN}'; sleep infinity"
+
+# Control Center check: fresh health (and PX4 connected when $1 = px4).
+cc_health_ok() {
+    curl -sf -m 3 "${CC_URL}/api/status" | python3 -c '
+import json, sys
+d = json.load(sys.stdin).get("health") or {}
+h = d.get("data") or {}
+fresh = h and not d.get("stale", True)
+px4 = (h.get("px4") or {}).get("connected") if h else False
+sys.exit(0 if fresh and (sys.argv[1] != "px4" or px4) else 1)
+' "$1" 2>/dev/null
+}
+wait_cc() {
+    local what="$1" label="$2" deadline=$((SECONDS + 60))
+    log "waiting for the Control Center (${CC_URL}) to show ${label} ..."
+    while (( SECONDS < deadline )); do
+        cc_health_ok "${what}" && return 0
+        sleep 1
+    done
+    log "WARNING: the Control Center at ${CC_URL} does not show ${label} (is it running?)"
+    return 1
+}
+
+# ── 1. MicroXRCE-DDS agent ─────────────────────────────────────────────
+log "Stage 1: MicroXRCE-DDS agent (UDP ${AGENT_PORT})"
+new_window agent --script ./scripts/start_microxrce_agent.sh "${AGENT_PORT}"
+log "waiting for the agent to listen on UDP ${AGENT_PORT} ..."
+deadline=$((SECONDS + 60))
+until ss -Hlun "sport = :${AGENT_PORT}" | grep -q .; do
+    (( SECONDS < deadline )) || fail "MicroXRCE agent does not listen on UDP ${AGENT_PORT} (log ${STATE_DIR}/agent.log)"
+    sleep 0.5
+done
+stage_done "1 MicroXRCE agent"
+
+# ── 2. Simulation: Gazebo, course, RTAB-Map, Nav2 ─────────────────────
+log "Stage 2: simulation (robot_bringup)"
+SIM_CMD="ros2 launch robot_bringup robot_bringup.launch.py"
+SIM_CMD+=" use_gazebo:=true use_sim_time:=true enable_px4_sitl:=true"
+SIM_CMD+=" depth_camera:=d435i rtabmap:=true localization:=false delete_db_on_start:=false"
+SIM_CMD+=" extra_rtabmap_params_file:=${CT_DIR}/rtabmap_db.yaml"
+SIM_CMD+=" rtabmap_vis_estimation_type:=1 rtabmap_vis_max_depth:=4.0 rtabmap_vis_min_inliers:=10 rtabmap_kp_detector_strategy:=6"
+SIM_CMD+=" nav2:=true nav2_controller:=mppi reversible_drive:=true rviz:=false"
+# The odometry origin is robot_bringup's default: with a course the T265
+# odometry starts at zero where the rover is placed, as the real T265 does at
+# boot. PX4 gets it only through the VO bridge (the rover model keeps
+# Gazebo's own odometry away from PX4's gz_bridge), as on the rover.
+SIM_CMD+=" ${COURSE_ARGS}"
+SIM_CMD+=" 'gazebo_args:=${GAZEBO_ARGS}'"
+new_window sim --ct "${SIM_CMD}"
+log "waiting for the rover's IMU in Gazebo (${IMU_TOPIC}) ..."
+in_ct "deadline=\$((SECONDS + ${STAGE_TIMEOUT}));
+    until timeout 10 gz topic -e -n 1 -t '${IMU_TOPIC}' 2>/dev/null | grep -q angular_velocity; do
+        (( SECONDS < deadline )) || exit 1; sleep 1
+    done" || fail "no IMU data from Gazebo within ${STAGE_TIMEOUT} s (log ${STATE_DIR}/sim.log)"
+log "checking that Gazebo answers a service call (/gazebo/worlds) ..."
+worlds=$(in_ct "gz service -s /gazebo/worlds --reqtype gz.msgs.Empty --reptype gz.msgs.StringMsg_V --timeout 5000 --req ''") \
+    || fail "Gazebo does not answer /gazebo/worlds"
+grep -q "\"${WORLD}\"" <<< "${worlds}" || fail "Gazebo world is not '${WORLD}': ${worlds}"
+stage_done "2 Gazebo + rover IMU"
+
+# ── 3. rover_monitor → Control Center (the page shows the rover now) ───
+log "Stage 3: rover_monitor with telemetry to the local MQTT broker"
+MON_CMD="ros2 launch rover_monitor monitor.launch.py use_sim_time:=true use_gazebo:=true"
+MON_CMD+=" depth_camera:=d435i tracking_expect_stream:=false enable_telemetry:=true bench_mode:=false"
+MON_CMD+=" publisher_config_file:=/workspace/src/rover_monitor/config/publisher.localhost.yaml"
+new_window monitor --ct "${MON_CMD}"
+wait_topic_data '^/monitor/health$' "rover health (/monitor/health)" \
+    || fail "no /monitor/health (log ${STATE_DIR}/monitor.log)"
+if wait_cc any "fresh rover health"; then
+    stage_done "3 rover_monitor + Control Center"
+else
+    stage_done "3 rover_monitor (CC not confirmed)"
+fi
+
+# ── 4. PX4 SITL ────────────────────────────────────────────────────────
+log "Stage 4: PX4 SITL (reversible ESC, as the rover)"
+new_window px4 --script ./scripts/start_px4_sitl.sh --reversible-drive
+wait_topic_data '^/fmu/out/vehicle_status(_v[0-9]+)?$' "PX4 vehicle status on ROS" \
+    || fail "no PX4 vehicle status within ${STAGE_TIMEOUT} s (log ${STATE_DIR}/px4.log)"
+grep -aq "gz_bridge.*world: ${WORLD}" "${STATE_DIR}/px4.log" \
+    || log "WARNING: PX4's log does not show its Gazebo bridge on world ${WORLD} yet"
+stage_done "4 PX4 SITL"
+
+# ── 5. px4_bringup: RoverManual + VO bridge ────────────────────────────
+log "Stage 5: px4_bringup (RoverManual + VO bridge)"
+PX4B_CMD="ros2 launch px4_bringup px4_bringup.launch.py enable_mode_node:=true mode_type:=manual"
+PX4B_CMD+=" enable_vo_bridge:=true odom_topic:=/t265/odom_base enable_vehicle_odometry:=true"
+PX4B_CMD+=" reversible_drive:=true auto_activate:=true use_sim_time:=true"
+new_window px4_bringup --ct "${PX4B_CMD}"
+wait_topic_data '^/px4_modes/announce$' "the drive mode's announcement (/px4_modes/announce)" \
+    "--qos-durability transient_local --qos-reliability reliable" \
+    || fail "RoverManual did not announce itself (log ${STATE_DIR}/px4_bringup.log)"
+wait_topic_data '^/fmu/in/vehicle_visual_odometry$' "odometry to PX4 (/fmu/in/vehicle_visual_odometry)" \
+    || fail "no odometry reaches PX4 (log ${STATE_DIR}/px4_bringup.log)"
+wait_cc px4 "PX4 connected" || true
+stage_done "5 px4_bringup"
+
+# ── 6. Nav2 and RTAB-Map ───────────────────────────────────────────────
+log "Stage 6: Nav2 active, RTAB-Map publishing"
+# RTAB-Map's info topic is /info in this launch (not /rtabmap/info).
+wait_topic_data '^/(rtabmap/)?info$' "RTAB-Map (/info)" \
+    || fail "RTAB-Map publishes nothing (log ${STATE_DIR}/sim.log)"
+log "waiting for Nav2's bt_navigator to be active ..."
+in_ct "deadline=\$((SECONDS + ${STAGE_TIMEOUT}));
+    until timeout 10 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q '^active'; do
+        (( SECONDS < deadline )) || exit 1; sleep 2
+    done" || fail "Nav2 did not become active (log ${STATE_DIR}/sim.log)"
+stage_done "6 Nav2 active"
+
+if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
+    if in_ct "timeout 15 ros2 run tf2_ros tf2_echo course map 2>/dev/null | grep -qm1 Translation"; then
+        log "course -> map is known (two markers seen)"
+    else
+        log "course -> map not known yet: it comes once two markers are seen"
+    fi
+fi
+# The rover's own arming verdict as the page shows it (PX4 needs some
+# seconds after the VO bridge starts before its position checks pass).
+curl -sf -m 3 "${CC_URL}/api/status" | python3 -c '
+import json, sys
+h = (json.load(sys.stdin).get("health") or {}).get("data") or {}
+r = h.get("readiness") or {}
+print("[readiness] %s, ready to arm: %s, drive mode %s (%s)" % (r.get("state"), bool(r.get("readyToArm")),
+      r.get("driveMode"), r.get("driveModeState")))
+for i in r.get("items", []):
+    print("    %s %s: %s" % (i.get("severity"), i.get("part"), i.get("message")))
+' 2>/dev/null || log "Control Center not reachable for the readiness verdict"
+
+echo ""
+echo "Stage times:"
+printf '  %s\n' "${STAGE_LINES[@]}"
+echo "  total                              $(( $(date +%s) - T0 ))s"
+echo ""
+echo "Session ${NAME} is up. Control Center: ${CC_URL}"
+echo "  Drive mode RoverManual selects itself while disarmed; arm, then drive or send a goal."
+echo "  Panes: tmux attach -t ${NAME}    Logs: ${STATE_DIR}"
+echo "  ROS on the host side: ROS_DOMAIN_ID=${DOMAIN} ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_STATIC_PEERS="
+echo "  Stop: ./scripts/stop_sim_session.sh --domain ${DOMAIN}"
