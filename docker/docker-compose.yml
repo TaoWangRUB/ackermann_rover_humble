@@ -48,6 +48,10 @@ services:
       - ROS_DDS_MODE=${ROS_DDS_MODE:-eth+shm}
       - ROS_ETH_INTERFACE_IP=${ROS_ETH_INTERFACE_IP:-}
       - ROS_STATIC_PEERS=${ROS_STATIC_PEERS:-}
+      # ROS 2 domain of everything in the container: 0, as before, unless
+      # .env.local sets ROVER_ROS_DOMAIN_ID. For a second rover computer on the
+      # same network (PX4's UXRCE_DDS_DOM_ID must then be set to the same value).
+      - ROS_DOMAIN_ID=${ROVER_ROS_DOMAIN_ID:-0}
 
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
@@ -73,7 +77,9 @@ services:
       - "46"
 
     # Works on both x86 (nvidia-container-toolkit) and Jetson (nvidia-container-runtime).
-    runtime: nvidia
+    # A machine without an NVIDIA container runtime (a Jetson Nano on L4T 32)
+    # sets DOCKER_RUNTIME=runc in its .env.local.
+    runtime: ${DOCKER_RUNTIME-nvidia}
 
     working_dir: /workspace
     stdin_open: true   # -i
