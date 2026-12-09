@@ -27,13 +27,25 @@ Hardware — D435i + cuVSLAM:
   ros2 launch robot_bringup robot_bringup.launch.py \\
       use_gazebo:=false use_sim_time:=false \\
       depth_camera:=d435i use_cuvslam_odom:=true rtabmap:=true
+
+Position on a course map from markers, in the course's hall (simulation;
+the rover starts at the course's start place):
+  ros2 launch robot_bringup robot_bringup.launch.py \\
+      depth_camera:=d435i rtabmap:=true course:=hall
 """
 
+import math
 import os
+import shutil
+import tempfile
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, OpaqueFunction, RegisterEventHandler,
+    SetLaunchConfiguration,
+)
+from launch.event_handlers import OnShutdown
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, LaunchConfiguration, PythonExpression, TextSubstitution
@@ -76,6 +88,8 @@ ARGUMENTS = [
     DeclareLaunchArgument('x', default_value='0.0', description='Initial X position in meters.'),
     DeclareLaunchArgument('y', default_value='0.0', description='Initial Y position in meters.'),
     DeclareLaunchArgument('z', default_value='0.1', description='Initial Z position in meters.'),
+    DeclareLaunchArgument('yaw', default_value='0.0',
+                          description='Initial heading in radians (0 = facing +x).'),
     DeclareLaunchArgument(
         'vision',
         default_value='true',
@@ -262,7 +276,152 @@ ARGUMENTS = [
         choices=['true', 'false'],
         description='Hardware mode: start robot_state_publisher and cmd_vel_joint_relay.',
     ),
+    # Course map (course_map package). Empty = off: no node, no parameter
+    # changes. A name is looked up in course_map/config/courses/<name>.yaml.
+    DeclareLaunchArgument(
+        'course',
+        default_value='',
+        description='Course file (path or name in course_map/config/courses) for the '
+                    'position on the course map from markers. Empty = off. Needs rtabmap:=true. '
+                    'In simulation: a course with a hall (sim.hall) starts its generated hall in place '
+                    'of the world in gazebo_args (whose physics, plugins and light it keeps); otherwise '
+                    'the markers are added to the world in gazebo_args.',
+    ),
+    DeclareLaunchArgument(
+        'start',
+        default_value='',
+        description='Simulation with a course: the place (course places) the rover starts at; '
+                    'empty = the course\'s sim.start (x, y, yaw when it has none); none = x, y, yaw. '
+                    'Without a course it does nothing.',
+    ),
+    DeclareLaunchArgument(
+        'sim_odom_origin',
+        default_value='auto',
+        choices=['auto', 'start', 'world'],
+        description='Simulation: where the T265 odometry starts. start = at zero, like the real '
+                    'T265; world = at the rover\'s Gazebo world pose (as before); auto = start with '
+                    'a course, world without.',
+    ),
 ]
+
+DEFAULT_WORLD = os.path.join(get_package_share_directory('description_robot'), 'worlds', 'warehouse.sdf')
+EMPTY_RTABMAP_PARAMS = os.path.join(
+    get_package_share_directory('rtabmap_bringup'), 'config', 'empty_overrides.yaml')
+
+
+def _resolve_course(value: str) -> str:
+    if os.path.isfile(value):
+        return os.path.abspath(value)
+    if os.sep not in value:
+        name = value if value.endswith('.yaml') else value + '.yaml'
+        path = os.path.join(get_package_share_directory('course_map'), 'config', 'courses', name)
+        if os.path.isfile(path):
+            return path
+    raise RuntimeError(f'course:={value}: no such file and no course of that name in course_map')
+
+
+def _course_dir() -> str:
+    """A fresh directory for this launch's course files.
+
+    One directory per launch under <tmp>/course_map-<uid>, named after the
+    launch's pid. It is removed when the launch shuts down; those of launches
+    that ended without that (killed) are removed by the next launch.
+    """
+    base = os.path.join(tempfile.gettempdir(), f'course_map-{os.getuid()}')
+    os.makedirs(base, exist_ok=True)
+    for name in os.listdir(base):
+        pid = name.split('-', 1)[0]
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+        except PermissionError:
+            pass
+    return tempfile.mkdtemp(prefix=f'{os.getpid()}-', dir=base)
+
+
+def _start_pose(course_path, files, start_arg):
+    """(place name, Gazebo world x, y, yaw) the rover starts at, or None for x, y, yaw."""
+    if start_arg == 'none':
+        return None
+    from course_map.course import load_course
+
+    course = load_course(course_path)
+    name = start_arg or course.sim_start
+    if not name:
+        return None
+    if 'lane_map' not in files:
+        raise RuntimeError(f'start:={name}: course {course.name} has no places (format 1)')
+    import json
+    with open(files['lane_map'], encoding='utf-8') as f:
+        places = {p['name']: p for p in json.load(f)['places']}
+    if name not in places:
+        raise RuntimeError(f'start:={name}: no such place in course {course.name} '
+                           f'(places: {", ".join(sorted(places))})')
+    p = places[name]
+    wp = course.sim_world_pose
+    wx, wy, wyaw = (wp.x, wp.y, wp.yaw) if wp is not None else (0.0, 0.0, 0.0)
+    c, s = math.cos(wyaw), math.sin(wyaw)
+    yaw = math.atan2(math.sin(p['yaw'] + wyaw), math.cos(p['yaw'] + wyaw))
+    return name, wx + c * p['x'] - s * p['y'], wy + s * p['x'] + c * p['y'], yaw
+
+
+def _course_setup(context):
+    """course:=... generates the course files and starts the localiser.
+
+    In simulation it also replaces the world in gazebo_args and sets the
+    spawn pose from start (place). Without a course it only fills in the
+    defaults that mean "off": the empty RTAB-Map stub and the sim odometry as
+    before.
+    """
+    course_arg = LaunchConfiguration('course').perform(context).strip()
+    origin = LaunchConfiguration('sim_odom_origin').perform(context)
+    latch = origin == 'start' or (origin == 'auto' and bool(course_arg))
+    actions = [SetLaunchConfiguration('sim_odom_latch_origin', 'true' if latch else 'false')]
+    if not course_arg:
+        actions.append(SetLaunchConfiguration('course_marker_params_file', EMPTY_RTABMAP_PARAMS))
+        return actions
+
+    from course_map.generate import generate, replace_world_arg, split_world_arg
+
+    course_path = _resolve_course(course_arg)
+    use_gazebo = LaunchConfiguration('use_gazebo').perform(context) == 'true'
+    base_world = None
+    if use_gazebo:
+        gz_args = LaunchConfiguration('gazebo_args').perform(context)
+        tokens, i = split_world_arg(gz_args)
+        base_world = tokens[i] if i is not None else DEFAULT_WORLD
+        if not os.path.isfile(base_world):
+            raise RuntimeError(f'course: the markers need a world file, {base_world!r} is none')
+    out_dir = _course_dir()
+    actions.append(RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(
+        function=lambda _ctx: shutil.rmtree(out_dir, ignore_errors=True))])))
+    files = generate(course_path, out_dir, base_world, preview=False)
+    if use_gazebo:
+        actions.append(SetLaunchConfiguration('gazebo_args', replace_world_arg(gz_args, files['world'])))
+        start = _start_pose(course_path, files, LaunchConfiguration('start').perform(context).strip())
+        if start is not None:
+            name, sx, sy, syaw = start
+            actions += [SetLaunchConfiguration('x', f'{sx:.4f}'), SetLaunchConfiguration('y', f'{sy:.4f}'),
+                        SetLaunchConfiguration('yaw', f'{syaw:.6f}'),
+                        LogInfo(msg=f'course: the rover starts at place {name}: Gazebo world '
+                                    f'x {sx:.3f} y {sy:.3f} yaw {math.degrees(syaw):.1f} deg')]
+    actions.append(SetLaunchConfiguration('course_marker_params_file', files['rtabmap_params']))
+    actions.append(LogInfo(msg=f'course: {course_path} -> {out_dir} '
+                               f'(sim odometry starts at {"zero" if latch else "the world pose"})'))
+    if LaunchConfiguration('rtabmap').perform(context) != 'true':
+        actions.append(LogInfo(msg='course: rtabmap:=false, so no landmarks: the position stays unknown'))
+    actions.append(Node(
+        package='course_map',
+        executable='course_localizer',
+        name='course_localizer',
+        output='screen',
+        parameters=[files['localizer_params'],
+                    {'use_sim_time': LaunchConfiguration('use_sim_time').perform(context) == 'true'}],
+    ))
+    return actions
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -274,6 +433,7 @@ def generate_launch_description() -> LaunchDescription:
     x_pos = LaunchConfiguration('x')
     y_pos = LaunchConfiguration('y')
     z_pos = LaunchConfiguration('z')
+    yaw_pos = LaunchConfiguration('yaw')
     vision = LaunchConfiguration('vision')
     localization = LaunchConfiguration('localization')
     rtabmap_enable = LaunchConfiguration('rtabmap')
@@ -371,6 +531,7 @@ def generate_launch_description() -> LaunchDescription:
             'x': x_pos,
             'y': y_pos,
             'z': z_pos,
+            'yaw': yaw_pos,
             'enable_px4_sitl': enable_px4_sitl,
             'depth_camera': depth_camera,
             'enable_t265': enable_t265,
@@ -507,6 +668,8 @@ def generate_launch_description() -> LaunchDescription:
             'publish_tf': True,
             'use_sim_time': use_sim_time,
             'max_rate_hz': 30.0,
+            # sim_odom_origin (set in _course_setup): start at zero like the real T265.
+            'latch_origin_for_base_frame_input': LaunchConfiguration('sim_odom_latch_origin'),
         }],
     )
 
@@ -566,6 +729,8 @@ def generate_launch_description() -> LaunchDescription:
             'rtabmap_vis_min_inliers':     LaunchConfiguration('rtabmap_vis_min_inliers'),
             'rtabmap_kp_detector_strategy': LaunchConfiguration('rtabmap_kp_detector_strategy'),
             'jetson_profile':              LaunchConfiguration('jetson_profile'),
+            # Empty stub without a course (set in _course_setup).
+            'marker_params_file':          LaunchConfiguration('course_marker_params_file'),
         }.items()
     )
 
@@ -584,7 +749,7 @@ def generate_launch_description() -> LaunchDescription:
         }.items()
     )
 
-    from launch.actions import TimerAction, ExecuteProcess, RegisterEventHandler, LogInfo
+    from launch.actions import TimerAction, ExecuteProcess
     from launch.event_handlers import OnProcessExit
 
     # Only run the wait routine if Nav2 is requested
@@ -647,6 +812,8 @@ def generate_launch_description() -> LaunchDescription:
     )
 
     ld = LaunchDescription(ARGUMENTS)
+    # Course map first: it may replace the world in gazebo_args.
+    ld.add_action(OpaqueFunction(function=_course_setup))
     # Simulation
     ld.add_action(gazebo_launch)
     # Hardware (mutually exclusive with Gazebo)

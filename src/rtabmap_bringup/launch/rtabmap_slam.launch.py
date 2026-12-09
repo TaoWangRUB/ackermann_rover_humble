@@ -220,6 +220,12 @@ ARGUMENTS = [
                     'start_jetson_session.sh.'),
 
     DeclareLaunchArgument(
+        'marker_params_file', default_value=EMPTY_PARAMS_FILE,
+        description='RTAB-Map marker detection settings generated from a course '
+                    '(robot_bringup course:=...; see course_map). The default is the '
+                    'empty stub: no marker detection, no parameter changes. Merged '
+                    'before extra_rtabmap_params_file, so per-run overrides still win.'),
+    DeclareLaunchArgument(
         'extra_rtabmap_params_file', default_value=EMPTY_PARAMS_FILE,
         description='Optional path to a YAML file with extra RTAB-Map parameters '
                     '(merged after the in-launch defaults; later wins). Use this for '
@@ -556,6 +562,7 @@ def generate_launch_description() -> LaunchDescription:
     ])
 
     extra_params_file = LaunchConfiguration('extra_rtabmap_params_file')
+    marker_params_file = LaunchConfiguration('marker_params_file')
 
     # When jetson_profile=true, load jetson_profile.yaml; otherwise use the
     # empty stub. Both are valid file paths so launch_ros doesn't choke. Order
@@ -570,6 +577,7 @@ def generate_launch_description() -> LaunchDescription:
     slam_common_params = [rtabmap_parameters, shared_parameters,
                           {'Mem/IncrementalMemory': 'True'},
                           jetson_profile_file,
+                          marker_params_file,
                           extra_params_file]
 
     # rtabmap binary's --udebug enables UDEBUG output via utilite. Each variant
@@ -621,7 +629,7 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[rtabmap_parameters, shared_parameters, {
             'Mem/IncrementalMemory': 'False',
             'Mem/InitWMWithAllNodes': 'True'
-        }, jetson_profile_file, extra_params_file],
+        }, jetson_profile_file, marker_params_file, extra_params_file],
         remappings=consumer_remappings,
     )
 

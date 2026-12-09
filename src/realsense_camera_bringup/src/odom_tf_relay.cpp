@@ -37,6 +37,16 @@
  *   base_frame    (string, "ackermann/base_link") desired child_frame_id
  *   output_frame  (string, "")                   frame_id override (empty = keep input)
  *   tf_timeout_s  (double, 1.0)                  TF lookup timeout on first call
+ *   latch_origin_for_base_frame_input (bool, false)
+ *       An input whose child_frame_id already is base_frame (Gazebo's
+ *       odometry publisher in simulation) is relayed as is, so it starts at
+ *       the rover's world pose; the origin alignment above never runs for
+ *       it. When true, only x, y and yaw of its first pose are latched and
+ *       taken away (planar_origin.hpp): it starts at zero in the plane like
+ *       the real T265, whose frame is gravity-aligned. z, roll and pitch
+ *       pass through, so a first sample taken while the rover still settles
+ *       after the spawn leaves no height offset or tilt in odom. Inputs in
+ *       a sensor frame (the real T265) keep the full origin alignment above.
  */
 
 #include <rclcpp/rclcpp.hpp>
@@ -50,10 +60,13 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include <algorithm>
+#include <cmath>
 #include <optional>
 #include <string>
 
 #include "realsense_camera_bringup/odom_validity.hpp"
+#include "realsense_camera_bringup/planar_origin.hpp"
 
 using nav_msgs::msg::Odometry;
 using geometry_msgs::msg::TransformStamped;
@@ -73,6 +86,7 @@ public:
     declare_parameter("tf_timeout_s", 1.0);
     declare_parameter("publish_tf", false);
     declare_parameter("max_rate_hz", 0.0);
+    declare_parameter("latch_origin_for_base_frame_input", false);
 
     input_topic_  = get_parameter("input_topic").as_string();
     output_topic_ = get_parameter("output_topic").as_string();
@@ -81,6 +95,7 @@ public:
     tf_timeout_   = get_parameter("tf_timeout_s").as_double();
     publish_tf_   = get_parameter("publish_tf").as_bool();
     max_rate_hz_  = get_parameter("max_rate_hz").as_double();
+    latch_base_frame_input_ = get_parameter("latch_origin_for_base_frame_input").as_bool();
     min_interval_ns_ = (max_rate_hz_ > 0.0)
         ? static_cast<int64_t>(1.0e9 / max_rate_hz_)
         : 0;
@@ -199,6 +214,41 @@ private:
     }
   }
 
+  // ── planar origin (input already in base_frame) ─────────────────────────
+
+  // Latches x, y and yaw of the first pose and takes them away from this and
+  // all later poses; z, roll and pitch pass through. The pose covariance is
+  // expressed in the parent frame and turns with it; the twist is in the
+  // child frame and stays as it is.
+  void subtract_planar_origin_in_place(Odometry & out)
+  {
+    using realsense_camera_bringup::Pose3;
+    auto & p = out.pose.pose.position;
+    auto & o = out.pose.pose.orientation;
+    const Pose3 in{p.x, p.y, p.z, o.x, o.y, o.z, o.w};
+    if (!planar_origin_) {
+      planar_origin_ = realsense_camera_bringup::planar_origin_of(in);
+      const double r = std::atan2(2.0 * (o.w * o.x + o.y * o.z), 1.0 - 2.0 * (o.x * o.x + o.y * o.y));
+      const double pt = std::asin(std::clamp(2.0 * (o.w * o.y - o.z * o.x), -1.0, 1.0));
+      RCLCPP_INFO(get_logger(),
+        "Origin latched (plane only): x=%.3f y=%.3f yaw=%.2f deg taken away; "
+        "first sample z=%.3f roll=%.2f pitch=%.2f deg pass through",
+        planar_origin_->x, planar_origin_->y, planar_origin_->yaw * 180.0 / M_PI,
+        p.z, r * 180.0 / M_PI, pt * 180.0 / M_PI);
+    }
+    const Pose3 rel = realsense_camera_bringup::subtract_planar_origin(*planar_origin_, in);
+    p.x = rel.x;
+    p.y = rel.y;
+    p.z = rel.z;
+    o.x = rel.qx;
+    o.y = rel.qy;
+    o.z = rel.qz;
+    o.w = rel.qw;
+    const Eigen::Matrix3d R =
+      Eigen::AngleAxisd(-planar_origin_->yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    out.pose.covariance = rotate_covariance(out.pose.covariance, R);
+  }
+
   // ── main callback ────────────────────────────────────────────────────────
 
   void callback(const Odometry::SharedPtr msg)
@@ -227,11 +277,15 @@ private:
 
     const std::string & sensor_frame = msg->child_frame_id;
 
-    // If child_frame_id already is base_frame, just relay with header update.
+    // If child_frame_id already is base_frame, just relay with header update
+    // (and, when asked, the planar origin taken away; see the file comment).
     if (sensor_frame == base_frame_) {
       auto out = *msg;
       if (!output_frame_.empty()) {
         out.header.frame_id = output_frame_;
+      }
+      if (latch_base_frame_input_) {
+        subtract_planar_origin_in_place(out);
       }
       pub_->publish(out);
       if (publish_tf_ && tf_broadcaster_) {
@@ -351,6 +405,7 @@ private:
   double      tf_timeout_;
   bool        publish_tf_;
   double      max_rate_hz_;
+  bool        latch_base_frame_input_ = false;
   int64_t     min_interval_ns_ = 0;
   int64_t     last_pub_time_ns_ = 0;
   size_t      dropped_invalid_ = 0;
@@ -361,6 +416,9 @@ private:
   std::string        cached_sensor_;
   Eigen::Vector3d    pos_CB_        = Eigen::Vector3d::Zero();
   Eigen::Quaterniond q_CB_          = Eigen::Quaterniond::Identity();
+
+  // Planar origin of an input already in base_frame (latch_origin_for_base_frame_input)
+  std::optional<realsense_camera_bringup::PlanarOrigin> planar_origin_;
 
   // Origin alignment — latch first (pos_WB, q_WB) to zero-out mount offset
   bool               origin_latched_ = false;

@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>course_map</name>
+  <version>0.1.0</version>
+  <description>
+    Course map fixed to the hall (frame `course`): course file, generator for the
+    simulation world and RTAB-Map's marker detection settings, and the
+    course_localizer node that aligns RTAB-Map's map frame to the course from
+    fiducial markers at known positions and publishes the course's semantic
+    map (lines, lanes, bays, markers, places) as a MarkerArray.
+  </description>
+  <maintainer email="dev@example.com">Dev</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>rclcpp_components</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>tf2_ros</depend>
+
+  <!-- The generator reads the course file; the simulation world also draws
+       the marker patterns with OpenCV (only there). -->
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <!-- The hall world's textures and the preview (simulation only). -->
+  <exec_depend>python3-numpy</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <!-- The parameter test loads the node from its component library. -->
+  <test_depend>class_loader</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

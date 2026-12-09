@@ -1,0 +1,131 @@
+# Hall course for the simulation: a loop with a cross road, two T-junctions,
+# parking bays and markers, in a generated hall (sim.hall).
+#
+# Course frame: origin at the centre of the loop, x along the straights.
+# The loop is driven counter-clockwise on its outer ("forward") lane: bottom
+# straight y = -2 heading +x, top straight y = +2 heading -x. The cross road
+# (x = +1.0, off-centre so the layout is not the same after a half turn)
+# joins both straights. Stations s run along the road centre lines; the loop
+# starts at its south-west corner (-2.5, -2.0), so the bottom straight is
+# s = 0 .. 5, the east half circle 5 .. 11.283, the top straight
+# 11.283 .. 16.283 (x = 13.783 - s) and the west half circle up to 22.566.
+#
+# The course sits at (1.5, -1.0) in the Gazebo world, turned by 20 deg, so
+# that course, Gazebo world and RTAB-Map's map all differ.
+format: 2
+name: hall
+frame_id: course
+
+sim:
+  world_pose: {x: 1.5, y: -1.0, yaw_deg: 20.0}
+  start: start        # place the simulated rover starts at (launch argument start)
+  hall:
+    # Inner faces of the walls (course frame). At least 0.3 m from every lane,
+    # line and bay to the walls and objects (checked by the generator).
+    x_min: -5.9
+    x_max: 5.9
+    y_min: -3.45
+    y_max: 4.0
+    wall_height_m: 2.0
+    seed: 7
+    objects:
+      # Pillars in the infield, on the loop's axis (y = 0).
+      - {id: pillar_w, kind: pillar, x: -2.6, y: 0.0, size: [0.30, 0.30, 2.0]}
+      - {id: pillar_c, kind: pillar, x: -0.6, y: 0.0, size: [0.30, 0.30, 2.0]}
+      - {id: pillar_e, kind: pillar, x: 2.9, y: 0.0, size: [0.30, 0.30, 2.0]}
+      # Crates in the corners of the hall.
+      - {id: crate_sw, kind: crate, x: -5.35, y: -2.95, yaw_deg: 0.0, size: [0.60, 0.40, 0.40]}
+      - {id: crate_se, kind: crate, x: 5.30, y: -2.85, yaw_deg: 15.0, size: [0.50, 0.50, 0.45]}
+      - {id: crate_ne, kind: crate, x: 5.35, y: 3.50, yaw_deg: 0.0, size: [0.60, 0.40, 0.40]}
+      - {id: crate_nw, kind: crate, x: -5.25, y: 3.40, yaw_deg: -10.0, size: [0.50, 0.60, 0.50]}
+
+markers:
+  dictionary: DICT_APRILTAG_36h11
+  size_m: 0.20
+  # Landmark positions were within about 2 cm up to 2.0 m for this size in
+  # simulation (design.md of add-course-localization, D4).
+  max_range_m: 2.0
+  # Pairs at least 0.5 m apart, beside the road (never on it), each pair
+  # facing a design viewpoint on the lane before it, so that both are in
+  # view together (course_map.geometry.visible_markers: within 2.0 m, the
+  # black square inside the 640x480 image, at most 60 deg off its normal,
+  # not hidden by a pillar or crate). Numbered along the outer lane.
+  list:
+    # Gate 1 seen from start (1.26 m and 1.39 m), before J1: outside 0.3 m
+    # beyond the outer edge line; inside 0.2 m beyond the inner edge line
+    # (0.3 m puts the black square's far corner outside the image).
+    - {id: 1, x: -0.95, y: -2.70, z: 0.25, facing_deg: 155.8}
+    - {id: 2, x: -0.95, y: -1.40, z: 0.25, facing_deg: -145.8}
+    # East half circle: pairs outside the curve, 0.3 m beyond the edge line;
+    # 5/6 are the pair before J2 for traffic on the outer lane.
+    - {id: 3, x: 4.71, y: -1.55, z: 0.25, facing_deg: -161.0}
+    - {id: 4, x: 5.04, y: -0.92, z: 0.25, facing_deg: -145.9}
+    - {id: 5, x: 3.77, y: 2.38, z: 0.25, facing_deg: -63.9}
+    - {id: 6, x: 3.11, y: 2.63, z: 0.25, facing_deg: -49.0}
+    # Bays: a gate after J2 behind the parallel bays, a gate at the west end
+    # of the perpendicular bays, and a pair behind those bays facing a rover
+    # parked nose in.
+    - {id: 7, x: -1.00, y: 3.05, z: 0.25, facing_deg: -59.9}
+    - {id: 8, x: -1.00, y: 1.40, z: 0.25, facing_deg: 57.3}
+    - {id: 9, x: -2.75, y: 2.75, z: 0.25, facing_deg: -21.3}
+    - {id: 10, x: -2.75, y: 1.40, z: 0.25, facing_deg: 28.3}
+    - {id: 11, x: -1.55, y: 3.55, z: 0.25, facing_deg: -90.0}
+    - {id: 12, x: -2.15, y: 3.55, z: 0.25, facing_deg: -90.0}
+    # West half circle, outside the curve.
+    - {id: 13, x: -4.71, y: 1.55, z: 0.25, facing_deg: 19.0}
+    - {id: 14, x: -5.04, y: 0.92, z: 0.25, facing_deg: 34.1}
+    - {id: 15, x: -4.41, y: -1.91, z: 0.25, facing_deg: 99.0}
+    - {id: 16, x: -3.85, y: -2.34, z: 0.25, facing_deg: 114.0}
+    # Across each T-junction from the cross road, seen from its stop line.
+    - {id: 17, x: 0.50, y: -2.70, z: 0.25, facing_deg: 79.3}
+    - {id: 18, x: 1.30, y: -2.70, z: 0.25, facing_deg: 106.0}
+    - {id: 19, x: 0.70, y: 2.70, z: 0.25, facing_deg: -74.0}
+    - {id: 20, x: 1.50, y: 2.70, z: 0.25, facing_deg: -100.7}
+
+roads:
+  - id: loop
+    start: {x: -2.5, y: -2.0, yaw_deg: 0.0}
+    closed: true
+    pieces:
+      - {kind: straight, length_m: 5.0}
+      - {kind: arc, radius_m: 2.0, angle_deg: 180.0}
+      - {kind: straight, length_m: 5.0}
+      - {kind: arc, radius_m: 2.0, angle_deg: 180.0}
+  - id: cross
+    start: {x: 1.0, y: -2.0, yaw_deg: 90.0}
+    pieces:
+      - {kind: straight, length_m: 4.0}
+
+junctions:
+  # Corner radius r = 0.5 m (style default): junction zones on the straights
+  # x = 0.1 .. 1.9, mouth lines y = -1.1 and +1.1.
+  - {id: J1, through: loop, side: cross, side_end: start}
+  - {id: J2, through: loop, side: cross, side_end: end}
+
+parking:
+  # Outside the top straight (its right side), west of the junction zone
+  # (x < 0.1). Rover outer size 0.303 x 0.174 m (URDF, see geometry.py).
+  # Parallel bays: 0.65 x 0.32 m (0.17 m each end, 0.073 m each side), from
+  # x = 0.05 to -1.25. Perpendicular bays: 0.38 x 0.55 m (0.103 m each side,
+  # 0.123 m each end), from x = -1.25 to -2.39.
+  - {id: P, road: loop, side: right, s: 13.7332, kind: parallel, count: 2, width: 0.65, depth: 0.32}
+  - {id: A, road: loop, side: right, s: 15.0332, kind: perpendicular, count: 3, width: 0.38, depth: 0.55}
+
+places:
+  - {name: start, road: loop, lane: forward, s: 0.2}
+  - {name: park_P1, bay: P1}
+  - {name: park_P2, bay: P2}
+  - {name: park_A1, bay: A1}
+  - {name: park_A2, bay: A2}
+  - {name: park_A3, bay: A3}
+  - {name: goal_cross, road: cross, lane: forward, s: 2.0}
+  - {name: goal_bays, road: loop, lane: forward, s: 15.0}
+  - {name: goal_east, road: loop, lane: backward, s: 8.1416}
+  # Waiting before J2's stop line (0.58 m from base_link to its middle).
+  - {name: stop_J2, road: cross, lane: forward, s: 2.5}
+  # Places of the simulation check (course_sim_check.py), checked with
+  # geometry.visible_markers, 5 cm and 4 deg either way included: no marker
+  # within reach of the camera; only marker 18 (1.13 m); only marker 4 (0.92 m).
+  - {name: check_blind, road: loop, lane: backward, s: 2.5}
+  - {name: check_one_a, road: loop, lane: forward, s: 2.6}
+  - {name: check_one_b, road: loop, lane: forward, s: 6.64}
