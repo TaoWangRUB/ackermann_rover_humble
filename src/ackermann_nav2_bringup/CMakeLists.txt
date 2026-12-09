@@ -7,4 +7,8 @@ install(DIRECTORY launch config behavior_trees
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(PROGRAMS scripts/route_plan_relay.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 ament_package()

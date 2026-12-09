@@ -251,28 +251,46 @@ waypoint_follower:
       waypoint_pause_duration: 200
 
 route_server:
+  # Only started when nav2_bringup.launch.py gets route_graph (a course with
+  # lanes, see robot_bringup course:=...); graph_filepath comes from there.
   ros__parameters:
     base_frame: ackermann/base_link
-    # The graph_filepath does not need to be specified since it going to be set by defaults in launch.
-    # If you'd rather set it in the yaml, remove the default "graph" value in the launch file(s).
-    # file & provide full path to map below. If graph config or launch default is provided, it is used
-    # graph_filepath: $(find-pkg-share nav2_route)/graphs/aws_graph.geojson
-    boundary_radius_to_achieve_node: 1.0
-    radius_to_achieve_node: 2.0
-    smooth_corners: true
-    operations: ["AdjustSpeedLimit", "ReroutingService", "CollisionMonitor"]
-    ReroutingService:
-      plugin: "nav2_route::ReroutingService"
+    global_frame: map
+    # The graph is in the course frame (the lane map's frame): the route moves
+    # with the course placement and the controller transforms the path each cycle.
+    route_frame: course
+    # Nodes are 0.25 m apart along every lane and connector, in driving
+    # direction only, so the route can neither leave a lane against its
+    # direction nor change lanes except at the junction connectors.
+    # Nearest graph node to the rover and to the goal pose, by distance only:
+    # the costmap search (enable_nn_search) would only look for a way around
+    # obstacles, and the painted lanes are not obstacles.
+    enable_nn_search: false
+    # Prune the first and last edge where the rover and the goal lie inside
+    # them, so the path starts just ahead of the rover and ends at the node
+    # nearest to the goal.
+    prune_goal: true
+    min_prune_dist_from_start: 0.10
+    min_prune_dist_from_goal: 0.15
+    max_prune_dist_from_edge: 8.0
+    # Dense path poses every 5 cm; the graph already follows the curves.
+    path_density: 0.05
+    smooth_corners: false
+    operations: ["AdjustSpeedLimit"]
     AdjustSpeedLimit:
       plugin: "nav2_route::AdjustSpeedLimit"
-    CollisionMonitor:
-      plugin: "nav2_route::CollisionMonitor"
-      max_collision_dist: 3.0
-    edge_cost_functions: ["DistanceScorer", "CostmapScorer"]
+    # Shortest way along the lanes; the orientation scorers add a small cost
+    # (radians times weight) to a first or last edge that points away from the
+    # rover's heading or the goal's yaw.
+    edge_cost_functions: ["DistanceScorer", "StartPoseOrientationScorer", "GoalOrientationScorer"]
     DistanceScorer:
       plugin: "nav2_route::DistanceScorer"
-    CostmapScorer:
-      plugin: "nav2_route::CostmapScorer"
+    StartPoseOrientationScorer:
+      plugin: "nav2_route::StartPoseOrientationScorer"
+      orientation_weight: 0.5
+    GoalOrientationScorer:
+      plugin: "nav2_route::GoalOrientationScorer"
+      orientation_weight: 0.5
 
 velocity_smoother:
   ros__parameters:

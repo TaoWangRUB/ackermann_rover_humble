@@ -1,0 +1,63 @@
+<!--
+  Drive along the lanes: the Ackermann rover's navigate_to_pose_forward_only.xml with the
+  route server (nav2_route) in place of the free-space planner. Used only
+  when a course with lanes is loaded (robot_bringup course:=..., which
+  passes route_graph to nav2_bringup.launch.py); the free-space trees stay
+  the default everywhere else.
+  Selected with route_graph set and reversible_drive:=false: a forward-only ESC cannot back up,
+  so the recoveries are clearing the costmaps and waiting.
+
+  A failed FollowPath is not retried on the same path (unlike in the free-space
+  trees): the controller aborted with "Resulting plan has 0 poses in it" when it
+  was retried on a route the rover had left (sim, 2026-12-09). The failure goes
+  to the outer recovery, which clears the costmaps and starts the sequence
+  again, so a new route is computed from where the rover stands.
+
+  The route (ComputeRoute: nearest graph node to the rover, shortest way along
+  the lane graph in driving direction, nearest node to the goal) is computed
+  once per goal (GoalUpdatedController), not once a second like the planner's
+  path. A replan from a pose inside a junction snaps to the nearest node, which
+  can be a crossing connector, and would send the rover to the wrong lane. The
+  route is computed again when the goal changes or when the outer recovery
+  below restarts the tree (the retry then starts from where the rover stands
+  after the recovery). The graph is in the course frame, so the path is in
+  that frame; the controller transforms it each cycle.
+
+  The route ends at the node nearest to the goal pose, not at the pose itself:
+  a goal off the lanes ends the drive on the lane next to it.
+  Error codes of ComputeRoute (nav2_msgs/action/ComputeRoute): 400 unknown,
+  401 TF error (course frame not yet known), 403 no node found, 404 timed
+  out. Those are retried after the recovery; 402 no graph, 405 no route,
+  407 scorer misuse are final.
+  No Spin (an Ackermann rover cannot turn in place, see
+  navigate_to_pose_forward_only.xml).
+-->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="6" name="NavigateRecovery">
+      <PipelineSequence name="NavigateOnLanes">
+        <ControllerSelector selected_controller="{selected_controller}" default_controller="FollowPath" topic_name="controller_selector"/>
+        <GoalUpdatedController>
+          <ComputeRoute use_poses="true" goal="{goal}" path="{path}" route="{route}" error_code_id="{compute_path_error_code}"/>
+        </GoalUpdatedController>
+        <FollowPath path="{path}" controller_id="{selected_controller}" error_code_id="{follow_path_error_code}"/>
+      </PipelineSequence>
+      <Sequence>
+        <Fallback>
+          <WouldAControllerRecoveryHelp error_code="{follow_path_error_code}"/>
+          <AreErrorCodesPresent error_code="{compute_path_error_code}" error_codes_to_check="400;401;403;404"/>
+        </Fallback>
+        <ReactiveFallback name="RecoveryFallback">
+          <GoalUpdated/>
+          <RoundRobin name="RecoveryActions">
+            <Sequence name="ClearingActions">
+              <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
+              <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
+            </Sequence>
+            <Wait wait_duration="5.0"/>
+          </RoundRobin>
+        </ReactiveFallback>
+      </Sequence>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

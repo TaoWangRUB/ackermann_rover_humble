@@ -47,7 +47,7 @@ install(TARGETS ${PROJECT_NAME}_components
   RUNTIME DESTINATION bin)
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS scripts/course_gen scripts/course_sim_check.py
+install(PROGRAMS scripts/course_gen scripts/course_sim_check.py scripts/lane_deviation.py
   DESTINATION lib/${PROJECT_NAME})
 
 # Python module (course file + generator), importable by launch files.
@@ -87,6 +87,12 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_semantic_map test/test_semantic_map.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
     TIMEOUT 120)
+  ament_add_pytest_test(test_route_graph test/test_route_graph.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+    TIMEOUT 120)
+  ament_add_pytest_test(test_lane_deviation test/test_lane_deviation.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+    TIMEOUT 60)
 endif()
 
 ament_package()

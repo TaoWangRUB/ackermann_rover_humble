@@ -379,7 +379,10 @@ def _course_setup(context):
     course_arg = LaunchConfiguration('course').perform(context).strip()
     origin = LaunchConfiguration('sim_odom_origin').perform(context)
     latch = origin == 'start' or (origin == 'auto' and bool(course_arg))
-    actions = [SetLaunchConfiguration('sim_odom_latch_origin', 'true' if latch else 'false')]
+    actions = [SetLaunchConfiguration('sim_odom_latch_origin', 'true' if latch else 'false'),
+               # Empty = no route server, the free-space planner (a course with
+               # lanes sets it below).
+               SetLaunchConfiguration('course_route_graph', '')]
     if not course_arg:
         actions.append(SetLaunchConfiguration('course_marker_params_file', EMPTY_RTABMAP_PARAMS))
         return actions
@@ -409,6 +412,11 @@ def _course_setup(context):
                         LogInfo(msg=f'course: the rover starts at place {name}: Gazebo world '
                                     f'x {sx:.3f} y {sy:.3f} yaw {math.degrees(syaw):.1f} deg')]
     actions.append(SetLaunchConfiguration('course_marker_params_file', files['rtabmap_params']))
+    if 'route_graph' in files:
+        # Nav2 then runs the route server and drives goals along the lanes
+        # (nav2_bringup.launch.py route_graph; the user's nav2_bt_xml still wins).
+        actions.append(SetLaunchConfiguration('course_route_graph', files['route_graph']))
+        actions.append(LogInfo(msg=f'course: Nav2 drives along the lanes, route graph {files["route_graph"]}'))
     actions.append(LogInfo(msg=f'course: {course_path} -> {out_dir} '
                                f'(sim odometry starts at {"zero" if latch else "the world pose"})'))
     if LaunchConfiguration('rtabmap').perform(context) != 'true':
@@ -744,6 +752,7 @@ def generate_launch_description() -> LaunchDescription:
             'params_file': nav2_params_file,
             'bt_xml': nav2_bt_xml,
             'navigate_through_poses_bt': nav2_through_bt,
+            'route_graph': LaunchConfiguration('course_route_graph'),
             'reversible_drive': reversible_drive,
             'use_sim_time': use_sim_time,
         }.items()

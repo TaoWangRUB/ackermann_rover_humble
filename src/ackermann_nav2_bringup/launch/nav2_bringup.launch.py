@@ -127,6 +127,17 @@ ARGUMENTS = [
         ),
     ),
     DeclareLaunchArgument(
+        'route_graph',
+        default_value='',
+        description=(
+            'GeoJSON route graph for the route server (course_map writes '
+            'route_graph.geojson beside the lane map). Empty = no route '
+            'server and the free-space planner. Set = the route server runs '
+            'and, unless bt_xml is given, NavigateToPose uses this package\'s '
+            'navigate_to_pose_on_lanes_* tree: drive along the lanes'
+        ),
+    ),
+    DeclareLaunchArgument(
         'navigate_through_poses_bt',
         default_value='',
         description=(
@@ -165,9 +176,15 @@ def launch_setup(context, *args, **kwargs):
     drive = 'reversible' if is_reversible else 'forward_only'
     bt_dir = os.path.join(
         get_package_share_directory('ackermann_nav2_bringup'), 'behavior_trees')
+    route_graph = LaunchConfiguration('route_graph').perform(context).strip()
+    on_lanes = bool(route_graph)
+    if on_lanes and LaunchConfiguration('use_composition').perform(context).lower() == 'true':
+        raise RuntimeError('route_graph is not supported with use_composition:=true')
     bt_xml = (
         LaunchConfiguration('bt_xml').perform(context)
-        or os.path.join(bt_dir, f'navigate_to_pose_{drive}.xml')
+        or os.path.join(
+            bt_dir,
+            f'navigate_to_pose_on_lanes_{drive}.xml' if on_lanes else f'navigate_to_pose_{drive}.xml')
     )
     navigate_through_poses_bt = (
         LaunchConfiguration('navigate_through_poses_bt').perform(context)
@@ -183,7 +200,7 @@ def launch_setup(context, *args, **kwargs):
 
     # Minimal set for CPU-constrained platforms (Xavier NX = 6 cores).
     # Removed: smoother_server (SmacPlannerHybrid has built-in smoothing),
-    #          route_server (graph-based routing unused),
+    #          route_server (only with route_graph: a course with lanes),
     #          waypoint_follower (single-goal navigation only),
     #          docking_server (no dock configured).
     lifecycle_nodes = [
@@ -194,6 +211,8 @@ def launch_setup(context, *args, **kwargs):
         'collision_monitor',
         'bt_navigator',
     ]
+    if on_lanes:
+        lifecycle_nodes.append('route_server')
 
     # Map fully qualified names to relative ones so the node's namespace can be
     # prepended. Also remap odom to the EKF output /odometry/filtered to match
@@ -262,6 +281,33 @@ def launch_setup(context, *args, **kwargs):
     stdout_linebuf_envvar = SetEnvironmentVariable(
         'RCUTILS_LOGGING_BUFFERED_STREAM', '1'
     )
+
+    # Drive along the lanes: the route server and the relay that keeps its
+    # route visible to the Control Center (scripts/route_plan_relay.py).
+    route_nodes = []
+    if on_lanes:
+        route_nodes = [
+            Node(
+                package='nav2_route',
+                executable='route_server',
+                name='route_server',
+                output='screen',
+                respawn=use_respawn,
+                respawn_delay=2.0,
+                parameters=[configured_params, {'graph_filepath': route_graph}],
+                arguments=['--ros-args', '--log-level', log_level],
+                # The route server publishes its path once per request on 'plan'
+                # like the planner server; the relay republishes it there.
+                remappings=remappings + [('plan', 'route_plan')],
+            ),
+            Node(
+                package='ackermann_nav2_bringup',
+                executable='route_plan_relay.py',
+                name='route_plan_relay',
+                output='screen',
+                parameters=[{'use_sim_time': use_sim_time}],
+            ),
+        ]
 
     load_nodes = GroupAction(
         condition=IfCondition(PythonExpression(['not ', use_composition])),
@@ -344,7 +390,7 @@ def launch_setup(context, *args, **kwargs):
                 arguments=['--ros-args', '--log-level', log_level],
                 parameters=[{'autostart': autostart}, {'node_names': lifecycle_nodes}],
             ),
-        ],
+        ] + route_nodes,
     )
 
     load_composable_nodes = GroupAction(
@@ -432,6 +478,7 @@ def launch_setup(context, *args, **kwargs):
     )
     log_drive = LogInfo(msg=(
         f'Nav2 drive: {drive_note}; trees {bt_xml}, {navigate_through_poses_bt}'
+        + (f'; route server on {route_graph}' if on_lanes else '')
     ))
 
     return [stdout_linebuf_envvar, log_drive, ackermann_group]

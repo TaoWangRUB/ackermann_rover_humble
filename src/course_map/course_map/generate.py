@@ -211,7 +211,8 @@ def generate(course_path: str, out_dir: str, base_world: Optional[str] = None,
              preview: Optional[bool] = None) -> Dict[str, str]:
     """Write the generated files to out_dir; returns {kind: path}.
 
-    kinds: rtabmap_params, localizer_params; with roads (format 2) lane_map;
+    kinds: rtabmap_params, localizer_params; with roads (format 2) lane_map
+    and route_graph;
     with base_world, world: for a course with a hall (sim.hall) the base
     world's shell plus the generated hall and the markers (with floor_texture
     and the other meshes and textures beside it), else the base world plus
@@ -234,8 +235,14 @@ def generate(course_path: str, out_dir: str, base_world: Optional[str] = None,
         f.write(ros_params_yaml('/**', localizer_params(course, layout), header))
     if layout is not None:
         out['lane_map'] = os.path.join(out_dir, 'lane_map.json')
+        lanes = geometry.lane_map(layout)
         with open(out['lane_map'], 'w', encoding='utf-8') as f:
-            f.write(geometry.dumps(geometry.lane_map(layout)))
+            f.write(geometry.dumps(lanes))
+        # The graph for Nav2's route server: drive along the lanes (route_graph).
+        from . import route_graph
+        out['route_graph'] = os.path.join(out_dir, 'route_graph.geojson')
+        with open(out['route_graph'], 'w', encoding='utf-8') as f:
+            f.write(route_graph.dumps(route_graph.route_graph(lanes)))
     floor = None
     if base_world:
         with open(base_world, 'r', encoding='utf-8') as f:
