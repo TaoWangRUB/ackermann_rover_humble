@@ -39,9 +39,10 @@ Rules the engine applies to every row:
 - A symptom has to be seen without a gap for its whole time. Anything unknown
   (no feed line, stale health, a missing field) is not a symptom.
 
-Python 3.8, standard library only (the Xavier's host Python).
+Python 3.6 or later, standard library only: the host's own Python, which is
+3.8 on the Xavier and 3.6 on a Jetson with L4T 32 (Ubuntu 18.04). So no
+`from __future__ import annotations` and nothing the library got after 3.6.
 """
-from __future__ import annotations
 
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
@@ -728,7 +729,8 @@ class Policy(object):
             if short.startswith('rover-'):
                 short = short[len('rover-'):]
             # rover_monitor accepts only [a-z0-9_], at most 32, as a part id.
-            part = ''.join(c if c.isascii() and (c.islower() or c.isdigit()) else '_'
+            # (ord(c) < 128, not c.isascii(): that is Python 3.7.)
+            part = ''.join(c if ord(c) < 128 and (c.islower() or c.isdigit()) else '_'
                            for c in short.lower())[:32]
             spec = Unit(name, part or 'unit', short, 60.0)
         return spec

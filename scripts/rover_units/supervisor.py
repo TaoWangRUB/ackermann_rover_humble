@@ -39,9 +39,10 @@ Files in /dev/shm/rover_units (shared with the container, gone at a reboot):
 Why root, and how the feed still runs as the stack's user: see
 scripts/systemd/units/rover-supervisor.service.in.
 
-Python 3.8, standard library only (the Xavier's host Python).
+Python 3.6 or later, standard library only: the host's own Python, which is
+3.8 on the Xavier and 3.6 on a Jetson with L4T 32 (Ubuntu 18.04). So no
+`from __future__ import annotations` and nothing the library got after 3.6.
 """
-from __future__ import annotations
 
 import sys
 

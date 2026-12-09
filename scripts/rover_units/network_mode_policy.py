@@ -97,9 +97,10 @@ what D6 leaves open, always on the side of a rover that can be reached:
   or more than 60 s in the future, is stale or bogus and not carried out
   (failed).
 
-Python 3.8, standard library only (the Xavier's host Python).
+Python 3.6 or later, standard library only: the host's own Python, which is
+3.8 on the Xavier and 3.6 on a Jetson with L4T 32 (Ubuntu 18.04). So no
+`from __future__ import annotations` and nothing the library got after 3.6.
 """
-from __future__ import annotations
 
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 

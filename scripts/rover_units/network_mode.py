@@ -45,9 +45,10 @@ restarts NetworkManager or the driver: that stays rover-wifi-watchdog's job.
 
 Why root: scripts/systemd/rover-network.service.in.
 
-Python 3.8, standard library only (the Xavier's host Python).
+Python 3.6 or later, standard library only: the host's own Python, which is
+3.8 on the Xavier and 3.6 on a Jetson with L4T 32 (Ubuntu 18.04). So no
+`from __future__ import annotations` and nothing the library got after 3.6.
 """
-from __future__ import annotations
 
 import sys
 

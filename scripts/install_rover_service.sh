@@ -78,10 +78,22 @@ as_user() { if [[ "${EUID}" -eq 0 ]]; then sudo -u "${SERVICE_USER}" -H "$@"; el
 unit_names() { local f; for f in "${UNITS_DIR}"/*.in; do basename "${f%.in}"; done; }
 component_services() { unit_names | grep '\.service$'; }
 
+# systemd before 244 (Ubuntu 18.04 has 237, a Jetson on L4T 32) refuses to
+# load a Type=oneshot unit that sets Restart=: "Service has Restart= setting
+# other than no, which isn't allowed for Type=oneshot services". Every unit
+# that needs it then fails with it. On such a system the retry settings are
+# left out of oneshot units: the unit then fails once instead of retrying.
+SYSTEMD_VERSION="$(systemctl --version 2>/dev/null | awk 'NR == 1 { print $2 }')"
+[[ "${SYSTEMD_VERSION}" =~ ^[0-9]+$ ]] || SYSTEMD_VERSION=999
+
 render() {  # render TEMPLATE DEST
     local tmp
     tmp="$(mktemp)"
     sed -e "s|@USER@|${SERVICE_USER}|g" -e "s|@GROUP@|${SERVICE_GROUP}|g" -e "s|@REPO@|${REPO_DIR}|g" "$1" > "${tmp}"
+    if (( SYSTEMD_VERSION < 244 )) && grep -q '^Type=oneshot' "${tmp}" && grep -q '^Restart=' "${tmp}"; then
+        sed -i -e '/^Restart=/d' -e '/^RestartSec=/d' "${tmp}"
+        echo "  $(basename "$2"): no Restart= (systemd ${SYSTEMD_VERSION} does not allow it for a oneshot unit)"
+    fi
     as_root install -m 644 "${tmp}" "$2"
     rm -f "${tmp}"
 }
