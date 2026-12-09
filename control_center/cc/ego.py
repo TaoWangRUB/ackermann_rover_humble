@@ -18,12 +18,21 @@ The costmap's cells stay as the rover sent them: zlib-compressed, one class
 per cell, here as base64 (a third larger than the bytes, still about 1-3 KB
 for the 25,600 cells of the local costmap). The page inflates them with
 DecompressionStream("deflate").
+
+The semantic map (EgoSemanticMap, rover/health/ego_semantic_map) is what the
+rover was given about the place it drives in: a course's painted lines, lane
+centres, parking bays, markers and named places, as outlines in the map's own
+frame. The rover sends it when it arrives or changes and again every few
+seconds; each motion state carries base_link's pose in that frame and the id
+of the map the rover holds, so the page places the map under the rover.
 """
 import base64
+import math
 from typing import Any
 
 EGO_TOPIC = "rover/health/ego"
 EGO_COSTMAP_TOPIC = "rover/health/ego_costmap"
+EGO_SEMANTIC_MAP_TOPIC = "rover/health/ego_semantic_map"
 
 
 def _metres(value: float) -> float:
@@ -126,6 +135,18 @@ def ego_to_dict(ego: Any) -> dict:
             "y": _metres(ego.odom_pose_y),
             "yaw": _metres(ego.odom_pose_yaw),
         },
+        # base_link in the semantic map's frame, and the id of the map the
+        # rover holds: frame "" and id 0 while it holds none (also every rover
+        # software before the semantic map). Invalid while the rover cannot
+        # place the map's frame yet (on a course: too few markers seen).
+        "semanticMapPose": {
+            "valid": ego.semantic_map_pose_valid,
+            "frame": ego.semantic_map_frame,
+            "id": ego.semantic_map_id,
+            "x": _metres(ego.semantic_map_x),
+            "y": _metres(ego.semantic_map_y),
+            "yaw": _metres(ego.semantic_map_yaw),
+        },
     }
 
 
@@ -147,4 +168,38 @@ def costmap_to_dict(costmap: Any) -> dict:
         "ageMs": costmap.age_ms,
         "encoding": costmap.encoding,
         "cells": base64.b64encode(costmap.cells).decode("ascii"),
+    }
+
+
+def _semantic_shape(shape: Any) -> dict | None:
+    """One outline as the page draws it; None for one it cannot draw.
+
+    An odd number of coordinates or fewer than two points is not an outline.
+    A coordinate that is not a number (NaN, infinity) would make the whole
+    message invalid JSON for the browser, so that shape is left out too.
+    """
+    xy = list(shape.xy)
+    if len(xy) % 2 or len(xy) < 4 or not all(math.isfinite(v) for v in xy):
+        return None
+    width = float(shape.width)
+    return {
+        "kind": shape.kind,
+        "label": shape.label,
+        "colour": f"#{shape.rgb & 0xFFFFFF:06x}",
+        "width": _metres(width) if math.isfinite(width) and width > 0 else 0.0,
+        "points": [[_metres(xy[i]), _metres(xy[i + 1])] for i in range(0, len(xy), 2)],
+    }
+
+
+def semantic_map_to_dict(semantic_map: Any) -> dict:
+    """An EgoSemanticMap protobuf as the JSON the page receives on
+    /ws/ego_semantic_map. Shapes the page cannot draw are dropped, the rest
+    of the map is kept."""
+    shapes = (_semantic_shape(shape) for shape in semantic_map.shapes)
+    return {
+        "id": semantic_map.id,
+        "timestamp": semantic_map.timestamp,
+        "sourceTopic": semantic_map.source_topic,
+        "frameId": semantic_map.frame_id,
+        "shapes": [shape for shape in shapes if shape is not None],
     }

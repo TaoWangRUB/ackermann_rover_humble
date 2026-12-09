@@ -77,6 +77,14 @@ EgoProbe::EgoProbe(const rclcpp::NodeOptions & options)
   costmap_max_age_s_ = this->declare_parameter("ego.costmap_max_age_s", 5.0);
   costmap_downsample_ = static_cast<uint32_t>(std::clamp<int64_t>(
     this->declare_parameter("ego.costmap_downsample", 1), 1, 16));
+  semantic_map_topic_ =
+    this->declare_parameter("ego.semantic_map_topic", std::string("/semantic_map/markers"));
+  semantic_map_period_s_ = this->declare_parameter("ego.semantic_map_period_s", 10.0);
+  if (!std::isfinite(semantic_map_period_s_) || semantic_map_period_s_ < 0.0) {
+    semantic_map_period_s_ = 0.0;
+  }
+  semantic_map_max_points_ = static_cast<std::size_t>(std::max<int64_t>(2,
+    this->declare_parameter("ego.semantic_map_max_points", 4000)));
 
   const double safe_rate = (std::isfinite(rate_hz) && rate_hz > 0.0) ? rate_hz : 5.0;
   const double safe_idle = (std::isfinite(idle_rate_hz) && idle_rate_hz > 0.0) ?
@@ -135,6 +143,16 @@ EgoProbe::EgoProbe(const rclcpp::NodeOptions & options)
       "/monitor/ego_costmap", rclcpp::QoS(1));
   }
 
+  if (!semantic_map_topic_.empty()) {
+    // The map source publishes once, reliable and transient local: the map
+    // arrives whenever the probe starts.
+    semantic_map_sub_ = this->create_subscription<visualization_msgs::msg::MarkerArray>(
+      semantic_map_topic_, rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
+      std::bind(&EgoProbe::on_semantic_markers, this, std::placeholders::_1), sub_opts);
+    semantic_map_pub_ = this->create_publisher<rover_monitor::msg::EgoSemanticMap>(
+      "/monitor/ego_semantic_map", rclcpp::QoS(1));
+  }
+
   pub_ = this->create_publisher<rover_monitor::msg::EgoState>("/monitor/ego", rclcpp::QoS(1));
 
   timer_ = this->create_wall_timer(
@@ -157,6 +175,14 @@ EgoProbe::EgoProbe(const rclcpp::NodeOptions & options)
       costmap_downsample_, costmap_downsample_);
   } else {
     RCLCPP_INFO(this->get_logger(), "EgoProbe costmap: off (ego.costmap_topic is empty)");
+  }
+  if (semantic_map_pub_) {
+    RCLCPP_INFO(this->get_logger(),
+      "EgoProbe semantic map: %s, sent when it changes and every %.1f s, at most %zu points",
+      semantic_map_topic_.c_str(), semantic_map_period_s_, semantic_map_max_points_);
+  } else {
+    RCLCPP_INFO(this->get_logger(),
+      "EgoProbe semantic map: off (ego.semantic_map_topic is empty)");
   }
 }
 
@@ -351,6 +377,87 @@ void EgoProbe::maybe_publish_costmap(bool active, Clock::time_point now)
   costmap_sent_at_ = now;
 }
 
+void EgoProbe::on_semantic_markers(visualization_msgs::msg::MarkerArray::ConstSharedPtr msg)
+{
+  auto result = ego::semantic_map_from_markers(*msg, semantic_map_max_points_);
+  const auto & ignored = result.ignored;
+  auto warn_once = [this](bool & warned, std::size_t count, const char * rule,
+      const std::string & example) {
+      if (count == 0 || warned) {
+        return;
+      }
+      warned = true;
+      RCLCPP_WARN(this->get_logger(),
+        "%s: %zu marker(s) left out of the semantic map: %s (first: %s). "
+        "This warning is not repeated.", semantic_map_topic_.c_str(), count, rule,
+        example.c_str());
+    };
+  warn_once(semantic_warned_type_, ignored.other_type, "not a LINE_STRIP with action ADD",
+    ignored.other_type_example);
+  warn_once(semantic_warned_pose_, ignored.not_identity, "pose is not the identity",
+    ignored.not_identity_example);
+  warn_once(semantic_warned_frame_, ignored.other_frame,
+    "in no frame or another frame than the first marker's", ignored.other_frame_example);
+  warn_once(semantic_warned_points_, ignored.bad_points,
+    "fewer than 2 points or a point that is not a number", ignored.bad_points_example);
+  if (result.too_many_points) {
+    RCLCPP_WARN(this->get_logger(),
+      "%s: semantic map of %zu points refused, more than ego.semantic_map_max_points (%zu): "
+      "the rover holds no semantic map", semantic_map_topic_.c_str(), result.points,
+      semantic_map_max_points_);
+  }
+
+  if (result.map.id == semantic_map_.id) {
+    return;  // the same map again: it goes out at the period
+  }
+  semantic_map_ = std::move(result.map);
+  if (semantic_map_.id == 0) {
+    RCLCPP_INFO(this->get_logger(), "Semantic map from %s: none", semantic_map_topic_.c_str());
+    semantic_map_due_ = false;
+    return;
+  }
+  RCLCPP_INFO(this->get_logger(),
+    "Semantic map %08x from %s: %zu outlines, %zu points in '%s'", semantic_map_.id,
+    semantic_map_topic_.c_str(), semantic_map_.shapes.size(), semantic_map_.points,
+    semantic_map_.frame_id.c_str());
+  semantic_map_due_ = true;
+  maybe_publish_semantic_map(Clock::now());
+}
+
+void EgoProbe::maybe_publish_semantic_map(Clock::time_point now)
+{
+  if (!semantic_map_pub_ || semantic_map_.id == 0) {
+    return;
+  }
+  if (!semantic_map_due_) {
+    // Half a tick early, so a period that is a whole number of ticks is kept.
+    if (semantic_map_period_s_ <= 0.0 ||
+      now - semantic_map_sent_at_ <
+      std::chrono::duration<double>(semantic_map_period_s_ - 0.5 * tick_s_))
+    {
+      return;
+    }
+  }
+  rover_monitor::msg::EgoSemanticMap out;
+  out.id = semantic_map_.id;
+  out.timestamp = this->now().nanoseconds() / 1000000;
+  out.source_topic = semantic_map_topic_;
+  out.frame_id = semantic_map_.frame_id;
+  out.shapes.reserve(semantic_map_.shapes.size());
+  for (const auto & shape : semantic_map_.shapes) {
+    rover_monitor::msg::EgoSemanticShape s;
+    s.kind = shape.kind;
+    s.label = shape.label;
+    s.rgb = shape.rgb;
+    s.width = shape.width;
+    s.xy = shape.xy;
+    out.shapes.push_back(std::move(s));
+  }
+  semantic_map_pub_->publish(out);
+  semantic_map_due_ = false;
+  semantic_map_sent_at_ = now;
+}
+
 bool EgoProbe::path_recent(const StoredPath & path, double max_age_s, Clock::time_point now) const
 {
   return path.received && !path.points.empty() &&
@@ -410,6 +517,8 @@ void EgoProbe::on_timer()
 {
   const auto now = Clock::now();
   ++tick_;
+  // The semantic map goes out at its own period, idle or not.
+  maybe_publish_semantic_map(now);
 
   const int32_t cmd_age = age_ms(cmd_received_, cmd_at_, now);
   const bool cmd_valid = cmd_received_ && cmd_age <= cmd_timeout_s_ * 1000.0;
@@ -484,6 +593,18 @@ void EgoProbe::on_timer()
         state.costmap_y = static_cast<float>(costmap_from_base->getOrigin().y());
         state.costmap_yaw = static_cast<float>(yaw_of(costmap_from_base->getRotation()));
       }
+    }
+  }
+  // Frame and id while a map is held, also when its frame cannot be placed
+  // yet (on a course: until enough markers were seen).
+  state.semantic_map_frame = semantic_map_.frame_id;
+  state.semantic_map_id = semantic_map_.id;
+  if (semantic_map_.id != 0) {
+    if (const auto semantic_from_base = lookup(semantic_map_.frame_id, base_frame_)) {
+      state.semantic_map_pose_valid = true;
+      state.semantic_map_x = static_cast<float>(semantic_from_base->getOrigin().x());
+      state.semantic_map_y = static_cast<float>(semantic_from_base->getOrigin().y());
+      state.semantic_map_yaw = static_cast<float>(yaw_of(semantic_from_base->getRotation()));
     }
   }
   pub_->publish(state);

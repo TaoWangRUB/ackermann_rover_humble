@@ -28,6 +28,15 @@
 // the transform turns it by the rover's heading in that frame. A frame is
 // offered while the rover reports its pose in it. The driven trail is kept
 // in odom, which is continuous, and re-projected like the rest.
+//
+// Under everything lies the course map (/ws/ego_semantic_map) when the rover
+// was given one: painted lines, lane centres, parking bays, markers and named
+// places, in the map's own frame ("course"). Each motion state carries
+// base_link's pose in that frame and the id of the map the rover holds, so
+// the map is placed like the costmap and drawn only while its id is the one
+// the rover reports. A fourth view keeps that frame's axes put; it is drawn
+// even while the rover's position on the course is unknown, then without the
+// rover.
 
 // The view's reach ahead of the rover, chosen with the zoom buttons.
 export const EGO_RANGES_M = [1, 2, 4, 8, 16];
@@ -146,10 +155,11 @@ const ageText = (ms) => {
 
 // ── Screen ───────────────────────────────────────────────────────────
 
-// How the plot is oriented: 'rover' is base_link with forward up; 'odom' and
-// 'map' keep that frame's axes put (x right, y up) while the view follows the
-// rover's position, so the rover turns in the middle.
-export const EGO_VIEWS = ['rover', 'odom', 'map'];
+// How the plot is oriented: 'rover' is base_link with forward up; 'odom',
+// 'map' and 'course' (the course map's own frame) keep that frame's axes put
+// (x right, y up) while the view follows the rover's position, so the rover
+// turns in the middle.
+export const EGO_VIEWS = ['rover', 'odom', 'map', 'course'];
 export const DEFAULT_VIEW = 'rover';
 // The rotation that draws base_link forward up (see makeTransform).
 export const ROVER_VIEW_ROTATION = Math.PI / 2;
@@ -394,9 +404,11 @@ export function markerLabel(marker, transform, text) {
   return { text, x, y, anchor };
 }
 
-export function roverMarkerLabel(marker, transform) {
+// `from`: what the view is held at (the frame's origin, or the middle of the
+// course in the course view).
+export function roverMarkerLabel(marker, transform, from = 'origin') {
   if (!marker) return null;
-  return markerLabel(marker, transform, `rover ${marker.distanceM.toFixed(1)} m from origin`);
+  return markerLabel(marker, transform, `rover ${marker.distanceM.toFixed(1)} m from ${from}`);
 }
 
 export function goalLabel(marker, transform) {
@@ -639,6 +651,336 @@ export function costmapLayer(ego, costmap) {
   };
 }
 
+// ── The course map ───────────────────────────────────────────────────
+// What the rover was given about the place it drives in (EgoSemanticMap,
+// cc/ego.py describes the JSON): outlines in the map's own fixed frame, each
+// of one kind. The rover resends the same map every few seconds; its id is a
+// checksum of the content, and each motion state names the id of the map the
+// rover holds, so a map the rover no longer holds is never drawn.
+//
+// The outlines are written once per map as SVG paths in the map's metres and
+// placed through one matrix per motion state, like the costmap's cells.
+// Widths are therefore in metres too: painted lines keep their true width,
+// with a floor in pixels so they stay visible when zoomed out.
+
+// Below this scale (pixels per metre) the course's names are left out: at the
+// 8 m zoom of a laptop plot they still fit, at 16 m they would only pile up.
+export const COURSE_LABEL_MIN_SCALE = 25;
+// The thinnest a painted line and a stop line are drawn on screen.
+export const PAINT_MIN_PX = 1.5;
+export const STOP_LINE_MIN_PX = 3;
+// A marker's plate: a thick segment at least this long on screen.
+export const MARKER_WIDTH_PX = 4;
+export const MARKER_MIN_LENGTH_PX = 9;
+// A named place: a dot and a tick along its heading.
+export const PLACE_DOT_PX = 3.5;
+export const PLACE_TICK_PX = 13;
+
+// The kinds the page knows, bottom to top as drawn; any other kind is drawn
+// as a thin neutral line above them.
+export const COURSE_KINDS = [
+  'floor', 'bay', 'obstacle', 'junction_path', 'lane_centre', 'line', 'stop_line', 'marker', 'place',
+];
+
+const KIND_ORDER = Object.fromEntries(COURSE_KINDS.map((kind, index) => [kind, index]));
+const AREA_KINDS = new Set(['floor', 'bay', 'obstacle']);
+const PAINT_KINDS = new Set(['line', 'stop_line']);
+
+// The map from /ws/ego_semantic_map, or null for anything else (the server
+// answers {} before the rover sent one).
+export function semanticMapOf(message) {
+  if (!message || !Number.isInteger(message.id) || message.id <= 0 || !Array.isArray(message.shapes)) return null;
+  return message;
+}
+
+const isPoint = (point) => Array.isArray(point) && isNum(point[0]) && isNum(point[1]);
+const fmt = (value) => String(Math.round(value * 1000) / 1000);
+
+// Whether an outline is closed (an area): its last point repeats its first.
+export function isClosed(points) {
+  if (!Array.isArray(points) || points.length < 4) return false;
+  const first = points[0];
+  const end = points[points.length - 1];
+  return first[0] === end[0] && first[1] === end[1];
+}
+
+// SVG path data for an outline in the map's metres: a closed one ends with Z
+// instead of repeating its first point.
+export function outlinePath(points, closed = isClosed(points)) {
+  const used = closed ? points.slice(0, -1) : points;
+  const parts = used.map(([x, y], index) => `${index ? 'L' : 'M'}${fmt(x)} ${fmt(y)}`);
+  return closed ? `${parts.join('')}Z` : parts.join('');
+}
+
+function boundsOf(points) {
+  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+  for (const [x, y] of points) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+// The middle of an outline: the mean of its corners (without the repeated
+// one), enough to hang a name on a bay or a pillar.
+function middleOf(points, closed) {
+  const used = closed ? points.slice(0, -1) : points;
+  const sum = used.reduce((acc, [x, y]) => [acc[0] + x, acc[1] + y], [0, 0]);
+  return { x: sum[0] / used.length, y: sum[1] / used.length };
+}
+
+// Everything about a map that does not depend on where the rover is: its
+// outlines in drawing order, as paths, with their middles; how many of each
+// kind; its extent; and the point a held course view centres on (the middle
+// of the floor, else of everything). Done once per map.
+export function prepareCourse(map) {
+  if (!semanticMapOf(map)) return null;
+  const shapes = [];
+  map.shapes.forEach((shape, index) => {
+    const points = Array.isArray(shape?.points) ? shape.points.filter(isPoint) : [];
+    if (points.length < 2 || points.length !== shape.points.length) return;
+    const kind = typeof shape.kind === 'string' ? shape.kind : '';
+    const closed = isClosed(points);
+    shapes.push({
+      key: `${index}`,
+      kind,
+      known: kind in KIND_ORDER,
+      label: typeof shape.label === 'string' ? shape.label : '',
+      colour: /^#[0-9a-fA-F]{6}$/.test(shape.colour) ? shape.colour : null,
+      width: isNum(shape.width) && shape.width > 0 ? shape.width : 0,
+      points,
+      closed,
+      d: outlinePath(points, closed),
+      middle: middleOf(points, closed),
+      order: kind in KIND_ORDER ? KIND_ORDER[kind] : COURSE_KINDS.length,
+    });
+  });
+  // Bottom to top; the map's own order within a kind.
+  shapes.sort((a, b) => a.order - b.order);
+  const counts = {};
+  for (const shape of shapes) counts[shape.kind] = (counts[shape.kind] || 0) + 1;
+  const all = shapes.flatMap((shape) => shape.points);
+  const floors = shapes.filter((shape) => shape.kind === 'floor').flatMap((shape) => shape.points);
+  const extent = all.length ? boundsOf(all) : null;
+  const held = floors.length ? boundsOf(floors) : extent;
+  return {
+    id: map.id,
+    frame: map.frameId || '',
+    shapes,
+    counts,
+    extent,
+    centre: held ? { x: (held.minX + held.maxX) / 2, y: (held.minY + held.maxY) / 2 } : { x: 0, y: 0 },
+    name: shapes.find((shape) => shape.kind === 'floor' && shape.label)?.label || '',
+  };
+}
+
+// The course map in words for the readouts: its name and what it holds.
+export function courseSummary(prepared) {
+  if (!prepared) return '';
+  const count = (...kinds) => kinds.reduce((sum, kind) => sum + (prepared.counts[kind] || 0), 0);
+  const parts = [];
+  const add = (n, one, many) => { if (n) parts.push(`${n} ${n === 1 ? one : many}`); };
+  add(count('line', 'stop_line'), 'painted line', 'painted lines');
+  add(count('lane_centre'), 'lane', 'lanes');
+  add(count('bay'), 'parking bay', 'parking bays');
+  add(count('marker'), 'marker', 'markers');
+  add(count('place'), 'named place', 'named places');
+  const what = parts.length ? parts.join(', ') : 'nothing to draw';
+  return prepared.name ? `${prepared.name}: ${what}` : what;
+}
+
+// The card's course map layer from the motion state and the prepared map
+// (prepareCourse; null before one arrived): whether the rover holds a map
+// (offered: then the switch and the course view are offered), whether the
+// page holds the same map (ready), and whether the rover is placed on it.
+export function courseLayer(ego, prepared) {
+  const pose = ego?.semanticMapPose || {};
+  const frame = courseFrameOf(ego);
+  const off = (status, legend, text, extra = {}) => ({
+    status, offered: !!frame, ready: false, placed: false, legend, text, frame, ...extra,
+  });
+  if (!frame) return off('none', null, 'none: the rover holds no course map');
+  if (!prepared || prepared.id !== pose.id) {
+    return off('waiting', 'waiting', 'waiting for the course map from the rover');
+  }
+  if (prepared.frame !== frame) {
+    return off('not_placed', 'not shown', `not shown: the map is in ${prepared.frame || 'an unnamed frame'}, the rover is placed in ${frame}`);
+  }
+  const summary = courseSummary(prepared);
+  if (!pose.valid) {
+    return {
+      status: 'not_placed', offered: true, ready: true, placed: false, legend: 'position not known yet',
+      text: `${summary} · position on it not known yet`, frame, prepared, pose: null,
+    };
+  }
+  return {
+    status: 'ok', offered: true, ready: true, placed: true, legend: null,
+    text: summary, frame, prepared, pose: { frame, x: pose.x, y: pose.y, yaw: pose.yaw },
+  };
+}
+
+// The pose the map is drawn with in this view (base_link in the map's frame),
+// or null when it is not drawn: it needs the rover's position on the course,
+// except in the course view, which shows the map in its own frame without it.
+export function coursePoseFor(layer, resolved) {
+  if (!layer?.ready) return null;
+  if (layer.placed) return layer.pose;
+  if (resolved?.mode === 'course' && resolved.roverPlaced === false && resolved.frame === layer.frame) {
+    return resolved.pose;
+  }
+  return null;
+}
+
+// Screen <- the frame `pose` (base_link's pose in it) is given in, as an SVG
+// matrix(a b c d e f): a point in that frame -> base_link -> screen. The
+// costmap's matrix is the same with the costmap's origin and cell size.
+export function frameMatrix(pose, transform) {
+  const origin = frameToBase(pose, 0, 0);
+  const theta = transform.rotation - pose.yaw;
+  const k = transform.scale;
+  const [e, f] = transform.toScreen(origin.x, origin.y);
+  return [k * Math.cos(theta), -k * Math.sin(theta), -k * Math.sin(theta), -k * Math.cos(theta), e, f];
+}
+
+// How one outline is drawn at `scale` pixels per metre. Widths and dashes
+// are in the map's metres (the matrix scales them); colour is the paint's for
+// painted lines, the page's own (by class) for the rest.
+//   className  the class (styles.css) that sets the look
+//   stroke     the paint colour, or null for the class's colour
+//   width      stroke width in metres; dash: stroke-dasharray in metres or null
+//   fill       whether the outline is filled (a closed area)
+//   casing     painted lines get a thin dark edge so white paint shows on a light floor
+export function courseStyle(shape, scale) {
+  const px = 1 / scale;
+  const style = (className, width, extra = {}) => ({
+    className, stroke: null, width, dash: null, fill: false, casing: false, ...extra,
+  });
+  switch (shape.kind) {
+    case 'line':
+      return style('ego-course-paint', Math.max(shape.width || 0, PAINT_MIN_PX * px), {
+        stroke: shape.colour, casing: true,
+      });
+    case 'stop_line':
+      return style('ego-course-paint ego-course-stop', Math.max(shape.width || 0, STOP_LINE_MIN_PX * px), {
+        stroke: shape.colour, casing: true,
+      });
+    case 'lane_centre':
+      return style('ego-course-lane', 1.6 * px, { dash: `${fmtPx(0.1 * px)} ${fmtPx(5 * px)}` });
+    case 'junction_path':
+      return style('ego-course-junction', 1.4 * px, { dash: `${fmtPx(0.1 * px)} ${fmtPx(5 * px)}` });
+    case 'bay':
+      return style('ego-course-bay', 1 * px, { fill: shape.closed, dash: `${fmtPx(4 * px)} ${fmtPx(3 * px)}` });
+    case 'floor':
+      return style('ego-course-floor', 1.5 * px, { fill: shape.closed });
+    case 'obstacle':
+      return style('ego-course-obstacle', 1 * px, { fill: shape.closed });
+    case 'marker':
+      return style('ego-course-marker', MARKER_WIDTH_PX * px);
+    case 'place':
+      return style('ego-course-place', 1.6 * px);
+    default:
+      return style('ego-course-other', 1 * px);
+  }
+}
+
+// Short decimals for dash lengths in metres (a pixel at 16 m is 17 mm).
+function fmtPx(value) {
+  return value.toPrecision(3);
+}
+
+// A marker's plate as drawn: its two edges, pushed apart to at least
+// MARKER_MIN_LENGTH_PX on screen.
+function markerSegment(shape, scale) {
+  const [[x0, y0], [x1, y1]] = [shape.points[0], shape.points[shape.points.length - 1]];
+  const length = Math.hypot(x1 - x0, y1 - y0);
+  const wanted = MARKER_MIN_LENGTH_PX / scale;
+  if (length >= wanted || length === 0) return `M${fmt(x0)} ${fmt(y0)}L${fmt(x1)} ${fmt(y1)}`;
+  const grow = (wanted - length) / 2 / length;
+  const dx = (x1 - x0) * grow;
+  const dy = (y1 - y0) * grow;
+  return `M${(x0 - dx).toFixed(4)} ${(y0 - dy).toFixed(4)}L${(x1 + dx).toFixed(4)} ${(y1 + dy).toFixed(4)}`;
+}
+
+// A place as drawn: a dot at its position and a tick along its heading (to
+// its second point), at least PLACE_TICK_PX long on screen.
+function placeTick(shape, scale) {
+  const [x0, y0] = shape.points[0];
+  const [x1, y1] = shape.points[1];
+  const length = Math.hypot(x1 - x0, y1 - y0);
+  const reach = Math.max(length, PLACE_TICK_PX / scale);
+  const ux = length > 0 ? (x1 - x0) / length : 1;
+  const uy = length > 0 ? (y1 - y0) / length : 0;
+  return {
+    circle: { cx: x0, cy: y0, r: PLACE_DOT_PX / scale },
+    d: `M${fmt(x0)} ${fmt(y0)}L${(x0 + ux * reach).toFixed(4)} ${(y0 + uy * reach).toFixed(4)}`,
+  };
+}
+
+// Where a name goes on screen for an outline: beside a marker or a place,
+// in the middle of a bay or a pillar, inside the floor's corner that is
+// highest on the left; null when there is no name or it is off screen.
+// Each is a candidate for placeLabels, after the rover's own labels.
+function courseLabelFor(shape, toScreen, width, height) {
+  if (!shape.label) return null;
+  const inView = (sx, sy) => sx >= 0 && sx <= width && sy >= 0 && sy <= height;
+  const base = { className: 'ego-label ego-course-label', key: `course-${shape.key}` };
+  if (shape.kind === 'floor') {
+    const corners = shape.points.map(([x, y]) => toScreen(x, y)).filter(([sx, sy]) => inView(sx, sy));
+    if (!corners.length) return null;
+    const [sx, sy] = corners.reduce((best, p) => (p[0] + p[1] < best[0] + best[1] ? p : best));
+    return { ...base, text: shape.label, x: sx + 8, y: sy + 12, anchor: 'start', priority: 5 };
+  }
+  if (shape.kind === 'marker' || shape.kind === 'place') {
+    const [x, y] = shape.kind === 'place' ? shape.points[0] : [shape.middle.x, shape.middle.y];
+    const [sx, sy] = toScreen(x, y);
+    if (!inView(sx, sy)) return null;
+    const text = shape.kind === 'marker' ? `marker ${shape.label}` : shape.label;
+    return { ...base, text, x: sx + 8, y: sy - 8, anchor: 'start', priority: shape.kind === 'place' ? 1 : 2 };
+  }
+  const [sx, sy] = toScreen(shape.middle.x, shape.middle.y);
+  if (!inView(sx, sy)) return null;
+  return { ...base, text: shape.label, x: sx, y: sy, anchor: 'middle', priority: shape.kind === 'bay' ? 3 : 4 };
+}
+
+// What the plot draws for the course map with the rover at `pose` in its
+// frame (coursePoseFor): the matrix, the outlines in drawing order with their
+// look (each painted line preceded by its casing), and the name labels when
+// zoomed in enough (in order: places, markers, bays, pillars, the floor).
+export function courseDrawing(prepared, pose, transform) {
+  if (!prepared || !pose) return null;
+  const { scale, width, height } = transform;
+  const matrix = frameMatrix(pose, transform);
+  const items = [];
+  for (const shape of prepared.shapes) {
+    const style = courseStyle(shape, scale);
+    if (shape.kind === 'marker') {
+      items.push({ key: shape.key, ...style, d: markerSegment(shape, scale) });
+    } else if (shape.kind === 'place') {
+      const tick = placeTick(shape, scale);
+      items.push({ key: shape.key, ...style, d: tick.d, circle: tick.circle });
+    } else {
+      if (style.casing) {
+        items.push({
+          key: `${shape.key}c`, className: 'ego-course-casing', stroke: null, width: style.width + 2 / scale,
+          dash: null, fill: false, casing: false, d: shape.d,
+        });
+      }
+      items.push({ key: shape.key, ...style, d: shape.d });
+    }
+  }
+  const labels = [];
+  if (scale >= COURSE_LABEL_MIN_SCALE) {
+    const [a, b, c, d, e, f] = matrix;
+    const toScreen = (x, y) => [a * x + c * y + e, b * x + d * y + f];
+    for (const shape of prepared.shapes) {
+      const label = courseLabelFor(shape, toScreen, width, height);
+      if (label) labels.push(label);
+    }
+    labels.sort((p, q) => p.priority - q.priority);
+  }
+  return { matrix, items, labels };
+}
+
 // ── Goals from the plot ──────────────────────────────────────────────
 // Like RViz's Nav2 Goal tool: a click on the plot places a goal, a drag sets
 // its heading. The goal is fixed in the world the moment it is placed: it is
@@ -665,11 +1007,11 @@ export function fixedFrameOf(ego, preferred = null) {
 
 // The rover's pose in `frame` from the motion state; null when not known now.
 // The odometry frame is known from the odom pose, or (rover software before
-// it) from the costmap pose.
+// it) from the costmap pose; the course map's frame from the course pose.
 export function poseIn(ego, frame) {
   if (frame === 'map' && ego?.map?.valid) return { frame, x: ego.map.x, y: ego.map.y, yaw: ego.map.yaw };
-  for (const pose of [ego?.odomPose, ego?.costmapPose]) {
-    if (pose?.valid && pose.frame === frame) return { frame, x: pose.x, y: pose.y, yaw: pose.yaw };
+  for (const pose of [ego?.odomPose, ego?.costmapPose, ego?.semanticMapPose]) {
+    if (pose?.valid && pose.frame && pose.frame === frame) return { frame, x: pose.x, y: pose.y, yaw: pose.yaw };
   }
   return null;
 }
@@ -770,13 +1112,23 @@ export function savedView(text) {
   return EGO_VIEWS.includes(text) ? text : DEFAULT_VIEW;
 }
 
+// The course map's frame the rover reports (EgoState semantic_map_*), when
+// it holds a course map: frame "" or id 0 means it holds none, as does every
+// rover software before the course map.
+export function courseFrameOf(ego) {
+  const pose = ego?.semanticMapPose;
+  return pose?.frame && pose.id ? pose.frame : null;
+}
+
 // The views, in order, and whether each can be drawn now: a fixed frame is
 // offered while the rover reports its pose in it (odom from the odometry,
-// map from SLAM).
+// map from SLAM). The course view is offered while the rover holds a course
+// map, also before it is placed on it (the map is then drawn without the
+// rover); a course map in the map or odom frame needs no view of its own.
 export function viewOptions(ego) {
   const odomFrame = ego?.odomPose?.frame || ego?.costmapPose?.frame || 'odom';
   const option = (mode, frame, label, available, title) => ({ mode, frame, label, available, title });
-  return [
+  const options = [
     option('rover', ego?.baseFrame || 'base_link', 'Rover', true,
       'base_link: forward is up, the world turns under the rover'),
     option('odom', odomFrame, odomFrame, !!poseIn(ego, odomFrame),
@@ -788,29 +1140,57 @@ export function viewOptions(ego) {
         ? 'map: its axes stay put, the view follows the rover; SLAM corrections move everything at once'
         : 'The rover has no map position now (SLAM gives no map to base_link transform)'),
   ];
+  const course = courseFrameOf(ego);
+  if (course && course !== 'map' && course !== odomFrame) {
+    options.push(option('course', course, course, true,
+      poseIn(ego, course)
+        ? `${course}: the course map stays put, the view follows the rover`
+        : `${course}: the course map; the rover's position on it is not known yet, so the rover is not drawn`));
+  }
+  return options;
 }
 
 // The view drawn for the chosen mode: the rover's pose in its frame (null in
 // the rover view) and the rotation that keeps the frame's axes put. A frame
-// the rover is not placed in falls back, map -> odom -> rover, and says so.
+// the rover is not placed in falls back, course -> map -> odom -> rover, and
+// says so. The course view is the exception: while the rover's position on
+// the course is unknown it is still drawn, in the course's own frame (pose =
+// the frame's origin, roverPlaced false), and only what is given in that
+// frame is drawn.
 export function resolveView(mode, ego) {
   const options = viewOptions(ego);
   const wanted = savedView(mode);
-  const order = ['map', 'odom', 'rover'];
+  const order = ['course', 'map', 'odom', 'rover'];
   let chosen = wanted;
-  while (!options.find((option) => option.mode === chosen).available) {
+  while (!options.find((option) => option.mode === chosen)?.available) {
     chosen = order[order.indexOf(chosen) + 1];
   }
   const option = options.find((item) => item.mode === chosen);
-  const pose = chosen === 'rover' ? null : poseIn(ego, option.frame);
+  let pose = chosen === 'rover' ? null : poseIn(ego, option.frame);
+  const roverPlaced = chosen !== 'course' || !!pose;
+  if (!roverPlaced) pose = { frame: option.frame, x: 0, y: 0, yaw: 0 };
   return {
     mode: chosen,
     frame: option.frame,
     pose,
+    roverPlaced,
     rotation: pose ? pose.yaw : ROVER_VIEW_ROTATION,
     fallbackFrom: chosen === wanted ? null : wanted,
     options,
   };
+}
+
+// The note under the plot when the chosen view cannot be drawn; null when it is.
+export function fallbackNote(resolved) {
+  if (!resolved?.fallbackFrom) return null;
+  const instead = resolved.mode === 'rover' ? 'the rover view' : resolved.frame;
+  const option = resolved.options.find((item) => item.mode === resolved.fallbackFrom);
+  if (!option) {
+    // Only the course view is left out of the options: no course map now.
+    return `The course view is not offered: the rover holds no course map now. Showing ${instead} instead.`;
+  }
+  const why = option.title.charAt(0).toLowerCase() + option.title.slice(1);
+  return `The ${option.label} view cannot be drawn: ${why}. Showing ${instead} instead.`;
 }
 
 // Whether a fixed view follows the rover (the default) or is held at its
@@ -821,11 +1201,15 @@ export function savedFollow(text) {
 
 // The view's anchor (makeTransform): following, the rover sits at
 // ORIGIN_FRACTION of the height, in every view; held, a fixed view keeps its
-// frame's origin in the middle of the plot and the rover moves through it.
-export function viewAnchor(resolved, follow, width, height) {
-  if (follow || !resolved?.pose) return { x: 0, y: 0, sx: width / 2, sy: height * ORIGIN_FRACTION };
-  const origin = frameToBase(resolved.pose, 0, 0);
-  return { x: origin.x, y: origin.y, sx: width / 2, sy: height / 2 };
+// frame's origin (or `holdAt`, a point in that frame: the middle of the
+// course in the course view) in the middle of the plot and the rover moves
+// through it. The course view without the rover's position is always held.
+export function viewAnchor(resolved, follow, width, height, holdAt = null) {
+  const following = follow && resolved?.roverPlaced !== false;
+  if (following || !resolved?.pose) return { x: 0, y: 0, sx: width / 2, sy: height * ORIGIN_FRACTION };
+  const at = holdAt && isNum(holdAt.x) && isNum(holdAt.y) ? holdAt : { x: 0, y: 0 };
+  const point = frameToBase(resolved.pose, at.x, at.y);
+  return { x: point.x, y: point.y, sx: width / 2, sy: height / 2 };
 }
 
 // The axes drawn in the corner: base_link's (x forward, y left) in the rover
@@ -917,10 +1301,15 @@ function planView(path, which) {
   };
 }
 
+// The note while the rover holds a course map but does not know where on it
+// it is: the same words on the plot of the course view.
+export const COURSE_NOT_PLACED = 'Position on the course not known yet';
+
 // The card's content for one EgoState (null before any arrived), the page's
-// view of the link to it ({ live, everLive, ageS }) and the decoded costmap
-// message (null before any arrived).
-export function buildEgoView({ ego, link, costmap = null }) {
+// view of the link to it ({ live, everLive, ageS }), the decoded costmap
+// message and the prepared course map (prepareCourse; both null before any
+// arrived).
+export function buildEgoView({ ego, link, costmap = null, course = null }) {
   const hasData = !!ego && isNum(ego.seq);
   if (!hasData) {
     return {
@@ -1021,6 +1410,21 @@ export function buildEgoView({ ego, link, costmap = null }) {
   if (costmapView.status === 'not_placed') {
     notes.push({ tone: 'idle', text: `The costmap is ${costmapView.text}.` });
   }
+  const courseView = courseLayer(ego, course);
+  if (courseView.status === 'not_placed' && courseView.ready) {
+    notes.push({
+      tone: 'idle',
+      topic: 'course',
+      text: `${COURSE_NOT_PLACED}: the rover finds it once it has seen enough of the course's markers. `
+        + `Until then the course map is drawn only in the ${courseView.frame} view, without the rover.`,
+    });
+  }
+  const coursePose = ego.semanticMapPose;
+  const coursePosition = courseView.offered
+    ? (coursePose?.valid
+      ? `x ${num(coursePose.x, 2)}  y ${num(coursePose.y, 2)}  ${deg(coursePose.yaw).toFixed(0)}°`
+      : 'not known yet')
+    : null;
 
   // Until a new message arrives the state shown may be old (the server replays
   // the last one it has): the card marks it as last known, like the others.
@@ -1041,6 +1445,10 @@ export function buildEgoView({ ego, link, costmap = null }) {
     odomPosition,
     odomFrame: odomPose?.frame || 'odom',
     costmap: costmapView,
+    // The course map layer, and the rover's position on the course in words
+    // (null while the rover holds no course map).
+    course: courseView,
+    coursePosition,
     // The front wheels: as commanded while there is a command, else straight.
     wheelSteerRad: cmdSteer ? cmdSteer.rad : 0,
     notes,

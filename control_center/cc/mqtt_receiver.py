@@ -11,7 +11,7 @@ try:
 except ImportError:
     _PAHO_V2 = False
 
-from cc.ego import EGO_COSTMAP_TOPIC, EGO_TOPIC
+from cc.ego import EGO_COSTMAP_TOPIC, EGO_SEMANTIC_MAP_TOPIC, EGO_TOPIC
 from cc.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
@@ -149,6 +149,14 @@ class MQTTReceiver:
                 costmap.ParseFromString(payload)
                 asyncio.run_coroutine_threadsafe(
                     self._bus.emit("evt.ego_costmap", data=costmap), self._loop)
+
+            elif topic == EGO_SEMANTIC_MAP_TOPIC:
+                # What the rover was given about the place it drives in (a
+                # course's lanes, bays, markers), for the ego view.
+                semantic_map = pb.EgoSemanticMap()
+                semantic_map.ParseFromString(payload)
+                asyncio.run_coroutine_threadsafe(
+                    self._bus.emit("evt.ego_semantic_map", data=semantic_map), self._loop)
 
             elif topic == "rover/alerts":
                 health = pb.RoverHealth()

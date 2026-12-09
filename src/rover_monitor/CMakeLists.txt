@@ -20,6 +20,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(nav2_msgs REQUIRED)
 find_package(map_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(action_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
@@ -48,6 +49,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/EgoPath.msg"
   "msg/EgoState.msg"
   "msg/EgoCostmap.msg"
+  "msg/EgoSemanticShape.msg"
+  "msg/EgoSemanticMap.msg"
   DEPENDENCIES std_msgs
 )
 
@@ -68,6 +71,7 @@ add_library(${PROJECT_NAME}_components SHARED
   src/telemetry_publisher.cpp
   src/ego_geometry.cpp
   src/ego_costmap.cpp
+  src/ego_semantic_map.cpp
   src/ego_probe.cpp
   ${PROTO_SRCS}
 )
@@ -88,6 +92,7 @@ ament_target_dependencies(${PROJECT_NAME}_components
   nav_msgs
   nav2_msgs
   map_msgs
+  visualization_msgs
   action_msgs
   tf2
   tf2_ros
@@ -158,8 +163,9 @@ install(DIRECTORY proto/
 # --- Tests ---
 # The readiness rules, the PX4 reason codes, the two text parsers, the
 # brightness sampler, the rover network files and the ego view's URDF outline,
-# path thinning and costmap layer have no ROS graph dependencies, so each test
-# is built from the plain sources and runs without a ROS graph.
+# path thinning, costmap layer and semantic map layer have no ROS graph
+# dependencies, so each test is built from the plain sources and runs without
+# a ROS graph.
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
 
@@ -177,10 +183,15 @@ if(BUILD_TESTING)
   if(TARGET test_ego_costmap)
     target_link_libraries(test_ego_costmap ZLIB::ZLIB)
   endif()
+  ament_add_gtest(test_ego_semantic_map test/test_ego_semantic_map.cpp src/ego_semantic_map.cpp)
+  if(TARGET test_ego_semantic_map)
+    ament_target_dependencies(test_ego_semantic_map visualization_msgs)
+  endif()
 
   foreach(test_target
       test_readiness test_readiness_parsers test_px4_preflight test_image_brightness
-      test_network_files test_ego_geometry test_ego_costmap test_nav2_reversing)
+      test_network_files test_ego_geometry test_ego_costmap test_nav2_reversing
+      test_ego_semantic_map)
     if(TARGET ${test_target})
       target_include_directories(${test_target} PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -213,6 +224,7 @@ ament_export_dependencies(
   nav_msgs
   nav2_msgs
   map_msgs
+  visualization_msgs
   action_msgs
   tf2
   tf2_ros

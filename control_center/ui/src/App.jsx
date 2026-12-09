@@ -6,10 +6,11 @@ import {
 } from './readiness';
 import { buildNetworkView } from './network';
 import {
-  COST_CLASS_TEXT, DEFAULT_RANGE_M, DEFAULT_VIEW, EGO_RANGES_M, PREDICT_HORIZON_S, appendTrail, arrowPoints,
-  axesKey, baseToFrame, buildEgoView, costmapClassAt, costmapDrawing, decodeCostmapCells, describePoint,
-  fixedFrameOf, frameOriginLabel, frameOriginMarker, goalAnchor, goalCommandParams, goalWithHeading,
-  pendingGoalView, resolveView, roverMarker, roverMarkerLabel, savedFollow, savedView, trailInBase, viewAnchor,
+  COST_CLASS_TEXT, COURSE_NOT_PLACED, DEFAULT_RANGE_M, DEFAULT_VIEW, EGO_RANGES_M, PREDICT_HORIZON_S, appendTrail,
+  arrowPoints, axesKey, baseToFrame, buildEgoView, costmapClassAt, costmapDrawing, courseDrawing, coursePoseFor,
+  decodeCostmapCells, describePoint, fallbackNote, fixedFrameOf, frameOriginLabel, frameOriginMarker, goalAnchor,
+  goalCommandParams, goalWithHeading, pendingGoalView, prepareCourse, resolveView, roverMarker, roverMarkerLabel,
+  savedFollow, savedView, semanticMapOf, trailInBase, viewAnchor,
   goalLabel, goalMarker, lastHeading, makeTransform, nearestPoint, placeLabels, rangeRings,
   roverShapes, savedRange, svgPoints, tipLabel, zoomIn, zoomOut,
 } from './ego';
@@ -487,6 +488,36 @@ function useSavedCostmapToggle() {
   return [shown, setShown];
 }
 
+// Whether the course map is drawn (offered while the rover holds one).
+function useSavedCourseToggle() {
+  const [shown, setShown] = useState(() => {
+    try { return localStorage.getItem('cc-ego-course') !== 'off'; } catch { return true; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('cc-ego-course', shown ? 'on' : 'off'); } catch { /* storage unavailable */ }
+  }, [shown]);
+  return [shown, setShown];
+}
+
+// The course map the rover was given, prepared for drawing (ego.js
+// prepareCourse); null before one arrived. The rover resends the same map
+// every few seconds: its id is a checksum of the content, so the prepared map
+// is only made again when the id changes.
+function useCourseMap() {
+  const message = useWebSocket('/ws/ego_semantic_map', '/api/ego_semantic_map');
+  const [prepared, setPrepared] = useState(null);
+  useEffect(() => {
+    // /api/ego_semantic_map answers {} before the rover sent anything.
+    const map = semanticMapOf(message);
+    setPrepared((current) => {
+      if (!map) return current;
+      if (current && current.id === map.id && current.frame === (map.frameId || '')) return current;
+      return prepareCourse(map);
+    });
+  }, [message]);
+  return prepared;
+}
+
 // The costmap arrives compressed and is inflated asynchronously, so the
 // decoded cells follow the message in state: null until one is decoded, then
 // the latest message with its cells.
@@ -525,6 +556,17 @@ function Swatch({ kind }) {
       </svg>
     );
   }
+  if (kind === 'course') {
+    // A piece of floor with a white edge line and a yellow centre line.
+    return (
+      <svg className="ego-swatch" width="26" height="12" aria-hidden="true">
+        <rect className="ego-course-floor" x="1" y="1" width="24" height="10" strokeWidth="1" />
+        <line className="ego-course-casing" x1="3" y1="4" x2="23" y2="4" strokeWidth="3" />
+        <line className="ego-course-paint" x1="3" y1="4" x2="23" y2="4" stroke="#ebebe6" strokeWidth="1.5" />
+        <line className="ego-course-paint" x1="3" y1="8.5" x2="23" y2="8.5" stroke="#ebbe1e" strokeWidth="1.5" strokeDasharray="4 3" />
+      </svg>
+    );
+  }
   return (
     <svg className="ego-swatch" width="26" height="12" aria-hidden="true">
       {kind === 'goal'
@@ -535,9 +577,12 @@ function Swatch({ kind }) {
 }
 
 // resolved: the view's frame and rotation (ego.js resolveView); trail: the
-// driven trail in base_link, or null.
+// driven trail in base_link, or null; showCourse: the course map switch;
+// heldAtOrigin: false while a held view is held elsewhere than its frame's
+// origin (the middle of the course).
 function EgoPlot({
-  view, width, height, rangeM, showCostmap, ego, resolved, anchor, trail, goalTool, pendingGoal, onPendingGoal,
+  view, width, height, rangeM, showCostmap, showCourse, ego, resolved, anchor, heldAtOrigin, trail, goalTool,
+  pendingGoal, onPendingGoal,
 }) {
   const [pointer, setPointer] = useState(null);
   // While the goal tool is active: where the pointer went down and the goal
@@ -545,12 +590,18 @@ function EgoPlot({
   const [drag, setDrag] = useState(null);
   const t = makeTransform({ width, height, rangeM, rotation: resolved.rotation, anchor });
   const axes = axesKey(t, resolved);
+  // The course view without the rover's position on the course is drawn in
+  // the course's own frame: nothing given relative to the rover can be drawn.
+  const roverPlaced = resolved.roverPlaced !== false;
   // A goal placed in a fixed view is fixed in that view's frame.
   const goalFrame = resolved.pose ? resolved.frame : null;
-  const pendingView = pendingGoalView(pendingGoal, ego, t);
+  const pendingView = roverPlaced ? pendingGoalView(pendingGoal, ego, t) : null;
   const rings = rangeRings(t, rangeM);
-  // The costmap lies under everything else, in its own cell coordinates.
-  const costmapDraw = view.hasData && showCostmap ? costmapDrawing(view.costmap, t) : null;
+  // The course map lies under everything else, then the costmap in its own
+  // cell coordinates.
+  const coursePose = view.hasData && showCourse ? coursePoseFor(view.course, resolved) : null;
+  const courseDraw = coursePose ? courseDrawing(view.course.prepared, coursePose, t) : null;
+  const costmapDraw = view.hasData && showCostmap && roverPlaced ? costmapDrawing(view.costmap, t) : null;
 
   const series = [];
   const labels = [];
@@ -558,7 +609,8 @@ function EgoPlot({
   let goal = null;
   let origin = null;
   let rover = null;
-  if (view.hasData) {
+  if (view.hasData) origin = frameOriginMarker(resolved, t);
+  if (view.hasData && roverPlaced) {
     const { command, measured, globalPlan, localPlan } = view;
     if (trail) series.push({ key: 'trail', label: 'Driven trail', x: trail.x, y: trail.y });
     if (localPlan.shown) series.push({ key: 'local', label: 'Local trajectory', x: localPlan.x, y: localPlan.y });
@@ -567,19 +619,20 @@ function EgoPlot({
     if (command.arc.x.length) series.push({ key: 'cmd', label: 'Command, next 2 s', ...command.arc });
     shapes = roverShapes(view.geometry, t, view.wheelSteerRad);
     goal = goalMarker(view.goal, t);
-    origin = frameOriginMarker(resolved, t);
     rover = roverMarker(t);
     labels.push(
-      roverMarkerLabel(rover, t),
+      roverMarkerLabel(rover, t, heldAtOrigin ? 'origin' : 'the middle'),
       tipLabel(command.arc, t, 'left', 'cmd'),
       tipLabel(measured.arc, t, 'right', 'meas'),
       goalLabel(goal, t),
       localPlan.shown
         ? tipLabel({ x: localPlan.x, y: localPlan.y, endHeading: lastHeading(localPlan.x, localPlan.y) }, t, 'right', 'local')
         : null,
-      frameOriginLabel(origin, t),
     );
   }
+  labels.push(frameOriginLabel(origin, t));
+  // The course's names come last: they give way to the rover's own labels.
+  if (courseDraw) labels.push(...courseDraw.labels);
   const placed = placeLabels(labels, width, height);
   const arrows = series.filter((item) => item.key === 'cmd' || item.key === 'meas').map((item) => {
     const n = item.x.length;
@@ -602,7 +655,8 @@ function EgoPlot({
   };
   const onDown = (event) => {
     onPointer(event);
-    if (!goalTool) return;
+    // No goal while the rover's position in the view's frame is unknown.
+    if (!goalTool || !roverPlaced) return;
     const at = pointAt(event);
     const anchor = goalAnchor(at.sx, at.sy, t, ego, goalFrame);
     if (!anchor) return;
@@ -623,6 +677,7 @@ function EgoPlot({
   const summary = view.hasData
     ? `Ego view in ${resolved.frame}: command ${view.command.speed}, measured ${view.measured.speed}, `
       + `global plan ${view.globalPlan.text}, local trajectory ${view.localPlan.text}.`
+      + `${courseDraw ? ` Course map: ${view.course.text}.` : ''}${roverPlaced ? '' : ` ${COURSE_NOT_PLACED}.`}`
     : 'Ego view: no motion data yet.';
   const pointsFor = (key) => {
     const item = series.find((s) => s.key === key);
@@ -646,6 +701,9 @@ function EgoPlot({
     );
   };
   const world = pointer && resolved.pose ? baseToFrame(resolved.pose, pointer.x, pointer.y) : null;
+  // In the other views, where the pointer is on the course too.
+  const onCourse = pointer && coursePose && resolved.mode !== 'course'
+    ? baseToFrame(coursePose, pointer.x, pointer.y) : null;
 
   return (
     <>
@@ -663,6 +721,30 @@ function EgoPlot({
         onPointerLeave={() => setPointer(null)}
         onDragStart={(event) => event.preventDefault()}
       >
+        {courseDraw && (
+          <g
+            className="ego-course"
+            aria-hidden="true"
+            transform={`matrix(${courseDraw.matrix.map((v) => v.toFixed(4)).join(' ')})`}
+          >
+            {courseDraw.items.map((item) => (
+              <g key={item.key}>
+                {/* Width and dashes in metres (the matrix scales them): set
+                    here, never in styles.css, which would override them. */}
+                <path
+                  className={`${item.className}${item.fill ? '' : ' ego-course-nofill'}`}
+                  d={item.d}
+                  stroke={item.stroke || undefined}
+                  strokeWidth={item.width}
+                  strokeDasharray={item.dash || undefined}
+                />
+                {item.circle && (
+                  <circle className={`${item.className} ego-course-dot`} cx={item.circle.cx} cy={item.circle.cy} r={item.circle.r} />
+                )}
+              </g>
+            ))}
+          </g>
+        )}
         {costmapDraw && (
           <g className="ego-costmap" transform={`matrix(${costmapDraw.matrix.map((v) => v.toFixed(4)).join(' ')})`}>
             {['unknown', 'near', 'tooClose', 'obstacle'].map((name) => costmapDraw.paths[name] && (
@@ -773,17 +855,25 @@ function EgoPlot({
             ))}
           </g>
         ) : (
-          view.hasData && (
+          view.hasData && roverPlaced && (
             <polygon
               className="ego-marker"
               points={arrowPoints(t.ox + Math.cos(t.angle(0)) * 9, t.oy + Math.sin(t.angle(0)) * 9, t.angle(0), 18, 7)}
             />
           )
         )}
-        <circle className="ego-origin" cx={t.ox} cy={t.oy} r="2.5" />
+        {roverPlaced && <circle className="ego-origin" cx={t.ox} cy={t.oy} r="2.5" />}
 
         {placed.map((label) => (
-          <text key={label.text} className="ego-label" x={label.x} y={label.y} dominantBaseline="middle">{label.text}</text>
+          <text
+            key={label.key || label.text}
+            className={label.className || 'ego-label'}
+            x={label.x}
+            y={label.y}
+            dominantBaseline="middle"
+          >
+            {label.text}
+          </text>
         ))}
 
         <g className="ego-axes-key" aria-hidden="true">
@@ -794,6 +884,11 @@ function EgoPlot({
 
         {!view.hasData && (
           <text className="ego-empty" x={width / 2} y={height / 2 - 30} textAnchor="middle">No motion data yet</text>
+        )}
+        {view.hasData && !roverPlaced && (
+          <text className="ego-empty ego-course-unplaced" x={width / 2} y={height - 14} textAnchor="middle">
+            {COURSE_NOT_PLACED}
+          </text>
         )}
 
         {pointer && (
@@ -817,8 +912,9 @@ function EgoPlot({
             bottom: pointer.sy < height - 70 ? undefined : height - pointer.sy + 14,
           }}
         >
-          <div className="mono">{describePoint(pointer.x, pointer.y)}</div>
-          {world && <div className="muted mono">{resolved.frame}: x {world.x.toFixed(2)}  y {world.y.toFixed(2)}</div>}
+          {roverPlaced && <div className="mono">{describePoint(pointer.x, pointer.y)}</div>}
+          {world && <div className={`${roverPlaced ? 'muted ' : ''}mono`}>{resolved.frame}: x {world.x.toFixed(2)}  y {world.y.toFixed(2)}</div>}
+          {onCourse && <div className="muted mono">{coursePose.frame}: x {onCourse.x.toFixed(2)}  y {onCourse.y.toFixed(2)}</div>}
           {cellClass && <div className="muted">Costmap here: {COST_CLASS_TEXT[cellClass]}</div>}
           {near && (
             <div className="ego-readout-near">
@@ -905,6 +1001,12 @@ function EgoReadouts({ view, nav2, slamLatencyMs }) {
           <>
             <Row label={`${motion.odomFrame} position`} value={motion.odomPosition} />
             <Row label="Costmap" value={motion.costmap.text} />
+            {motion.course.offered && (
+              <>
+                <Row label="Course position" value={motion.coursePosition} />
+                <Row label="Course map" value={motion.course.text} />
+              </>
+            )}
           </>
         )}
       </div>
@@ -919,27 +1021,35 @@ function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReaso
   const { send, notify } = useCommands();
   const [rangeM, setRangeM] = useSavedRange();
   const [showCostmap, setShowCostmap] = useSavedCostmapToggle();
+  const [showCourse, setShowCourse] = useSavedCourseToggle();
   const [viewMode, setViewMode] = useSavedView();
   const [follow, setFollow] = useSavedFollow();
   const [plotRef, width] = useElementWidth();
   const height = Math.round(Math.min(460, Math.max(280, width * 0.66)));
   // The frame the plot is drawn in, from what the rover can be placed in now.
   const resolved = resolveView(viewMode, view.hasData ? ego : null);
-  // A fixed view follows the rover, or is held at its frame's origin.
-  const held = !follow && !!resolved.pose;
-  const anchor = viewAnchor(resolved, follow, width, height);
+  // The course view without the rover's position on the course: drawn in the
+  // course's own frame, held over the course, no goals.
+  const roverPlaced = resolved.roverPlaced !== false;
+  // A fixed view follows the rover, or is held at its frame's origin; the
+  // course view is held over the middle of the course map.
+  const held = (!follow || !roverPlaced) && !!resolved.pose;
+  const course = view.hasData ? view.course : null;
+  const holdAt = resolved.mode === 'course' && course?.ready ? course.prepared.centre : null;
+  const anchor = viewAnchor(resolved, follow, width, height, holdAt);
   const trail = useTrail(view.hasData ? ego : null);
   const trailBase = view.hasData ? trailInBase(trail, ego) : null;
   // The goal tool, like RViz's: click to place, drag for the heading, then
   // send. The goal is fixed in the world: the view's frame, else map, else odom.
   const [goalTool, setGoalTool] = useState(false);
   const [pendingGoal, setPendingGoal] = useState(null);
-  const goalFrame = view.hasData ? fixedFrameOf(ego, resolved.pose ? resolved.frame : null) : null;
+  const goalFrame = view.hasData && roverPlaced ? fixedFrameOf(ego, resolved.pose ? resolved.frame : null) : null;
   const pendingView = pendingGoal && width > 0
     ? pendingGoalView(pendingGoal, ego, makeTransform({ width, height, rangeM, rotation: resolved.rotation, anchor }))
     : null;
-  const fallbackOption = resolved.fallbackFrom
-    ? resolved.options.find((option) => option.mode === resolved.fallbackFrom) : null;
+  const viewFallback = fallbackNote(resolved);
+  // The course notes only while the course map is switched on.
+  const notes = view.notes.filter((note) => showCourse || note.topic !== 'course');
   useEffect(() => {
     if (!goalTool && !pendingGoal) return undefined;
     const onKey = (event) => {
@@ -1003,6 +1113,16 @@ function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReaso
               <Swatch kind="costmap" />Costmap
               {view.hasData && legendState(view.costmap.shown, view.costmap.legend)}
             </label>
+            {course?.offered && (
+              <label
+                className="ego-key ego-key-toggle"
+                title="The course the rover was given, under everything else: painted lines in their colours, lanes dotted, parking bays, markers and named places."
+              >
+                <input type="checkbox" checked={showCourse} onChange={(event) => setShowCourse(event.target.checked)} />
+                <Swatch kind="course" />Course map
+                {legendState(course.status === 'ok', course.legend)}
+              </label>
+            )}
           </div>
           <div className="ego-plot" ref={plotRef} style={{ height }}>
             {width > 0 && (
@@ -1012,9 +1132,11 @@ function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReaso
                 height={height}
                 rangeM={rangeM}
                 showCostmap={showCostmap}
+                showCourse={showCourse}
                 ego={ego}
                 resolved={resolved}
                 anchor={anchor}
+                heldAtOrigin={!holdAt}
                 trail={trailBase}
                 goalTool={goalTool}
                 pendingGoal={pendingGoal}
@@ -1029,7 +1151,9 @@ function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReaso
                 disabled={!goalFrame}
                 title={goalFrame
                   ? 'Click on the plot to place a Nav2 goal, drag to set its heading'
-                  : "The rover's position in map or odom is unknown: no goal can be placed"}
+                  : !roverPlaced
+                    ? `${COURSE_NOT_PLACED}: no goal can be placed in the ${resolved.frame} view`
+                    : "The rover's position in map or odom is unknown: no goal can be placed"}
                 onClick={() => { if (goalTool) setPendingGoal(null); setGoalTool(!goalTool); }}
               >
                 Set goal
@@ -1061,11 +1185,14 @@ function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReaso
               {resolved.pose && (
                 <button
                   type="button"
-                  className={`btn btn-sm${follow ? ' btn-primary' : ''}`}
-                  aria-pressed={follow}
-                  title={follow
-                    ? `The view follows the rover; press to hold it at the ${resolved.frame} origin`
-                    : `The view is held at the ${resolved.frame} origin; press to follow the rover`}
+                  className={`btn btn-sm${follow && roverPlaced ? ' btn-primary' : ''}`}
+                  aria-pressed={follow && roverPlaced}
+                  disabled={!roverPlaced}
+                  title={!roverPlaced
+                    ? `${COURSE_NOT_PLACED}: the view stays over the course`
+                    : follow
+                      ? `The view follows the rover; press to hold it ${holdAt ? 'over the middle of the course' : `at the ${resolved.frame} origin`}`
+                      : `The view is held ${holdAt ? 'over the middle of the course' : `at the ${resolved.frame} origin`}; press to follow the rover`}
                   onClick={() => setFollow(!follow)}
                 >
                   Follow rover
@@ -1094,12 +1221,7 @@ function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReaso
               </button>
             </div>
           </div>
-          {fallbackOption && (
-            <p className="note tone-idle">
-              The {fallbackOption.label} view cannot be drawn: {fallbackOption.title.charAt(0).toLowerCase() + fallbackOption.title.slice(1)}.
-              Showing {resolved.mode === 'rover' ? 'the rover view' : resolved.frame} instead.
-            </p>
-          )}
+          {viewFallback && <p className="note tone-idle">{viewFallback}</p>}
           {goalTool && !pendingGoal && (
             <p className="note">Click on the plot to place a goal, drag to set its heading. Esc leaves the tool.</p>
           )}
@@ -1123,19 +1245,26 @@ function EgoCard({ view, ego, nav2, slamLatencyMs, canSendGoal, goalBlockedReaso
           <p className="note">
             {resolved.mode === 'rover'
               ? 'Seen from above in base_link: rear axle centre, forward is up, left is left. '
-              : held
-                ? `Seen from above in ${resolved.frame}, held at that frame's origin: its x axis points right and its y axis up, and the rover moves through the view. When the rover leaves the range, an arrow on the edge points at it with its distance from the origin. `
-                : `Seen from above in ${resolved.frame}, following the rover: that frame's x axis points right and its y axis up, so the rover turns in the middle. The frame's origin is marked; off screen, a grey arrow on the edge points at it with the distance. `}
+              : resolved.mode === 'course'
+                ? (!roverPlaced
+                  ? `Seen from above on the course map (${resolved.frame}). The rover's position on the course is not known yet, so the rover, its plans and its trail are not drawn. `
+                  : held
+                    ? `Seen from above on the course map (${resolved.frame}), held over the middle of the course: its x axis points right and its y axis up, and the rover moves through the view. When the rover leaves the range, an arrow on the edge points at it. `
+                    : `Seen from above on the course map (${resolved.frame}), following the rover: the course's x axis points right and its y axis up, so the rover turns in the middle. `)
+                : held
+                  ? `Seen from above in ${resolved.frame}, held at that frame's origin: its x axis points right and its y axis up, and the rover moves through the view. When the rover leaves the range, an arrow on the edge points at it with its distance from the origin. `
+                  : `Seen from above in ${resolved.frame}, following the rover: that frame's x axis points right and its y axis up, so the rover turns in the middle. The frame's origin is marked; off screen, a grey arrow on the edge points at it with the distance. `}
             The command and measured lines show where the rear axle goes in the next {PREDICT_HORIZON_S} s at that velocity;
             MPPI's local trajectory covers the same 2 s. Grey cells are Nav2's local costmap: the darker, the
             closer to an obstacle. The dotted trail is where the rear axle went in the last minute.
+            {course?.offered && ' Under everything lies the course map the rover was given: painted lines in their colours, the lanes dotted, parking bays, markers and named places.'}
           </p>
         </div>
         <EgoReadouts view={view} nav2={nav2} slamLatencyMs={slamLatencyMs} />
       </div>
-      {view.notes.length > 0 && (
+      {notes.length > 0 && (
         <ul className="ego-notes">
-          {view.notes.map((note) => (
+          {notes.map((note) => (
             <li key={note.text} className={`note tone-${note.tone}`}>{note.text}</li>
           ))}
         </ul>
@@ -1769,7 +1898,8 @@ export default function App() {
   const egoLink = useLinkState(ego);
   const costmapMessage = useWebSocket('/ws/ego_costmap', '/api/ego_costmap');
   const costmap = useDecodedCostmap(costmapMessage);
-  const egoView = buildEgoView({ ego, link: egoLink, costmap });
+  const course = useCourseMap();
+  const egoView = buildEgoView({ ego, link: egoLink, costmap, course });
 
   return (
     <CommandContext.Provider value={{ send, notify }}>

@@ -91,6 +91,42 @@
       costmap_idle_period_s: 5.0  # otherwise; 0.0 sends none while idle
       costmap_max_age_s: 5.0      # unchanged for longer: not sent, pose invalid
       costmap_downsample: 1       # 2 merges cells 2 x 2 (10 cm) for a slow link
+      # The semantic map: what the rover was given about the place it drives
+      # in (a course's painted lines, stop lines, lane centres, junction
+      # paths, parking bays, floor, objects, markers, named places), drawn
+      # under the rover in the ego view. Read from a MarkerArray (course_map's
+      # course_localizer publishes one when robot_bringup has a course) and
+      # sent as rover/health/ego_semantic_map: when it arrives or changes,
+      # then every semantic_map_period_s for a Control Center that connected
+      # later. Each rover/health/ego message carries the rover's pose in the
+      # map's frame; while that frame cannot be placed (on a course: until
+      # the rover has seen enough markers) the pose is invalid and the map is
+      # still sent. The hall course (163 outlines, 716 points) is 9,818 bytes
+      # per message (measured), so about 1 KB per second at the 10 s period.
+      # Empty topic: off.
+      #
+      # Rules for any publisher on semantic_map_topic:
+      #  - reliable + transient local, depth 1: one message holds the whole map;
+      #  - one LINE_STRIP marker per outline, action ADD, at least 2 points,
+      #    identity pose; points in header.frame_id, the map's fixed frame
+      #    (for a course: "course"), the same frame for all markers;
+      #  - ns = kind ("line", "stop_line", "lane_centre", "junction_path",
+      #    "bay", "floor", "obstacle", "marker", "place"; a page draws a kind
+      #    it does not know as a thin line), text = label (may be empty),
+      #    color r/g/b = colour (alpha is not sent), scale.x = width in metres;
+      #  - a closed outline (an area) repeats its first point at the end;
+      #  - an empty array means "no map".
+      # Other marker types, markers with another pose and markers in another
+      # frame than the first are left out (one warning per rule).
+      semantic_map_topic: "/semantic_map/markers"
+      semantic_map_period_s: 10.0     # 0.0: only when it arrives or changes
+      semantic_map_max_points: 4000   # a bigger map is refused with a warning, never cut short
+
+    # --- Telemetry (telemetry_publisher) ---
+    # Broker, QoS and the rest are in publisher.yaml. The ego view goes out
+    # as rover/health/ego, rover/health/ego_costmap and the semantic map as:
+    publisher:
+      ego_semantic_map_topic: "rover/health/ego_semantic_map"   # empty: not sent
 
     # --- Alert thresholds ---
     alerts:

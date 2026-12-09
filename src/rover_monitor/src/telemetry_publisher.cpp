@@ -161,6 +161,8 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
   ego_topic_ = this->declare_parameter("publisher.ego_topic", std::string("rover/health/ego"));
   ego_costmap_topic_ = this->declare_parameter("publisher.ego_costmap_topic",
     std::string("rover/health/ego_costmap"));
+  ego_semantic_map_topic_ = this->declare_parameter("publisher.ego_semantic_map_topic",
+    std::string("rover/health/ego_semantic_map"));
 
   // ROS subscriber for health telemetry
   rclcpp::SubscriptionOptions sub_opts;
@@ -179,6 +181,12 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
     ego_costmap_sub_ = this->create_subscription<rover_monitor::msg::EgoCostmap>(
       "/monitor/ego_costmap", 1,
       std::bind(&TelemetryPublisher::on_ego_costmap, this, std::placeholders::_1), sub_opts);
+  }
+  if (!ego_semantic_map_topic_.empty()) {
+    ego_semantic_map_sub_ = this->create_subscription<rover_monitor::msg::EgoSemanticMap>(
+      "/monitor/ego_semantic_map", 1,
+      std::bind(&TelemetryPublisher::on_ego_semantic_map, this, std::placeholders::_1),
+      sub_opts);
   }
 
   // PX4 vehicle command publisher
@@ -1793,10 +1801,63 @@ std::string TelemetryPublisher::serialise_ego(const rover_monitor::msg::EgoState
   pb.set_odom_pose_x(msg.odom_pose_x);
   pb.set_odom_pose_y(msg.odom_pose_y);
   pb.set_odom_pose_yaw(msg.odom_pose_yaw);
+  pb.set_semantic_map_pose_valid(msg.semantic_map_pose_valid);
+  pb.set_semantic_map_frame(msg.semantic_map_frame);
+  pb.set_semantic_map_id(msg.semantic_map_id);
+  pb.set_semantic_map_x(msg.semantic_map_x);
+  pb.set_semantic_map_y(msg.semantic_map_y);
+  pb.set_semantic_map_yaw(msg.semantic_map_yaw);
 
   std::string payload;
   pb.SerializeToString(&payload);
   return payload;
+}
+
+std::string TelemetryPublisher::serialise_ego_semantic_map(
+  const rover_monitor::msg::EgoSemanticMap & msg) const
+{
+  rover_monitor_proto::EgoSemanticMap pb;
+  pb.set_id(msg.id);
+  pb.set_timestamp(msg.timestamp);
+  pb.set_source_topic(msg.source_topic);
+  pb.set_frame_id(msg.frame_id);
+  pb.mutable_shapes()->Reserve(static_cast<int>(msg.shapes.size()));
+  for (const auto & shape_msg : msg.shapes) {
+    auto * shape = pb.add_shapes();
+    shape->set_kind(shape_msg.kind);
+    shape->set_label(shape_msg.label);
+    shape->set_rgb(shape_msg.rgb);
+    shape->set_width(shape_msg.width);
+    shape->mutable_xy()->Reserve(static_cast<int>(shape_msg.xy.size()));
+    for (const float v : shape_msg.xy) {shape->add_xy(v);}
+  }
+
+  std::string payload;
+  pb.SerializeToString(&payload);
+  return payload;
+}
+
+void TelemetryPublisher::on_ego_semantic_map(
+  rover_monitor::msg::EgoSemanticMap::ConstSharedPtr msg)
+{
+  mqtt_connected_ = mqtt_client_ && mqtt_client_->is_connected();
+  if (!mqtt_connected_) { return; }
+
+  const std::string payload = serialise_ego_semantic_map(*msg);
+  try {
+    mqtt_client_->publish(ego_semantic_map_topic_, payload.data(), payload.size(),
+      telemetry_qos_, false);
+  } catch (const mqtt::exception & e) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+      "MQTT ego semantic map publish failed: %s", e.what());
+    mqtt_connected_ = false;
+    return;
+  }
+  if (msg->id != ego_semantic_map_logged_id_) {
+    ego_semantic_map_logged_id_ = msg->id;
+    RCLCPP_INFO(this->get_logger(), "Semantic map %08x sent on %s: %zu outlines, %zu bytes",
+      msg->id, ego_semantic_map_topic_.c_str(), msg->shapes.size(), payload.size());
+  }
 }
 
 std::string TelemetryPublisher::serialise_ego_costmap(

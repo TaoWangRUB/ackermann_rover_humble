@@ -39,7 +39,8 @@ const plot = (rangeM = DEFAULT_RANGE_M) => makeTransform({ width: 600, height: 4
 describe('the fixtures are the messages the backend sends', () => {
   test('every sample is there', () => {
     assert.deepEqual(Object.keys(samples).sort(),
-      ['costmap_gone', 'idle', 'just_started', 'navigating', 'no_map_position', 'no_urdf', 'reversing']);
+      ['costmap_gone', 'course_not_placed', 'idle', 'just_started', 'navigating', 'no_map_position', 'no_urdf',
+        'on_course', 'reversing']);
   });
 
   test('every sample makes a card without errors, live or not', () => {
@@ -815,7 +816,7 @@ const turned = (rotation, rangeM = 2) => makeTransform({ width: 600, height: 400
 
 describe('which views the rover allows', () => {
   test('the rover view is the default; a saved choice counts only when known', () => {
-    assert.deepEqual(EGO_VIEWS, ['rover', 'odom', 'map']);
+    assert.deepEqual(EGO_VIEWS, ['rover', 'odom', 'map', 'course']);
     assert.equal(savedView('map'), 'map');
     assert.equal(savedView('sideways'), DEFAULT_VIEW);
     assert.equal(savedView(null), 'rover');
@@ -1131,5 +1132,498 @@ describe('the odom position in the readouts', () => {
     assert.equal(view('navigating').odomPosition, 'x 2.10  y -0.70  30°');
     assert.equal(view('navigating').odomFrame, 'odom');
     assert.equal(view('just_started').odomPosition, 'unknown');
+  });
+});
+
+// ── The course map (semantic map) ────────────────────────────────────
+
+import {
+  COURSE_KINDS, COURSE_LABEL_MIN_SCALE, COURSE_NOT_PLACED, PAINT_MIN_PX, STOP_LINE_MIN_PX, courseDrawing, courseFrameOf,
+  courseLayer, coursePoseFor, courseStyle, courseSummary, fallbackNote, frameMatrix, isClosed, outlinePath,
+  prepareCourse, semanticMapOf,
+} from '../src/ego.js';
+
+const semanticMaps = JSON.parse(
+  readFileSync(new URL('../../tests/fixtures/ego_semantic_map_samples.json', import.meta.url), 'utf8'),
+);
+const hall = () => structuredClone(semanticMaps.hall_course);
+const prepared = () => prepareCourse(hall());
+// The sample rover on the course: course (3.6, -1.905, 0.524 rad), map and
+// odom (5.553, -1.563, 0.869 rad): map -> course = (1.52, -0.99, 19.8 deg).
+const COURSE_ID = 2865183022;
+// J1's stop line starts at course (0.6, -1.08): 3.0 m back along the course's
+// x axis and 0.825 m up its y axis from the rover.
+const STOP = [0.6, -1.08];
+
+describe('the course map fixtures are the messages the backend sends', () => {
+  test('one map, and the rover samples that hold it', () => {
+    assert.deepEqual(Object.keys(semanticMaps), ['hall_course']);
+    assert.equal(hall().id, COURSE_ID);
+    assert.equal(hall().frameId, 'course');
+    assert.deepEqual(ego('on_course').semanticMapPose,
+      { valid: true, frame: 'course', id: COURSE_ID, x: 3.6, y: -1.905, yaw: 0.524 });
+    assert.deepEqual(ego('course_not_placed').semanticMapPose,
+      { valid: false, frame: 'course', id: COURSE_ID, x: 0, y: 0, yaw: 0 });
+    // Older rover software (and a rover without a map): frame "" and id 0.
+    assert.deepEqual(ego('navigating').semanticMapPose, { valid: false, frame: '', id: 0, x: 0, y: 0, yaw: 0 });
+  });
+  test('only a map with an id is a map', () => {
+    assert.equal(semanticMapOf({}), null);
+    assert.equal(semanticMapOf(null), null);
+    assert.equal(semanticMapOf({ id: 0, shapes: [] }), null);
+    assert.equal(semanticMapOf({ id: 7 }), null);
+    assert.equal(semanticMapOf(hall()).id, COURSE_ID);
+  });
+});
+
+describe('the course map, prepared once per map', () => {
+  test('closed outlines end with Z, open ones do not', () => {
+    assert.equal(isClosed([[0, 0], [1, 0], [1, 1], [0, 0]]), true);
+    assert.equal(isClosed([[0, 0], [1, 0], [0, 0]]), false, 'three points are not an area');
+    assert.equal(isClosed([[0, 0], [1, 0], [1, 1], [0, 1]]), false);
+    assert.equal(outlinePath([[0, 0], [1, 0], [1, 1], [0, 0]]), 'M0 0L1 0L1 1Z');
+    assert.equal(outlinePath([[-2.5, -2.4], [2.5, -2.4]]), 'M-2.5 -2.4L2.5 -2.4');
+    const course = prepared();
+    const floor = course.shapes.find((shape) => shape.kind === 'floor');
+    assert.equal(floor.closed, true);
+    assert.equal(floor.d, 'M-5.9 -3.45L5.9 -3.45L5.9 4L-5.9 4Z');
+    assert.equal(course.shapes.find((shape) => shape.kind === 'bay').closed, true);
+    assert.equal(course.shapes.find((shape) => shape.kind === 'lane_centre').closed, false);
+  });
+  test('drawn bottom to top by kind; an unknown kind last', () => {
+    const kinds = prepared().shapes.map((shape) => shape.kind);
+    assert.deepEqual(kinds, ['floor', 'bay', 'obstacle', 'junction_path', 'lane_centre', 'line', 'line', 'stop_line',
+      'marker', 'place', 'speed_bump']);
+    assert.deepEqual(COURSE_KINDS.slice(0, 3), ['floor', 'bay', 'obstacle']);
+  });
+  test('the middle of the floor, the name and what the map holds', () => {
+    const course = prepared();
+    close(course.centre.x, 0, 1e-9, 'x');
+    close(course.centre.y, 0.275, 1e-9, 'y');
+    assert.equal(course.name, 'hall');
+    assert.equal(courseSummary(course), 'hall: 3 painted lines, 1 lane, 1 parking bay, 1 marker, 1 named place');
+    assert.deepEqual(course.extent, { minX: -5.9, minY: -3.45, maxX: 5.9, maxY: 4 });
+  });
+  test('an outline the page cannot draw is left out, the rest stays', () => {
+    const map = hall();
+    map.shapes.push({ kind: 'line', label: '', colour: '#ffffff', width: 0.02, points: [[1, 2]] });
+    map.shapes.push({ kind: 'line', label: '', colour: '#ffffff', width: 0.02, points: [[1, 2], [null, 3]] });
+    map.shapes.push({ kind: 'line', label: '', colour: 'white', width: -1, points: [[1, 2], [3, 4]] });
+    const course = prepareCourse(map);
+    assert.equal(course.shapes.length, 12);
+    const odd = course.shapes.find((shape) => shape.points[0][0] === 1 && shape.points[1][0] === 3);
+    assert.equal(odd.colour, null, 'not a #rrggbb colour');
+    assert.equal(odd.width, 0);
+    assert.equal(prepareCourse({}), null);
+  });
+});
+
+describe('when the course map is drawn', () => {
+  test('the rover holds the map the page has and is placed on it: drawn', () => {
+    const layer = courseLayer(ego('on_course'), prepared());
+    assert.equal(layer.status, 'ok');
+    assert.equal(layer.offered, true);
+    assert.equal(layer.ready, true);
+    assert.equal(layer.placed, true);
+    assert.deepEqual(layer.pose, { frame: 'course', x: 3.6, y: -1.905, yaw: 0.524 });
+    assert.equal(layer.text, 'hall: 3 painted lines, 1 lane, 1 parking bay, 1 marker, 1 named place');
+    for (const mode of ['rover', 'odom', 'map', 'course']) {
+      assert.deepEqual(coursePoseFor(layer, resolveView(mode, ego('on_course'))), layer.pose, mode);
+    }
+  });
+  test('a map with another id than the rover reports is never drawn', () => {
+    const other = prepareCourse({ ...hall(), id: 99 });
+    const layer = courseLayer(ego('on_course'), other);
+    assert.equal(layer.status, 'waiting');
+    assert.equal(layer.ready, false);
+    assert.equal(layer.offered, true, 'the rover holds a map: switch and view stay offered');
+    for (const mode of ['rover', 'map', 'course']) {
+      assert.equal(coursePoseFor(layer, resolveView(mode, ego('on_course'))), null, mode);
+    }
+    assert.equal(courseLayer(ego('on_course'), null).status, 'waiting');
+  });
+  test('a rover that reports no map shows none, also when the page still holds one', () => {
+    for (const name of ['navigating', 'just_started', 'no_urdf']) {
+      const layer = courseLayer(ego(name), prepared());
+      assert.equal(layer.status, 'none', name);
+      assert.equal(layer.offered, false, name);
+      assert.equal(coursePoseFor(layer, resolveView('map', ego(name))), null, name);
+    }
+    // A frame without an id is no map either.
+    const noId = ego('on_course');
+    noId.semanticMapPose.id = 0;
+    assert.equal(courseLayer(noId, prepared()).status, 'none');
+    assert.equal(courseFrameOf(noId), null);
+  });
+  test('not placed yet: only the course view draws the map, in its own frame', () => {
+    const layer = courseLayer(ego('course_not_placed'), prepared());
+    assert.equal(layer.status, 'not_placed');
+    assert.equal(layer.ready, true);
+    assert.equal(layer.placed, false);
+    assert.equal(layer.legend, 'position not known yet');
+    for (const mode of ['rover', 'odom', 'map']) {
+      assert.equal(coursePoseFor(layer, resolveView(mode, ego('course_not_placed'))), null, mode);
+    }
+    const resolved = resolveView('course', ego('course_not_placed'));
+    assert.deepEqual(coursePoseFor(layer, resolved), { frame: 'course', x: 0, y: 0, yaw: 0 });
+  });
+  test('a map in another frame than the rover reports is not placed', () => {
+    const layer = courseLayer(ego('on_course'), prepareCourse({ ...hall(), frameId: 'track' }));
+    assert.equal(layer.status, 'not_placed');
+    assert.equal(layer.ready, false);
+    assert.match(layer.text, /the map is in track, the rover is placed in course/);
+  });
+});
+
+describe('placing the course map in each view', () => {
+  // A 600 x 400 plot at the 4 m zoom: 60 px per metre, the rover at (300, 240).
+  const at = (mode, state = ego('on_course')) => {
+    const resolved = resolveView(mode, state);
+    const t = makeTransform({ width: 600, height: 400, rangeM: 4, rotation: resolved.rotation });
+    const layer = courseLayer(state, prepared());
+    return { t, resolved, pose: coursePoseFor(layer, resolved) };
+  };
+  const onScreen = ({ t, pose }, [x, y]) => {
+    const b = frameToBase(pose, x, y);
+    return t.toScreen(b.x, b.y);
+  };
+  const viaMatrix = ({ t, pose }, [x, y]) => applyMatrix(frameMatrix(pose, t), x, y);
+
+  test('course view: the course is drawn as it is, x right and y up', () => {
+    // 3.0 m left of the rover and 0.825 m above it, at 60 px per metre.
+    const view = at('course');
+    const [sx, sy] = onScreen(view, STOP);
+    close(sx, 300 - 3.0 * 60, 1e-6, 'sx');
+    close(sy, 240 - 0.825 * 60, 1e-6, 'sy');
+    const [mx, my] = viaMatrix(view, STOP);
+    close(mx, 120, 1e-6); close(my, 190.5, 1e-6);
+    const m = frameMatrix(view.pose, view.t);
+    close(m[1], 0, 1e-9, 'no turn'); close(m[2], 0, 1e-9, 'no turn');
+  });
+  test('rover view: the same point behind and to the left of the rover', () => {
+    // In base_link: 2.185 m behind, 2.215 m left (the rover heads 0.524 rad on the course).
+    const view = at('rover');
+    const [mx, my] = viaMatrix(view, STOP);
+    close(mx, 167.079, 1e-3, 'sx: 2.215 m left of the rover');
+    close(my, 371.081, 1e-3, 'sy: 2.185 m behind it');
+  });
+  test('map view: the course turned by about 20 degrees', () => {
+    const view = at('map');
+    const [mx, my] = viaMatrix(view, STOP);
+    close(mx, 113.866, 1e-3, 'sx');
+    close(my, 254.292, 1e-3, 'sy');
+    // The same as the course offset turned by map -> course's 19.8 degrees,
+    // within the poses' rounding to a millimetre and a milliradian.
+    const angle = (19.8 * Math.PI) / 180;
+    const dx = Math.cos(angle) * -3.0 - Math.sin(angle) * 0.825;
+    const dy = Math.sin(angle) * -3.0 + Math.cos(angle) * 0.825;
+    close(mx, 300 + dx * 60, 0.5, 'turned by 19.8 degrees');
+    close(my, 240 - dy * 60, 0.5, 'turned by 19.8 degrees');
+    // The course's x axis points 19.8 degrees above the screen's x axis.
+    const m = frameMatrix(view.pose, view.t);
+    close(Math.atan2(-m[1], m[0]), angle, 1e-3, 'turn');
+    // Not mirrored: the course's y axis is its x axis turned a quarter left.
+    const cross = m[0] * -m[3] - -m[1] * m[2];
+    assert.ok(cross > 0, 'y is left of x on screen');
+  });
+  test('odom view: odom = map in this sample, so the same as the map view', () => {
+    const [ox, oy] = viaMatrix(at('odom'), STOP);
+    const [mx, my] = viaMatrix(at('map'), STOP);
+    close(ox, mx, 1e-9); close(oy, my, 1e-9);
+  });
+  test('the matrix puts every outline point where toScreen does, in every view', () => {
+    for (const mode of ['rover', 'odom', 'map', 'course']) {
+      const view = at(mode);
+      for (const shape of prepared().shapes) {
+        for (const point of shape.points) {
+          const [ex, ey] = onScreen(view, point);
+          const [mx, my] = viaMatrix(view, point);
+          close(mx, ex, 1e-6, `${mode} x`);
+          close(my, ey, 1e-6, `${mode} y`);
+        }
+      }
+    }
+  });
+  test('the rover sits on the same spot of the course in every view', () => {
+    // The rover's own point (base_link origin) is its course position.
+    for (const mode of ['rover', 'odom', 'map', 'course']) {
+      const view = at(mode);
+      const [mx, my] = viaMatrix(view, [3.6, -1.905]);
+      close(mx, view.t.ox, 1e-6, mode); close(my, view.t.oy, 1e-6, mode);
+    }
+  });
+  test('course view without the rover\'s position: the course in its own frame, held over its middle', () => {
+    const state = ego('course_not_placed');
+    const resolved = resolveView('course', state);
+    const course = prepared();
+    const anchor = viewAnchor(resolved, true, 600, 400, course.centre);
+    assert.deepEqual([anchor.sx, anchor.sy], [300, 200], 'held, even with Follow rover on');
+    const t = makeTransform({ width: 600, height: 400, rangeM: 4, rotation: resolved.rotation, anchor });
+    close(t.scale, 50, 1e-9);
+    const pose = coursePoseFor(courseLayer(state, course), resolved);
+    const [cx, cy] = applyMatrix(frameMatrix(pose, t), course.centre.x, course.centre.y);
+    close(cx, 300, 1e-9); close(cy, 200, 1e-9);
+    // The hall's corner (5.9, 4.0): 5.9 m right of the middle, 3.725 m above it.
+    const [hx, hy] = applyMatrix(frameMatrix(pose, t), 5.9, 4.0);
+    close(hx, 300 + 5.9 * 50, 1e-9); close(hy, 200 - 3.725 * 50, 1e-9);
+  });
+  test('course view held with the rover placed: the middle of the course stays put', () => {
+    const state = ego('on_course');
+    const resolved = resolveView('course', state);
+    const anchor = viewAnchor(resolved, false, 600, 400, prepared().centre);
+    const t = makeTransform({ width: 600, height: 400, rangeM: 4, rotation: resolved.rotation, anchor });
+    const [cx, cy] = applyMatrix(frameMatrix(resolved.pose, t), 0, 0.275);
+    close(cx, 300, 1e-6); close(cy, 200, 1e-6);
+    // The rover is drawn where it stands: 3.6 m right of the middle, 2.18 m below it.
+    close(t.ox, 300 + 3.6 * 50, 1e-6); close(t.oy, 200 + (1.905 + 0.275) * 50, 1e-6);
+    // Following, the rover sits at the usual spot.
+    assert.deepEqual(viewAnchor(resolved, true, 600, 400, prepared().centre), { x: 0, y: 0, sx: 300, sy: 240 });
+  });
+});
+
+describe('how each kind of outline looks', () => {
+  const shape = (kind, extra = {}) => ({ kind, colour: '#ebebe6', width: 0, closed: false, ...extra });
+  test('painted lines in their paint colour and true width, never thinner than the floor in pixels', () => {
+    const near = courseStyle(shape('line', { width: 0.02 }), 200);
+    assert.equal(near.stroke, '#ebebe6');
+    close(near.width, 0.02, 1e-12, 'true width at 200 px/m: 4 px');
+    assert.equal(near.casing, true);
+    const far = courseStyle(shape('line', { width: 0.02 }), 15);
+    close(far.width, PAINT_MIN_PX / 15, 1e-12, 'zoomed out: the floor in pixels');
+    const stop = courseStyle(shape('stop_line', { colour: '#d72d28', width: 0.04 }), 60);
+    assert.equal(stop.stroke, '#d72d28');
+    close(stop.width, STOP_LINE_MIN_PX / 60, 1e-12, '0.04 m is 2.4 px at 60 px/m: 3 px');
+    close(courseStyle(shape('stop_line', { width: 0.04 }), 200).width, 0.04, 1e-12);
+    assert.match(stop.className, /ego-course-stop/);
+  });
+  test('lane centres faint and dotted, turns through a junction fainter, in the page\'s colour', () => {
+    const lane = courseStyle(shape('lane_centre'), 60);
+    const turn = courseStyle(shape('junction_path'), 60);
+    assert.equal(lane.className, 'ego-course-lane');
+    assert.equal(turn.className, 'ego-course-junction');
+    assert.equal(lane.stroke, null);
+    assert.ok(lane.dash && turn.dash, 'dotted');
+    assert.equal(lane.fill, false);
+    // 1.6 px wide at any zoom.
+    close(lane.width * 60, 1.6, 1e-9);
+    close(courseStyle(shape('lane_centre'), 15).width * 15, 1.6, 1e-9);
+  });
+  test('bays, the floor and pillars are areas when closed', () => {
+    for (const kind of ['bay', 'floor', 'obstacle']) {
+      assert.equal(courseStyle(shape(kind, { closed: true }), 60).fill, true, kind);
+      assert.equal(courseStyle(shape(kind, { closed: false }), 60).fill, false, `${kind} open`);
+      assert.equal(courseStyle(shape(kind, { closed: true }), 60).stroke, null, `${kind}: the page's colour`);
+    }
+    assert.equal(courseStyle(shape('floor', { closed: true }), 60).className, 'ego-course-floor');
+    assert.ok(courseStyle(shape('bay', { closed: true }), 60).dash, 'a bay\'s edge is dashed');
+  });
+  test('markers thick, places as a dot with a tick, an unknown kind as a thin neutral line', () => {
+    close(courseStyle(shape('marker'), 60).width * 60, 4, 1e-9);
+    assert.equal(courseStyle(shape('place'), 60).className, 'ego-course-place');
+    const other = courseStyle(shape('speed_bump'), 60);
+    assert.equal(other.className, 'ego-course-other');
+    close(other.width * 60, 1, 1e-9);
+    assert.equal(other.stroke, null);
+    assert.equal(other.casing, false);
+  });
+});
+
+describe('what the plot draws for the course map', () => {
+  const drawing = (rangeM, mode = 'course') => {
+    const state = ego('on_course');
+    const resolved = resolveView(mode, state);
+    const t = makeTransform({ width: 600, height: 400, rangeM, rotation: resolved.rotation });
+    return courseDrawing(prepared(), coursePoseFor(courseLayer(state, prepared()), resolved), t);
+  };
+  test('every outline, painted ones with a casing under them, a dot for the place', () => {
+    const { items } = drawing(4);
+    const classes = items.map((item) => item.className.split(' ')[0]);
+    assert.equal(classes.filter((name) => name === 'ego-course-casing').length, 3, 'two lines and the stop line');
+    assert.equal(classes[0], 'ego-course-floor', 'the floor at the bottom');
+    const casing = items.findIndex((item) => item.className === 'ego-course-casing');
+    assert.equal(items[casing + 1].className, 'ego-course-paint', 'the paint right above its casing');
+    close(items[casing].width - items[casing + 1].width, 2 / 60, 1e-12, 'one pixel either side');
+    const place = items.find((item) => item.className === 'ego-course-place');
+    assert.deepEqual([place.circle.cx, place.circle.cy], [-2.3, -2.2]);
+    close(place.circle.r * 60, 3.5, 1e-9);
+  });
+  test('a marker plate shorter than a few pixels is drawn longer, centred on it', () => {
+    const far = drawing(16);
+    const marker = far.items.find((item) => item.className === 'ego-course-marker');
+    const [x0, y0, x1, y1] = marker.d.replace('M', '').split(/L| /).map(Number);
+    const t = makeTransform({ width: 600, height: 400, rangeM: 16, rotation: 0 });
+    close(Math.hypot(x1 - x0, y1 - y0) * t.scale, 9, 1e-3, 'at least 9 px');
+    close((x0 + x1) / 2, -1.0, 1e-3); close((y0 + y1) / 2, 3.05, 1e-3);
+  });
+  test('names only when zoomed in enough, places and markers first, through the page\'s label placement', () => {
+    // The course view held over the whole hall at 4 m: 50 px per metre.
+    const state = ego('on_course');
+    const resolved = resolveView('course', state);
+    const anchor = viewAnchor(resolved, false, 600, 400, prepared().centre);
+    const t = makeTransform({ width: 600, height: 400, rangeM: 4, rotation: resolved.rotation, anchor });
+    const { labels } = courseDrawing(prepared(), resolved.pose, t);
+    assert.deepEqual(labels.map((label) => label.text), ['start', 'marker 7', 'P1', 'pillar_c', 'bump', 'hall']);
+    assert.ok(labels.every((label) => label.className.includes('ego-course-label')));
+    const placed = placeLabels(labels, 600, 400);
+    assert.ok(placed.length >= 5, placed.map((label) => label.text).join());
+    // Zoomed out to 16 m (15 px per metre) the names are left out.
+    assert.ok(t.scale >= COURSE_LABEL_MIN_SCALE);
+    assert.deepEqual(drawing(16).labels, []);
+  });
+  test('nothing without a pose or a map', () => {
+    const t = plot(4);
+    assert.equal(courseDrawing(null, { x: 0, y: 0, yaw: 0 }, t), null);
+    assert.equal(courseDrawing(prepared(), null, t), null);
+  });
+});
+
+describe('the course view in the view switch', () => {
+  test('offered only while the rover holds a course map', () => {
+    assert.deepEqual(viewOptions(ego('navigating')).map((option) => option.mode), ['rover', 'odom', 'map']);
+    const options = viewOptions(ego('on_course'));
+    assert.deepEqual(options.map((option) => option.mode), ['rover', 'odom', 'map', 'course']);
+    assert.deepEqual(options[3], {
+      mode: 'course', frame: 'course', label: 'course', available: true,
+      title: 'course: the course map stays put, the view follows the rover',
+    });
+    const unplaced = viewOptions(ego('course_not_placed'))[3];
+    assert.equal(unplaced.available, true, 'drawn without the rover');
+    assert.match(unplaced.title, /position on it is not known yet/);
+  });
+  test('a course map in the map or odom frame gets no view of its own', () => {
+    const inMap = ego('on_course');
+    inMap.semanticMapPose.frame = 'map';
+    assert.equal(viewOptions(inMap).length, 3);
+    inMap.semanticMapPose.frame = 'odom';
+    assert.equal(viewOptions(inMap).length, 3);
+  });
+  test('the course view: the rover placed, or the course in its own frame without it', () => {
+    const placed = resolveView('course', ego('on_course'));
+    assert.equal(placed.mode, 'course');
+    assert.equal(placed.frame, 'course');
+    assert.equal(placed.roverPlaced, true);
+    assert.deepEqual(placed.pose, { frame: 'course', x: 3.6, y: -1.905, yaw: 0.524 });
+    close(placed.rotation, 0.524);
+    const unplaced = resolveView('course', ego('course_not_placed'));
+    assert.equal(unplaced.mode, 'course');
+    assert.equal(unplaced.roverPlaced, false);
+    assert.deepEqual(unplaced.pose, { frame: 'course', x: 0, y: 0, yaw: 0 });
+    assert.equal(unplaced.rotation, 0);
+    assert.equal(unplaced.fallbackFrom, null);
+    // The other views always have the rover placed.
+    assert.equal(resolveView('map', ego('on_course')).roverPlaced, true);
+    assert.equal(resolveView('rover', ego('on_course')).roverPlaced, true);
+  });
+  test('without a course map the course view falls back to map and says so', () => {
+    const resolved = resolveView('course', ego('navigating'));
+    assert.equal(resolved.mode, 'map');
+    assert.equal(resolved.fallbackFrom, 'course');
+    assert.equal(fallbackNote(resolved),
+      'The course view is not offered: the rover holds no course map now. Showing map instead.');
+    assert.equal(resolveView('course', ego('just_started')).mode, 'rover');
+    assert.equal(savedView('course'), 'course');
+  });
+  test('the fall-back note of the other views reads as before', () => {
+    assert.equal(fallbackNote(resolveView('map', ego('no_map_position'))),
+      'The map view cannot be drawn: the rover has no map position now (SLAM gives no map to base_link transform). '
+      + 'Showing odom instead.');
+    assert.equal(fallbackNote(resolveView('map', ego('navigating'))), null);
+  });
+  test('the axes key, the origin glyph and the rover marker in the course view', () => {
+    const resolved = resolveView('course', ego('on_course'));
+    const t = turned(resolved.rotation, 8);
+    assert.deepEqual(axesKey(t, resolved), { label: 'course', xAngle: 0, yAngle: -Math.PI / 2 });
+    const origin = frameOriginMarker(resolved, t);
+    assert.equal(origin.frame, 'course');
+    assert.equal(origin.inside, true);
+    // The course origin is 3.6 m left of the rover and 1.905 m above it.
+    close(origin.sx, t.ox - 3.6 * t.scale, 1e-6); close(origin.sy, t.oy - 1.905 * t.scale, 1e-6);
+    assert.equal(roverMarkerLabel({ inside: false, sx: 10, sy: 10, distanceM: 2.5, pointerAngle: Math.PI }, t, 'the middle').text,
+      'rover 2.5 m from the middle');
+  });
+  test('the driven trail and the costmap are placed in the course view like in any other', () => {
+    const state = ego('on_course');
+    const resolved = resolveView('course', state);
+    const t = turned(resolved.rotation, 4);
+    // The trail is kept in odom and drawn in base_link: a point 1 m behind
+    // the rover in odom is drawn 1 m behind it, along its course heading.
+    const behind = { ...state.odomPose };
+    behind.x -= Math.cos(behind.yaw);
+    behind.y -= Math.sin(behind.yaw);
+    const line = trailInBase([{ ...behind, t: 0 }, { ...state.odomPose, t: 1 }], state);
+    const [sx, sy] = t.toScreen(line.x[0], line.y[0]);
+    close(sx, t.ox - Math.cos(0.524) * t.scale, 1e-3); close(sy, t.oy + Math.sin(0.524) * t.scale, 1e-3);
+  });
+});
+
+describe('goals in the course view', () => {
+  const state = () => ego('on_course');
+  const courseView = () => {
+    const resolved = resolveView('course', state());
+    return { resolved, t: makeTransform({ width: 600, height: 400, rangeM: 4, rotation: resolved.rotation }) };
+  };
+  test('a click fixes the goal in the course frame, and it goes out in that frame', () => {
+    const { t } = courseView();
+    // The stop line's start on screen: (120, 190.5).
+    const anchor = goalAnchor(120, 190.5, t, state(), 'course');
+    assert.equal(anchor.frame, 'course');
+    close(anchor.x, 0.6, 1e-9); close(anchor.y, -1.08, 1e-9);
+    // Dragged to the right on screen: facing along the course's x axis.
+    const goal = goalWithHeading(anchor, { sx: 120, sy: 190.5 }, { sx: 160, sy: 190.5 }, t, state());
+    close(goal.yaw, 0, 1e-9);
+    // As it goes over the wire (JSON has no -0).
+    assert.deepEqual(JSON.parse(JSON.stringify(goalCommandParams(goal))),
+      { latitude: 0.6, longitude: -1.08, altitude: 0, yaw_deg: 0, frame_id: 'course' });
+    const shown = pendingGoalView(goal, state(), t);
+    assert.equal(shown.placed, true);
+    close(shown.sx, 120, 1e-6); close(shown.sy, 190.5, 1e-6);
+    assert.match(shown.text, / · in course$/);
+  });
+  test('the frame each view sends goals in', () => {
+    const t = plot();
+    const s = state();
+    assert.equal(fixedFrameOf(s, null).frame, 'map', 'rover view: map');
+    assert.equal(fixedFrameOf(s, 'odom').frame, 'odom');
+    assert.equal(fixedFrameOf(s, 'map').frame, 'map');
+    assert.equal(fixedFrameOf(s, 'course').frame, 'course');
+    assert.equal(goalAnchor(t.ox, t.oy, t, s, 'course').frame, 'course');
+  });
+  test('without the rover\'s position on the course there is no course goal', () => {
+    const s = ego('course_not_placed');
+    assert.equal(poseIn(s, 'course'), null);
+    // fixedFrameOf would fall back to map: the page keeps the goal tool off
+    // in this view (resolveView says the rover is not placed).
+    assert.equal(resolveView('course', s).roverPlaced, false);
+    const goal = { frame: 'course', x: 0.6, y: -1.08, yaw: 0 };
+    const shown = pendingGoalView(goal, s, plot());
+    assert.equal(shown.placed, false);
+    assert.match(shown.text, /position in course is unknown now/);
+  });
+});
+
+describe('the card with a course map', () => {
+  test('placed: the course position and the map in the readouts, no note', () => {
+    const card = buildEgoView({ ego: ego('on_course'), link: LIVE, course: prepared() });
+    assert.equal(card.course.status, 'ok');
+    assert.equal(card.coursePosition, 'x 3.60  y -1.91  30°');
+    assert.ok(!card.notes.some((note) => note.topic === 'course'));
+  });
+  test('not placed yet: a plain note', () => {
+    const card = buildEgoView({ ego: ego('course_not_placed'), link: LIVE, course: prepared() });
+    assert.equal(card.coursePosition, 'not known yet');
+    const note = card.notes.find((item) => item.topic === 'course');
+    assert.equal(note.tone, 'idle');
+    assert.ok(note.text.startsWith(`${COURSE_NOT_PLACED}:`), note.text);
+    assert.match(note.text, /drawn only in the course view, without the rover/);
+    // Before the page has the map there is nothing to say about it yet.
+    assert.ok(!buildEgoView({ ego: ego('course_not_placed'), link: LIVE }).notes.some((item) => item.topic));
+  });
+  test('a rover without a course map: the card is as before', () => {
+    for (const name of Object.keys(samples).filter((key) => !key.startsWith('on_course') && !key.startsWith('course_'))) {
+      const card = buildEgoView({ ego: ego(name), link: LIVE, course: prepared() });
+      assert.equal(card.course.offered, false, name);
+      assert.equal(card.coursePosition, null, name);
+      assert.deepEqual(card.notes, view(name).notes, name);
+    }
   });
 });

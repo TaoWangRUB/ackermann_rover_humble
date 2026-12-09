@@ -5,6 +5,7 @@
 #include <rover_monitor/msg/rover_health.hpp>
 #include <rover_monitor/msg/nav2_status.hpp>
 #include <rover_monitor/msg/ego_costmap.hpp>
+#include <rover_monitor/msg/ego_semantic_map.hpp>
 #include <rover_monitor/msg/ego_state.hpp>
 #include <rover_monitor/network_files.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
@@ -55,6 +56,11 @@ private:
   // as it comes on ego_costmap_topic_ (QoS telemetry_qos_, not retained).
   void on_ego_costmap(rover_monitor::msg::EgoCostmap::ConstSharedPtr msg);
   std::string serialise_ego_costmap(const rover_monitor::msg::EgoCostmap & msg) const;
+  // The ego view's semantic map (EgoProbe, /monitor/ego_semantic_map): sent
+  // on as it comes on ego_semantic_map_topic_ (QoS telemetry_qos_, not
+  // retained). The probe repeats it every ego.semantic_map_period_s.
+  void on_ego_semantic_map(rover_monitor::msg::EgoSemanticMap::ConstSharedPtr msg);
+  std::string serialise_ego_semantic_map(const rover_monitor::msg::EgoSemanticMap & msg) const;
   void connect_mqtt();
   void on_nav2_status_timer();
   void publish_nav2_status();
@@ -138,6 +144,9 @@ private:
   std::string ego_topic_{"rover/health/ego"};
   rclcpp::Subscription<rover_monitor::msg::EgoCostmap>::SharedPtr ego_costmap_sub_;
   std::string ego_costmap_topic_{"rover/health/ego_costmap"};
+  rclcpp::Subscription<rover_monitor::msg::EgoSemanticMap>::SharedPtr ego_semantic_map_sub_;
+  std::string ego_semantic_map_topic_{"rover/health/ego_semantic_map"};
+  uint32_t ego_semantic_map_logged_id_{0};  // the last map whose size was logged
 
   // Callback group
   rclcpp::CallbackGroup::SharedPtr cb_group_;

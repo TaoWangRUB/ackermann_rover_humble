@@ -255,6 +255,17 @@ message EgoState {
   float odom_pose_x = 33;
   float odom_pose_y = 34;
   float odom_pose_yaw = 35;  // rad
+  // base_link in the semantic map's frame (EgoSemanticMap,
+  // rover/health/ego_semantic_map), to place that map under the rover at this
+  // message's rate. semantic_map_frame is empty and semantic_map_id is 0 while
+  // the rover holds no semantic map. The pose is invalid while the map's frame
+  // cannot be placed (on a course: until the rover has seen enough markers).
+  bool semantic_map_pose_valid = 36;
+  string semantic_map_frame = 37;
+  uint32 semantic_map_id = 38;  // EgoSemanticMap.id of the map the rover holds
+  float semantic_map_x = 39;
+  float semantic_map_y = 40;
+  float semantic_map_yaw = 41;  // rad
 }
 
 // Nav2's costmap around the rover (ego_probe, rover/health/ego_costmap): once
@@ -279,6 +290,49 @@ message EgoCostmap {
   // 3 obstacle (lethal), 4 unknown.
   string encoding = 12;
   bytes cells = 13;
+}
+
+// One outline of the semantic map, seen from above.
+message EgoSemanticShape {
+  // What the outline is. A page draws a kind it does not know as a thin line.
+  //   "line"           a painted line
+  //   "stop_line"      a painted stop line
+  //   "lane_centre"    the middle of a driving lane (not painted)
+  //   "junction_path"  the middle of a turn through a junction (not painted)
+  //   "bay"            a parking bay; label: its name
+  //   "floor"          the floor the rover can use (a hall inside its walls);
+  //                    label: the name of the place or course
+  //   "obstacle"       a fixed object on the floor (a pillar); label: its name
+  //   "marker"         a visual marker's plate: two points, its two side
+  //                    edges; label: its id
+  //   "place"          a named pose: two points, the position and a point
+  //                    0.25 m ahead of it; label: its name
+  string kind = 1;
+  string label = 2;         // may be empty
+  // 0xRRGGBB as the source gave it: for "line" and "stop_line" the paint's
+  // colour. For the other kinds a page may choose its own.
+  uint32 rgb = 3;
+  float width = 4;          // m: the painted width of a line; 0 when not given
+  // x0, y0, x1, y1, ... in EgoSemanticMap.frame_id, metres. An outline whose
+  // last point repeats its first is closed (an area).
+  repeated float xy = 5;
+}
+
+// What the rover was given about the place it drives in (a course's lanes,
+// stop lines, parking bays, markers and named places), as outlines in the
+// map's own fixed frame (ego_probe, rover/health/ego_semantic_map). It is
+// given, not sensed, and does not change while the rover drives: sent when it
+// arrives or changes, and again every ego.semantic_map_period_s for a Control
+// Center that connected later. Each EgoState carries base_link's pose in
+// frame_id (semantic_map_*), so the page places the map under the rover.
+message EgoSemanticMap {
+  // A checksum of frame_id and the shapes, never 0: the same map keeps its id
+  // across restarts. EgoState.semantic_map_id names the map the rover holds.
+  uint32 id = 1;
+  int64 timestamp = 2;      // ms, when this message was sent
+  string source_topic = 3;  // e.g. "/semantic_map/markers"
+  string frame_id = 4;      // the map's fixed frame, e.g. "course"
+  repeated EgoSemanticShape shapes = 5;
 }
 
 // --- v1.2.0: Command System ---

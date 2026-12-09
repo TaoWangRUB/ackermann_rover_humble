@@ -29,6 +29,13 @@
   --ego-cmd: #338ced;
   --ego-meas: #e76624;
   --ego-plan: #00a888;
+  /* Course map: the floor a shade off the panel (white and yellow paint show on
+     it), a thin dark edge under painted lines (no use on a dark floor), the
+     markers' magenta, parking bays a faint tint. */
+  --course-floor: #1c252f;
+  --course-casing: rgba(0, 0, 0, 0);
+  --course-marker: #e46aa8;
+  --course-bay: rgba(220, 231, 239, 0.07);
   --font-ui: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
   --radius: 6px;
@@ -56,11 +63,19 @@
     --ego-cmd: #257de0;
     --ego-meas: #f47230;
     --ego-plan: #00b894;
+    --course-floor: #d3d9df;
+    --course-casing: rgba(20, 33, 44, 0.5);
+    --course-marker: #b42d78;
+    --course-bay: rgba(20, 33, 44, 0.06);
   }
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
+  --course-floor: #d3d9df;
+  --course-casing: rgba(20, 33, 44, 0.5);
+  --course-marker: #b42d78;
+  --course-bay: rgba(20, 33, 44, 0.06);
   --bg: #f2f5f7;
   --panel: #ffffff;
   --panel-2: #eef2f5;
@@ -327,6 +342,28 @@ h1, h2, h3, p { margin: 0; }
 .ego-cost-near { fill-opacity: 0.12; }
 .ego-cost-tooClose { fill-opacity: 0.3; }
 .ego-cost-obstacle { fill-opacity: 0.7; }
+/* The course map under everything: the floor, painted lines in their own
+   colours (stroke and width are set on each path, in metres), the rest in the
+   page's colours. Nothing here may set stroke-width or stroke-dasharray: they
+   are the true widths, scaled by the map's matrix. */
+.ego-course { pointer-events: none; }
+.ego-course path { stroke-linecap: round; stroke-linejoin: round; }
+.ego-course-floor { fill: var(--course-floor); stroke: var(--muted); stroke-opacity: 0.8; }
+.ego-course-bay { fill: var(--course-bay); stroke: var(--muted); }
+.ego-course .ego-course-bay { stroke-linecap: butt; }
+.ego-course-obstacle { fill: var(--ink); fill-opacity: 0.32; stroke: var(--ink); stroke-opacity: 0.6; }
+.ego-course-paint { fill: none; }
+.ego-course-casing { fill: none; stroke: var(--course-casing); }
+.ego-course-lane { fill: none; stroke: var(--muted); stroke-opacity: 0.6; }
+.ego-course-junction { fill: none; stroke: var(--muted); stroke-opacity: 0.35; }
+.ego-course-marker { fill: none; stroke: var(--course-marker); }
+.ego-course .ego-course-marker { stroke-linecap: butt; }
+.ego-course-place { fill: none; stroke: var(--ink); }
+.ego-course-dot { fill: var(--ink); stroke: none; }
+.ego-course-other { fill: none; stroke: var(--muted); }
+.ego-course .ego-course-nofill { fill: none; }
+.ego-swatch .ego-course-floor { stroke-opacity: 0.5; }
+.ego-label.ego-course-label { fill: var(--muted); font-weight: 500; font-size: 10.5px; }
 .ego-key-toggle { cursor: pointer; }
 .ego-key-toggle input { margin: 0 2px 0 0; accent-color: var(--accent); }
 /* The goal tool: click to place a Nav2 goal, drag for its heading. */

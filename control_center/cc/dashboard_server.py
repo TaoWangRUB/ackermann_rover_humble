@@ -7,7 +7,7 @@ import socket
 import sys
 from typing import Any
 
-from cc.ego import costmap_to_dict, ego_to_dict
+from cc.ego import costmap_to_dict, ego_to_dict, semantic_map_to_dict
 from cc.event_bus import EventBus
 from cc.telemetry_cache import TelemetryCache
 
@@ -158,10 +158,13 @@ class DashboardServer:
         self._cmd_ack_ws_clients: set[Any] = set()
         self._ego_ws_clients: set[Any] = set()
         self._ego_costmap_ws_clients: set[Any] = set()
-        # Latest motion state and costmap (ego view) as the page reads them;
-        # None until the rover sends one (older rover software never does).
+        self._ego_semantic_map_ws_clients: set[Any] = set()
+        # Latest motion state, costmap and semantic map (ego view) as the page
+        # reads them; None until the rover sends one (older rover software
+        # never does).
         self._ego: dict | None = None
         self._ego_costmap: dict | None = None
+        self._ego_semantic_map: dict | None = None
         self._hw_mode: dict[str, str] = {}
 
         if HAS_FASTAPI:
@@ -176,6 +179,7 @@ class DashboardServer:
         bus.subscribe("evt.px4_hw", self._on_px4_hw)
         bus.subscribe("evt.ego", self._on_ego)
         bus.subscribe("evt.ego_costmap", self._on_ego_costmap)
+        bus.subscribe("evt.ego_semantic_map", self._on_ego_semantic_map)
 
     def _build_app(self) -> None:
         self._app = FastAPI(title="Rover Control Center")
@@ -247,6 +251,12 @@ class DashboardServer:
         async def get_ego_costmap() -> dict:
             # The latest costmap around the rover, or {} before the first one.
             return self._ego_costmap or {}
+
+        @self._app.get("/api/ego_semantic_map")
+        async def get_ego_semantic_map() -> dict:
+            # The latest semantic map (a course's lanes, bays, markers), or {}
+            # before the first one.
+            return self._ego_semantic_map or {}
 
         @self._app.get("/api/health/history")
         async def get_health_history() -> dict:
@@ -328,6 +338,20 @@ class DashboardServer:
             except WebSocketDisconnect:
                 self._ego_costmap_ws_clients.discard(ws)
 
+        @self._app.websocket("/ws/ego_semantic_map")
+        async def ws_ego_semantic_map(ws: WebSocket) -> None:
+            await ws.accept()
+            self._ego_semantic_map_ws_clients.add(ws)
+            try:
+                # The last map first: the rover repeats it only every few
+                # seconds, and a page should not wait for that.
+                if self._ego_semantic_map is not None:
+                    await ws.send_text(json.dumps(self._ego_semantic_map, separators=(",", ":")))
+                while True:
+                    await ws.receive_text()
+            except WebSocketDisconnect:
+                self._ego_semantic_map_ws_clients.discard(ws)
+
         @self._app.websocket("/ws/cmd_ack")
         async def ws_cmd_ack(ws: WebSocket) -> None:
             await ws.accept()
@@ -377,6 +401,12 @@ class DashboardServer:
             return
         self._ego_costmap = costmap_to_dict(data)
         await self._send_to_each(self._ego_costmap_ws_clients, self._ego_costmap)
+
+    async def _on_ego_semantic_map(self, data: Any = None, **kwargs: Any) -> None:
+        if data is None:
+            return
+        self._ego_semantic_map = semantic_map_to_dict(data)
+        await self._send_to_each(self._ego_semantic_map_ws_clients, self._ego_semantic_map)
 
     @staticmethod
     async def _send_to_each(clients: set[Any], message: dict) -> None:

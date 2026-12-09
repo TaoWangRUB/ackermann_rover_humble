@@ -22,6 +22,13 @@
 // not move) and publishes it on /monitor/ego_costmap (EgoCostmap): one class
 // per cell, zlib-compressed, ego.costmap_rate_hz while active and every
 // ego.costmap_idle_period_s otherwise. Sent as rover/health/ego_costmap.
+//
+// And the semantic map it was given (ego.semantic_map_topic, a
+// visualization_msgs/MarkerArray, reliable + transient local: a course's
+// lines, lanes, bays, markers and places; rules in ego_semantic_map.hpp),
+// published on /monitor/ego_semantic_map (EgoSemanticMap) when it arrives or
+// changes and every ego.semantic_map_period_s; each EgoState carries
+// base_link's pose in the map's frame. Sent as rover/health/ego_semantic_map.
 
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
@@ -35,9 +42,13 @@
 #include <tf2/LinearMath/Vector3.h>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <rover_monitor/msg/ego_costmap.hpp>
 #include <rover_monitor/msg/ego_path.hpp>
+#include <rover_monitor/msg/ego_semantic_map.hpp>
 #include <rover_monitor/msg/ego_state.hpp>
+
+#include "rover_monitor/ego_semantic_map.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -93,6 +104,13 @@ private:
   // active, every costmap_idle_period_s_ otherwise, and not when Nav2 has not
   // changed it for costmap_max_age_s_ (its sensor or Nav2 itself stopped).
   void maybe_publish_costmap(bool active, Clock::time_point now);
+  // A new MarkerArray from the map source: kept when it follows the marker
+  // rules (an empty or refused one means no map) and sent at once if it
+  // differs from the map held.
+  void on_semantic_markers(visualization_msgs::msg::MarkerArray::ConstSharedPtr msg);
+  // Publishes the semantic map when it changed or semantic_map_period_s has
+  // passed since it last went out.
+  void maybe_publish_semantic_map(Clock::time_point now);
   void on_timer();
 
   // A path is recent while younger than max_age_s.
@@ -128,6 +146,9 @@ private:
   double costmap_idle_period_s_{5.0};  // 0: only while active
   double costmap_max_age_s_{5.0};
   uint32_t costmap_downsample_{1};
+  std::string semantic_map_topic_;  // empty: no semantic map
+  double semantic_map_period_s_{10.0};  // 0: only when it arrives or changes
+  std::size_t semantic_map_max_points_{4000};
 
   // State. All callbacks run in cb_group_ (mutually exclusive): no locks.
   bool cmd_received_{false};
@@ -147,6 +168,14 @@ private:
   bool costmap_sent_{false};
   Clock::time_point costmap_sent_at_{};
   int32_t costmap_seq_{0};
+  ego::SemanticMap semantic_map_;  // id 0: none
+  bool semantic_map_due_{false};   // changed since it last went out
+  Clock::time_point semantic_map_sent_at_{};
+  // One warning per rule a marker broke, not one per message.
+  bool semantic_warned_type_{false};
+  bool semantic_warned_pose_{false};
+  bool semantic_warned_frame_{false};
+  bool semantic_warned_points_{false};
   int32_t seq_{0};
   uint64_t tick_{0};
 
@@ -162,6 +191,8 @@ private:
   rclcpp::Subscription<map_msgs::msg::OccupancyGridUpdate>::SharedPtr costmap_update_sub_;
   rclcpp::Publisher<rover_monitor::msg::EgoState>::SharedPtr pub_;
   rclcpp::Publisher<rover_monitor::msg::EgoCostmap>::SharedPtr costmap_pub_;
+  rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr semantic_map_sub_;
+  rclcpp::Publisher<rover_monitor::msg::EgoSemanticMap>::SharedPtr semantic_map_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 

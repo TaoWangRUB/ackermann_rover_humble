@@ -56,3 +56,15 @@ string odom_frame
 float32 odom_pose_x       # [m]
 float32 odom_pose_y
 float32 odom_pose_yaw     # [rad]
+
+# base_link in the semantic map's frame (EgoSemanticMap,
+# /monitor/ego_semantic_map), to place that map under the rover at this
+# message's rate. semantic_map_frame is empty and semantic_map_id is 0 while
+# the rover holds no semantic map. The pose is invalid while the map's frame
+# cannot be placed (on a course: until the rover has seen enough markers).
+bool semantic_map_pose_valid
+string semantic_map_frame
+uint32 semantic_map_id    # EgoSemanticMap.id of the map the rover holds
+float32 semantic_map_x    # [m]
+float32 semantic_map_y
+float32 semantic_map_yaw  # [rad]

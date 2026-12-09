@@ -20,6 +20,8 @@
   <depend>nav_msgs</depend>
   <depend>nav2_msgs</depend>
   <depend>map_msgs</depend>
+  <!-- The ego view's semantic map arrives as a MarkerArray -->
+  <depend>visualization_msgs</depend>
   <depend>action_msgs</depend>
 
   <!-- TF2 for SLAM latency and the ego view -->
