@@ -62,6 +62,26 @@ def test_lane_trees_get_the_route_servers_frame(name):
     assert params['route_frame'] == route_server['route_frame'] == 'course'
 
 
+@pytest.mark.parametrize('name', ['nav2_params.yaml', 'nav2_params_rpp.yaml'])
+def test_local_costmap_takes_the_scan_with_a_flat_layer(name):
+    """/scan is one plane. A VoxelLayer keeps a mark made at another height level for ever (the
+    level scan plane never crosses it), so an obstacle that has gone keeps blocking the lane
+    (openspec change fix-local-costmap-stale-obstacles); the flat ObstacleLayer clears every cell
+    a ray crosses."""
+    with open(os.path.join(PKG_DIR, 'config', name)) as f:
+        costmap = yaml.safe_load(f)['local_costmap']['local_costmap']['ros__parameters']
+    layers = {p: costmap[p] for p in costmap['plugins']}
+    assert 'nav2_costmap_2d::VoxelLayer' not in [layer['plugin'] for layer in layers.values()]
+    with_scan = {p: layer for p, layer in layers.items() if layer.get('observation_sources')}
+    assert [layer['plugin'] for layer in with_scan.values()] == ['nav2_costmap_2d::ObstacleLayer']
+    for layer in with_scan.values():
+        source = layer[layer['observation_sources']]
+        assert source['topic'] == '/scan' and source['data_type'] == 'LaserScan'
+        assert source['marking'] is True and source['clearing'] is True
+        # A ray clears at least as far as it marks.
+        assert source['raytrace_max_range'] >= source['obstacle_max_range']
+
+
 def test_no_route_frame_without_one_in_the_file(tmp_path):
     path = _write_yaml(tmp_path, {'bt_navigator': {'ros__parameters': {'global_frame': 'map'}},
                                   'route_server': {'ros__parameters': {'base_frame': 'b'}}})
