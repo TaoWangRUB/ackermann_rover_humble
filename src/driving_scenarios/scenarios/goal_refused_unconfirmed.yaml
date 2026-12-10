@@ -1,0 +1,46 @@
+# A lane goal while the course position is not confirmed is refused at once.
+# Limits: where each comes from is said beside it.
+format: 1
+name: goal_refused_unconfirmed
+description: >
+  Give the localizer a start position 40 deg off, which the lane lines cannot pull in,
+  so the position stays unconfirmed; a lane goal must then be refused at once, and the
+  right start position afterwards makes the session usable again.
+course: hall
+session:
+  lane_controller: frenet
+  # Off: at the start two markers are in view, and a marker fit would confirm the
+  # position whatever start position the localizer was given.
+  course_markers: off
+  speed_profile: rover   # lane goals at 0.30 m/s: the speed these limits are set for
+init:
+  position: {place: start}
+story:
+  - act: wrong_start_position
+    action:
+      set_position:
+        position: {place: start}
+        # Stack: the lane lines search at most acquire_max_yaw_deg 25 deg around the
+        # start heading, so 40 deg stays unconfirmed (the localizer's confirm_timeout_s,
+        # 20 s, later makes it unknown).
+        error: {yaw_deg: 40.0}
+    # The new start position enters at the localizer's next odometry tick (10 Hz);
+    # after 1 s it must read unconfirmed.
+    stop_trigger: [[{position_state: unconfirmed}, {elapsed: 1.0}]]
+    timeout_s: 5
+  - act: goal_while_unconfirmed
+    action: {acquire_position: {place: goal_cross}}
+    # Ends when the goal has a result, or after 2 s (sim): a goal still running then is
+    # cancelled at the act's end and the goal verdict fails.
+    stop_trigger: [[{goal: done}], [{elapsed: 2.0}]]
+    timeout_s: 10
+    expect:
+      goal: aborted
+      error_code: 91                              # stack: add-lane-goal-rules, position unconfirmed
+      reason_contains: course position unconfirmed   # stack: add-lane-goal-rules' error_msg
+      moved_m: 0.01                               # lead's own rule: standing means within 1 cm
+  - act: right_start_position
+    action: {set_position: {position: {place: start}}}
+    # The lane lines confirm a start from a place in about 2 s (add-marker-free-course-start).
+    stop_trigger: [[{position_state: confirmed}]]
+    timeout_s: 30

@@ -1,0 +1,37 @@
+# Driving scenarios: task tracker
+
+## 1. Scenario format and runner (package `driving_scenarios`)
+- [x] 1.1 Scenario files (`scenario.py`): format 1, positions (`place`, `lane`, `course`), acts, events, triggers, `expect`, limits as numbers or stack parameters; every error names the file and the key; `--list`, `--describe`.
+- [x] 1.2 Triggers and conditions (`triggers.py`): any of the groups, all of a group's conditions, counted within the act; an event fires once.
+- [x] 1.3 Gazebo's true pose (`truth.py`) and the rover's ROS side (`rover.py`): NavigateToPose client, localizer status and initial pose, PX4 status, arm and forced disarm, stack parameters, the stack's own base_link.
+- [x] 1.4 Runner (`runner.py`, `cli.py`, `report.py`): connect, parameters, preconditions, init (drive or NOT RUN), boxes, confirmed position, arm, acts, self-stops, an end that always runs; `result.json`, `samples.csv`, a table and exit codes 0 to 3.
+- [x] 1.5 Verdicts (`judges.py`): goal, error code and reason, stop error, lane deviation, backward, moved, stop distance from the event speed, clearance at an event, clearance overall and per Nav2 recovery, forward movement after the first stop, position state, estimate error, duration, tilt.
+- [x] 1.6 Boxes (`entities.py`): static SDF boxes through Gazebo's create and remove services, pose from the course, removed in every end, leftovers of an earlier run removed first.
+
+## 2. Scenarios
+- [x] 2.1 `lane_keep_lap`, `drive_and_stop`, `stop_on_cancel`, `goal_refused_unconfirmed`, `stop_for_box`, `stop_for_box_abort`; each limit says where it comes from (checked by a test).
+- [x] 2.2 After the lane recovery fix (a1878ee): `forward_after_stop` 0.05 m in both box scenarios (one step of the collision check), `backward_m` 0.40 m in `stop_for_box_abort` (the tree's 0.30 m back-up plus slack); the cancel latency corrected for a wall-time control loop (0.34 s).
+- [x] 2.3 Session key `speed_profile` (`rover`, `sim`, `any`) in the format, the runner, `--describe`, `run_scenario.sh` and `session.env` (`SPEED_PROFILE=rover`); all six scenarios declare `rover`.
+
+## 3. Session start and scenario script
+- [x] 3.1 `scripts/lib/session_wait.py`: topic, lifecycle, text, transform and node steps under one deadline in one ROS node.
+- [x] 3.2 `start_sim_session.sh`: stages 3 to 6 through the helper, stage 7 (the nodes a drive needs, with the process state of a missing one), the course report, `session.env` on the host and in the container, `scenarios/` kept, the test step `SIM_SESSION_TEST_STEP`.
+- [x] 3.3 `stop_sim_session.sh`: removes the host's `session.env`.
+- [x] 3.4 `scripts/run_scenario.sh`: fitting session (start, reuse, `--fresh`), runner with the session's environment, Ctrl-C passed on, result copied, `--all` with a summary, `--stop-after`.
+
+## 4. Tests
+- [x] 4.1 `colcon test --packages-select driving_scenarios`: 171 tests, 0 failures (test_scenario 64, test_judges 28, test_entities 26, test_runner 25, test_session_wait 12, test_triggers 11, test_cli 5).
+- [x] 4.2 `bash -n` of the three scripts; `shellcheck -x`: only the notes 791e8e6 already had in the two session scripts, and one SC2016 note (single quotes meant for the container's shell) in `run_scenario.sh`.
+
+## 5. Simulator (design.md, Simulator results)
+- [x] 5.1 S-B5: `--all` from a stopped session: one start, six scenarios, one summary.
+- [x] 5.2 S-B1: `lane_keep_lap` PASS twice in one session.
+- [x] 5.3 S-B2: `drive_and_stop` PASS twice.
+- [x] 5.4 S-B4: `goal_refused_unconfirmed` PASS twice, `lane_keep_lap` ran after it.
+- [x] 5.5 Box requests in a child process (F7), found by the first `--all`.
+- [x] 5.9 S-A: two starts with markers off (6 helper participants each; the second suspended with the laptop), one with markers (6), the failure test with its message.
+- [x] 5.6 S-B3: `stop_on_cancel` three runs, every stop distance with the event speed, the limit and the latency used.
+- [x] 5.7 S-B6: SIGINT while the rover drives, and a copy with a too short `timeout_s`: ABORTED, stopped, disarmed.
+- [x] 5.8 S-B7: `stop_for_box` PASS once after the fix (once NOT RUN before it), `stop_for_box_abort` PASS once with every retry's clearance and the largest forward and backward movement; the box gone after each run.
+- [ ] 5.10 Three runs in all of every scenario. Reached with the lead's runs: lane_keep_lap 3, drive_and_stop 3, goal_refused_unconfirmed 3, stop_on_cancel 4 PASS. Open: stop_for_box 2 PASS (+1 NOT RUN F7, +1 FAIL in the PX4 SITL stall), stop_for_box_abort 2 PASS.
+- [ ] 5.11 Set `stop_on_cancel`'s `latency_s` from runs at a real-time factor near 1.

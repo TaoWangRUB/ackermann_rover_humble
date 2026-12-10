@@ -1,0 +1,53 @@
+# The operator cancels a running goal ("Cancel goal"): the rover must stop soon.
+# Limits: where each comes from is said beside it.
+format: 1
+name: stop_on_cancel
+description: >
+  Start towards the bays and cancel the goal after 2 m, as an operator does with
+  Cancel goal; the rover must stand within a short distance.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: rover   # lane goals at 0.30 m/s: the speed these limits are set for
+init:
+  position: {place: start}
+story:
+  - act: towards_the_bays
+    action: {acquire_position: {place: goal_bays}}
+    events:
+      - event: operator_cancels
+        start_trigger: [[{traveled_distance: 2.0}]]
+        action: cancel_goal
+    # The default stop trigger: the goal has a result and the rover has stood for 1 s.
+    # Safety stop (sim s): the cancel comes after 2 m, 7 s at the controller's lowest
+    # driving speed (FollowLane min_speed_mps 0.30 m/s).
+    timeout_s: 120
+    expect:
+      goal: canceled
+      stop_distance:
+        after: operator_cancels
+        # Limit = v^2 / (2 * decel_mps2) + v * latency_s, v = base_link's true speed when
+        # the event fires; the runner records v, the limit and the latency this stop needed.
+        #
+        # What stops the rover after a cancel (Nav2 1.3.11 and this stack's settings): the
+        # controller_server sees the cancel at its next cycle and, as the Frenet plugin keeps
+        # nav2_core's cancel() (which ends at once), publishes one zero command
+        # ("Cancellation was successful. Stopping the robot."). velocity_smoother ramps its
+        # output down to it at max_decel (x), collision_monitor passes it on, RoverManual
+        # maps it straight to the throttle (PX4's RO_DECEL_LIM is off in SITL) and the wheel
+        # joints follow the throttle (velocity control; longitudinal friction mu2 1.0 allows
+        # about 9.8 m/s^2). So the smoother's limit governs; it is read from the node at run
+        # time (Nav2 writes it negative, the runner takes its size).
+        decel_mps2: velocity_smoother/max_decel[0]
+        # Sim seconds from the cancel to the start of the ramp at the wheels, an upper
+        # estimate until runs give the value: ~0.02 s for bt_navigator (10 ms loop) to pass
+        # the cancel to controller_server; up to one control cycle until controller_server
+        # sees it: its loop is paced on wall time at 10 Hz, so a cycle is 0.1 s times the
+        # real-time factor in sim time (0.10 s at a factor of 1, 0.025 to 0.04 s at
+        # 0.25 to 0.4); 0.175 s dead time and 0.04 s lag from the controller's output to the
+        # wheel speed for a stop (measured in add-frenet-pursuit-controller). Sum 0.335 s,
+        # rounded up. The smoother runs on wall time too, so at a real-time factor below 1
+        # the limit errs on the long side (the runner records the factor).
+        latency_s: 0.34
+      backward_m: 0.02     # lead's own rule: stopping does not reverse

@@ -1,0 +1,234 @@
+# driving_scenarios
+
+Driving scenarios for the rover in the simulator: one YAML file per scenario, a runner that
+drives the real stack through it (Nav2, the course localizer, PX4 SITL, RTAB-Map and the rest stay
+in the loop) and judges the drive on Gazebo's true pose, and the scenarios of the hall course.
+
+The runner works in the simulator only. It refuses to start without Gazebo's pose feed of the
+rover (`/world/<world>/pose/info`), and that is also what keeps it off a real rover: there is no
+such feed on the rover.
+
+## Running
+
+On the host, with or without a running simulator session:
+
+```
+scripts/run_scenario.sh NAME|FILE [--fresh] [--stop-after] [--all] [--domain N]
+```
+
+It reads the running session's options (`session.env`, written by `start_sim_session.sh` once
+the session is ready). With no session it starts one that fits the scenario (`--course-markers off`
+unless the scenario asks for markers, the rover placed and the course start at the scenario's init
+place, and the lane controller the scenario's `session:` block asks for). A session that does not
+fit, or one that is not ready (its start has not finished or failed, or its simulation has ended),
+is not changed: the script says what is wrong and stops; `--fresh` restarts it. A ready session
+that fits is used as it is. `--all` runs every scenario of the package in name order and prints
+one line per scenario. Ctrl-C or SIGTERM goes on to the runner, which stops the rover and writes
+its result; no further scenario starts. The exit code is the worst verdict (3 also for wrong
+arguments or no usable session). Results are copied to
+`${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/scenarios/` on the host, which a new session start
+keeps.
+
+In the container, inside a session's ROS domain and Gazebo partition:
+
+```
+ros2 run driving_scenarios run_scenario NAME|FILE [--result-dir DIR] [--session-env FILE]
+ros2 run driving_scenarios run_scenario --list
+ros2 run driving_scenarios run_scenario --describe NAME|FILE   # what it needs from a session
+```
+
+The session file defaults to `/tmp/sim_session_<ROS_DOMAIN_ID>/session.env` (the container's copy);
+a session.env whose simulation (`LAUNCH_PID`) has ended gives NOT RUN.
+
+Results go to `--result-dir` (default `/tmp/driving_scenarios/<name>_<date>_<time>/`):
+`result.json` (scenario, git commit, session options, the stack parameters the run used, per act
+the times, events, verdicts with values and limits, the report values) and `samples.csv` (20 Hz
+of sim time).
+
+## Verdicts and exit codes
+
+| verdict | exit | meaning |
+|---|---|---|
+| PASS | 0 | every `expect` holds |
+| FAIL | 1 | the story ran to its end and at least one `expect` does not hold |
+| ABORTED | 2 | the runner stopped the run (reason given); the rover was stopped and disarmed |
+| NOT RUN | 3 | the scenario could not start (reason given); nothing was judged |
+
+The runner stops a run by itself (cancel the goal, forced disarm, ABORTED) when roll or pitch
+exceeds 15 deg, base_link is more than 0.30 m from every lane centre while driving to a position,
+an act's `timeout_s` runs out, the pose feed is silent for 2 s of wall time, PX4's status or the
+Nav2 action server disappears, or on SIGINT / SIGTERM. The same stops before the first arm command
+give NOT RUN. Whatever happens, the end cancels a running goal, disarms (forced, after a zero
+velocity) and waits until PX4 reports it, removes every box the run added, and checks that the
+rover is upright.
+
+## Order of a run
+
+1. Load and check the file (errors name the file and the key, before anything moves).
+2. Connect: Gazebo's pose feed, the Nav2 action server, the localizer status, PX4's status (and
+   the subscribers of what the runner publishes). Anything missing after 20 s: NOT RUN. Then the
+   stack's speed and acceleration parameters are read and recorded; a limit taken from one that
+   cannot be read: NOT RUN.
+3. Preconditions: roll and pitch at most 5 deg; no NavigateToPose goal of someone else running;
+   the session fits the scenario; boxes left by an earlier run are removed.
+4. `init`: base_link within the tolerance of the init position, or driven there first
+   (`otherwise: drive`, not judged), or NOT RUN (`otherwise: fail`; nothing is armed).
+5. Boxes with `added: init` are added.
+6. The localizer's position must be `confirmed` (up to 30 s), unless the first act is a
+   `set_position`.
+7. Arm: PX4 must report armed within 10 s, else NOT RUN with PX4's answer.
+8. The acts, in order. An act's goal does not outlive the act: a goal still running when the act
+   ends is cancelled.
+9. The end (above).
+
+Times are sim seconds (Gazebo's clock) unless a line says wall time.
+
+## File format (format 1)
+
+```yaml
+format: 1
+name: drive_and_stop            # = file name without .yaml
+description: >                  # plain words, one or two sentences
+  Drive from the start to the stop line of junction J2, wait there, then go on to the bays.
+course: hall
+session:                        # what the running session must have been started with; checked,
+  lane_controller: frenet       # never changed (any | frenet | mppi, default any)
+  course_markers: any           # any | on | off, default any
+  speed_profile: rover          # any | rover | sim, default any: the lane goals' speed the
+                                # limits are set for (rover: the real rover's 0.30 m/s)
+entities:                       # optional: boxes on the course
+  - id: box1
+    box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
+    position: {lane: {road: loop, lane: forward, s: 3.5, offset: 0.0}}   # centre of the footprint
+    yaw_deg: 0.0                # against the position's heading (a lane's direction), default 0
+    added: init                 # init (default): before the story; never: only by add_entity
+init:
+  position: {place: start}      # where base_link must stand when the story starts
+  tolerance: {along_m: 0.20, across_m: 0.06, yaw_deg: 10}     # the defaults
+  otherwise: drive              # drive (default) | fail
+  timeout_s: 300                # the drive there, default 300
+story:                          # the acts, in order
+  - act: to_the_stop_line
+    action: {acquire_position: {place: stop_J2}}
+    timeout_s: 120              # sim s; required for acquire_position and for an own stop_trigger
+    expect:                     # this act's verdicts
+      goal: succeeded
+      stop_error: {along_m: 0.10, across_m: 0.089, yaw_deg: 20}
+  - act: wait_at_the_line
+    action: {wait: 3.0}
+    expect: {moved_m: 0.01}
+  - act: on_to_the_bays
+    action: {acquire_position: {place: goal_bays}}
+    events:                     # optional; each fires once, while its act runs
+      - event: operator_cancels
+        start_trigger: [[{traveled_distance: 2.0}]]
+        action: cancel_goal
+    stop_trigger: [[{goal: done}, {stand_still: 1.0}]]       # optional; this is the default
+    timeout_s: 180
+    expect: {goal: canceled}
+expect:                         # verdicts over the whole story
+  lane_deviation: {max_m: 0.089, p95_m: 0.05}
+  backward_m: 0.02
+  position_state: confirmed
+  tilt_deg: 5
+```
+
+Every limit in the package's scenario files carries a comment saying where it comes from
+(geometry, a parameter of the stack, or the lead's own rule); none is "what a run showed plus a
+bit". A limit that depends on the speed is computed from the speed the run measured and the
+stack's parameters, never fixed for one speed.
+
+### Mapping to OpenSCENARIO
+
+The file uses the names of ASAM OpenSCENARIO XML 1.4.0
+(<https://publications.pages.asam.net/standards/ASAM_OpenSCENARIO/ASAM_OpenSCENARIO_XML/v1.4.0/>)
+where a concept matches. It is not OpenSCENARIO XML, and no OpenSCENARIO tool reads it. In
+OpenSCENARIO the `Storyboard` holds `Init`, the `Story` and a `StopTrigger`; a `Story` holds
+`Act`s; an `Act` holds `ManeuverGroup`s (with `Maneuver`s and their `Event`s), a `StartTrigger`
+and a `StopTrigger`. Here a file has one story, an act has one action of the rover (the
+maneuver) and its events, and acts run one after the other. Base_link, the rear axle centre, is
+OpenSCENARIO's vehicle origin (section 6.3.4, projected to the ground). OpenSCENARIO has no test
+verdicts ("ASAM OpenSCENARIO does not include concepts for creating test verdicts"); `expect` is
+this package's own.
+
+Positions (`<position>`):
+
+| here | OpenSCENARIO | note |
+|---|---|---|
+| `{place: NAME}` | none | a named place of the course file |
+| `{lane: {road, lane, s, offset}}` | `LanePosition` (`roadId`, `laneId`, `s`, `offset`) | lane ids are names (`forward`, `backward`); `s` along the road, `offset` left of the lane centre |
+| `{course: {x, y, yaw_deg}}` | `WorldPosition` (x, y, h) | in the course frame, degrees, not radians |
+
+A place and a lane position give the same base_link pose as `course_map.geometry` gives for the
+course's own places.
+
+Actions:
+
+| here | OpenSCENARIO | what the runner does |
+|---|---|---|
+| `{acquire_position: <position>}` | `AcquirePositionAction` | a NavigateToPose goal in frame `course` |
+| `{wait: SECONDS}` | none (an act that ends on a time condition) | nothing, that long |
+| `cancel_goal` | none | cancels the running goal (the operator's "Cancel goal") |
+| `{set_position: {position, error: {along_m, across_m, yaw_deg}, sigma_xy_m, sigma_yaw_deg}}` | none | publishes `/course_localizer/initial_pose` (error and sigmas optional; the error is along and across the position's heading) |
+| `{add_entity: ID}` | `AddEntityAction` | adds the box to Gazebo (static model with collision and visual) |
+| `{delete_entity: ID}` | `DeleteEntityAction` | removes it from Gazebo |
+
+Events take `cancel_goal`, `set_position`, `add_entity` and `delete_entity`. There is no teleport:
+moving the model would break odometry and SLAM, which stay real; `init` checks where the rover is,
+or drives it there.
+
+Entities: OpenSCENARIO `Entities` / `MiscObject` (category obstacle), sizes as a `BoundingBox`.
+The runner adds them through the world's create service (`/world/<world>/create`, an SDF model
+named `scenario_<id>`) and removes them through `/world/<world>/remove`, in the session's Gazebo
+partition, and checks that the model appeared in or left the pose feed. The box stands on the
+floor, so the depth camera, `/scan` and the costmaps see it.
+
+Conditions (a trigger is a list of condition groups, true when any group is true; a group is a
+list of conditions, true when all of them are true):
+
+| here | OpenSCENARIO | meaning |
+|---|---|---|
+| `{stand_still: S}` | `StandStillCondition` | true speed below 0.01 m/s for S s, counted from the act's start |
+| `{traveled_distance: M}` | `TraveledDistanceCondition` | path of base_link since the act started |
+| `{elapsed: S}` | `StoryboardElementStateCondition` with a delay | seconds since the act started |
+| `{goal: succeeded / aborted / canceled / done}` | none | the act's goal has that result (`done`: any) |
+| `{position_state: confirmed / unconfirmed / unknown}` | none | the localizer's state |
+
+Default stop triggers: `acquire_position` `[[{goal: done}, {stand_still: 1.0}]]`; `wait`
+`[[{elapsed: SECONDS}]]`; `set_position` and `cancel_goal` at once.
+
+### Verdicts (`expect`)
+
+Measured on Gazebo's true pose of base_link in the course frame. Each prints the measured value,
+the limit and PASS or FAIL. The first four belong to an act whose action is `acquire_position`.
+
+| key | measured |
+|---|---|
+| `goal: succeeded / aborted / canceled` | the result of the act's goal |
+| `error_code: N`, `reason_contains: TEXT` | with `goal:`, the goal's error code and message (a refusal, e.g. 91 position unconfirmed) |
+| `stop_error: {along_m, across_m, yaw_deg}` | base_link when the act ends against its target: along the target's heading (+ past it), across it (+ left of it), heading difference; the limits bound the absolute values |
+| `lane_deviation: {max_m, p95_m}` | distance of base_link from the centre of the lane or connector it is on, samples faster than 0.05 m/s; the report gives the values per section too |
+| `backward_m: M` | longest stretch driven against base_link's heading (standing does not end it) |
+| `moved_m: M` | largest distance of base_link from where it stood when the act started |
+| `stop_distance: {after: EVENT, decel_mps2: D, latency_s: L}` | path from the event until the rover stands, against `v^2 / (2 D) + v L`, v = the true speed when the event fired (over the last 0.02 s of pose messages); the result keeps v, the limit and the latency the stop needed |
+| `clearance_at: {event: EVENT, max_m: M}` | clearance to the nearest box in the sample at which the event fired (with `stand_still` in the event's trigger: the gap the rover stopped at) |
+| `min_clearance_m: M` | smallest distance between the rover's outline (rectangle from base_link: front 0.237 m, rear 0.066 m, half width 0.087 m) and any box; at most 0 is contact; the report names the box and where, and the smallest clearance per Nav2 recovery count |
+| `forward_after_stop: {stop: TRIGGER, max_m: M}` | (act only) how far base_link got ahead of the place of its first stop while a box was in the world, along the heading it stood with: the first stop is the first sample at which `stop` holds (conditions counted as for the act's events), later samples count while a box is there; backing up is allowed, 0 when the rover never got past that place |
+| `position_state: confirmed` | the localizer's state in every sample |
+| `estimate_error: {along_p95_m, across_p95_m}` | the stack's own base_link (TF `course -> ackermann/base_link`) against the true one, along and across the true heading; always reported |
+| `duration_s: S` | seconds of the act (or story) |
+| `tilt_deg: D` | largest roll or pitch |
+
+A limit input may be a number or a stack parameter read at run time, written `node/name` or
+`node/name[index]` for an element of a list, e.g. `velocity_smoother/max_decel[0]`; the size of its
+value is used (Nav2 writes decelerations as negative numbers). Every result records the stack's
+speed and acceleration parameters (Frenet controller, velocity smoother, RoverManual mapping) and
+the real-time factor, so runs at different speeds can be compared.
+
+New verdicts go into `judges.VERDICTS`: a function (limit, JudgeInput) returning verdicts, plus the
+key's check in `scenario._expect`.
+
+## What this package does not cover
+
+Parking, other road users, moving obstacles (boxes are static), stop lines other than through
+goals, and real rovers.

@@ -14,6 +14,11 @@
 # unregisters from PX4), then PX4 SITL, the simulation (robot_bringup:
 # Gazebo, RTAB-Map, Nav2) and the MicroXRCE agent; whatever is left after
 # that gets SIGTERM, then SIGKILL.
+# First of all it removes the session's options file
+# (${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/session.env), so
+# run_scenario.sh does not take a stopping session for a running one. The
+# container's copy stays until the next start; the scenario runner checks
+# that the session it names still runs.
 set -euo pipefail
 
 DOMAIN="78"
@@ -30,8 +35,15 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "${DOMAIN}" =~ ^[0-9]+$ ]] || { echo "ERROR: --domain must be a number" >&2; exit 2; }
 NAME="sim_session_${DOMAIN}"
+SESSION_ENV_FILE="${XDG_RUNTIME_DIR:-/tmp}/${NAME}/session.env"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+remove_session_env() {
+    if [[ -f "${SESSION_ENV_FILE}" ]]; then
+        rm -f "${SESSION_ENV_FILE}"
+        log "removed ${SESSION_ENV_FILE}"
+    fi
+}
 
 # PIDs of the session's processes (environment marker; same user, pid: host).
 session_pids() {
@@ -77,6 +89,7 @@ stop_part() {
 }
 
 if [[ -z "$(session_pids)" ]] && ! tmux has-session -t "${NAME}" 2>/dev/null; then
+    ${DRY_RUN} || remove_session_env
     log "No session ${NAME} is running."
     exit 0
 fi
@@ -94,9 +107,11 @@ if ${DRY_RUN}; then
         printf '  %s %s\n' "${pid}" "$(tr '\0\n' '  ' < "/proc/${pid}/cmdline" 2>/dev/null | tr -s ' ' | cut -c1-100)"
     done
     tmux has-session -t "${NAME}" 2>/dev/null && echo "tmux session ${NAME}: would be closed"
+    [[ -f "${SESSION_ENV_FILE}" ]] && echo "${SESSION_ENV_FILE}: would be removed"
     exit 0
 fi
 
+remove_session_env
 stop_part "rover_monitor" '^[^ ]*python3 [^ ]*/ros2 launch rover_monitor ' 20
 stop_part "px4_bringup"   '^[^ ]*python3 [^ ]*/ros2 launch px4_bringup ' 20
 stop_part "PX4 SITL"      '^[^ ]*/bin/px4( |$)' 20

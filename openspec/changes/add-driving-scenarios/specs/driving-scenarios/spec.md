@@ -1,0 +1,74 @@
+## ADDED Requirements
+
+### Requirement: One file per scenario
+A driving scenario SHALL be one YAML file (`format: 1`) in `src/driving_scenarios/scenarios/` or given by path, whose `name` is its file name. It SHALL hold the course, what the running session must have been started with (`session`: lane controller, markers, speed profile `rover`, `sim` or `any`), optional boxes (`entities`), `init`, a `story` of acts that run one after the other and optional story-wide `expect`. An act SHALL have one action (`acquire_position`, `wait`, `set_position`, `cancel_goal`, `add_entity`, `delete_entity`), optional events that fire once while it runs, an optional stop trigger and its `expect`. Triggers SHALL be any of groups of all of conditions (`stand_still`, `traveled_distance`, `elapsed`, `goal`, `position_state`), counted within the act. The names SHALL follow ASAM OpenSCENARIO XML 1.4.0 where a concept exists there. A limit SHALL be a number or a stack parameter (`node/name` or `node/name[index]`) read at run time. A file with an error SHALL be refused before anything moves, with the file and the key named.
+
+#### Scenario: Error in a file
+- **WHEN** a scenario names an unknown place, misses a required `timeout_s` or has an unknown key
+- **THEN** the runner SHALL refuse it with NOT RUN naming the file and the key, before it connects to the rover
+
+#### Scenario: Limit from a stack parameter
+- **WHEN** a scenario's limit names a parameter that cannot be read from the running stack
+- **THEN** the run SHALL end NOT RUN naming the parameter, before the rover is armed
+
+### Requirement: A run drives the real stack and starts only from a fitting state
+The runner SHALL run only in the simulator: it SHALL need Gazebo's pose feed of the rover and give NOT RUN without it. It SHALL connect to the pose feed, the NavigateToPose action server, the localizer's status and PX4's vehicle status within 20 s, read and record the stack parameters, and check before the story that the rover stands upright (roll and pitch at most 5 deg), that no other NavigateToPose goal runs and that the session fits the scenario; boxes left in Gazebo by an earlier run SHALL be removed. The rover SHALL never be moved by a teleport: `init` SHALL check where base_link stands and either drive the rover there with a lane goal or give NOT RUN. Before the story the course position SHALL be confirmed within 30 s, unless the first act sets the position, and PX4 SHALL report armed within 10 s. Goals SHALL be sent on ROS in the session's domain, never through the Control Center or MQTT.
+
+#### Scenario: Session that does not fit
+- **WHEN** a scenario asks for the Frenet lane controller and the session runs MPPI, or for speed profile `rover` and the session runs another
+- **THEN** the run SHALL end NOT RUN naming the difference, and the rover SHALL not be armed
+
+#### Scenario: Rover elsewhere
+- **WHEN** base_link stands outside the init tolerance and the scenario says `otherwise: fail`
+- **THEN** the run SHALL end NOT RUN with the pose and the offset, and the rover SHALL not be armed
+
+### Requirement: Every run ends stopped and disarmed
+The runner SHALL stop a run by itself and give ABORTED with the reason when roll or pitch exceeds 15 deg, base_link is more than 0.30 m from every lane centre while the rover drives to a position, an act exceeds its `timeout_s` (sim seconds), Gazebo's pose feed is silent for 2 s of wall time, the action server or PX4's status is gone, or it receives SIGINT or SIGTERM. Whatever the outcome, the end SHALL cancel a running goal, send a zero velocity and a forced disarm, wait for PX4 to report disarmed, remove every box the run added, check that the rover stands upright and write the result. A goal still running when its act ends SHALL be cancelled. The exit code SHALL be 0 PASS, 1 FAIL, 2 ABORTED, 3 NOT RUN.
+
+#### Scenario: Ctrl-C while driving
+- **WHEN** the runner receives SIGINT while the rover drives to a position
+- **THEN** the goal SHALL be cancelled, the rover SHALL stand disarmed, the scenario's boxes SHALL be gone from Gazebo and the result SHALL say ABORTED
+
+#### Scenario: Error inside an act
+- **WHEN** an exception is raised while an act runs
+- **THEN** the end SHALL still cancel, disarm and remove the boxes, and the result SHALL say ABORTED with the error
+
+### Requirement: Verdicts on the true pose at base_link
+The runner SHALL sample Gazebo's true pose at 20 Hz of sim time and at each act's start, and judge distances at base_link along and across a heading. The verdicts SHALL be: the goal's result, error code and reason; the stop error along and across the target's heading and in yaw; the lane deviation (largest and 95th percentile, while faster than 0.05 m/s); the longest backward stretch; the largest distance from the act's start position; the stop distance after an event against v^2 / (2 decel) + v latency with v the true speed when the event fired; the clearance between the rover's outline and a box when an event fired; the smallest clearance (0 touching, below 0 overlapping), also per Nav2 recovery count; the largest forward movement past the place of the first stop while a box is in the world; the position state; the stack's estimate against the truth; duration; tilt. Each verdict SHALL record the measured value and the limit, and every limit in the package's scenarios SHALL say in a comment whether it comes from geometry, a stack parameter or the lead's own rule.
+
+#### Scenario: Stop error of a target heading north
+- **WHEN** base_link stops 0.05 m north and 0.03 m west of a target whose heading is north
+- **THEN** the stop error SHALL be +0.05 m along and +0.03 m across
+
+#### Scenario: Stop after a cancel at another speed
+- **WHEN** the simulator drives faster than before and the operator's cancel fires at 1.0 m/s with `max_decel` 2.5 m/s^2 and a latency of 0.50 s
+- **THEN** the stop distance limit SHALL be 0.70 m without a change to the scenario file, and the result SHALL record the speed, the limit and the latency the stop needed
+
+#### Scenario: Retry that drives on towards the box
+- **WHEN** the rover first stops before a box, backs up in a recovery and then drives 0.06 m past the place of that first stop while the box stands there
+- **THEN** `forward_after_stop` with 0.05 m SHALL fail, and the back-up alone SHALL not fail it
+
+### Requirement: Boxes as static obstacles
+A box of a scenario SHALL be a static Gazebo model `scenario_<id>` with collision and visual, standing on the floor, created and removed through Gazebo's services in the session's partition; its pose SHALL come from the scenario's position through the course's `sim.world_pose`. The runner SHALL check that a box appeared in or left the pose feed and SHALL remove every box the run added at the end, after a pass, a failure, an exception, a timeout or a signal.
+
+#### Scenario: Box left behind
+- **WHEN** a scenario starts while a `scenario_` box of an earlier run is still in Gazebo
+- **THEN** the runner SHALL remove it before the story and give NOT RUN if it does not go
+
+### Requirement: The first scenarios
+The package SHALL hold `lane_keep_lap` (a lap of the loop on its outer lane), `drive_and_stop` (to the stop line of junction J2, three seconds standing, on to the bays), `stop_on_cancel` (the operator cancels after 2 m), `goal_refused_unconfirmed` (a lane goal refused while the position is unconfirmed, then the right start position), `stop_for_box` (stop before a box on the lane, drive on when it is taken away) and `stop_for_box_abort` (the box stays: Nav2 gives up with FAILED_TO_MAKE_PROGRESS while the rover keeps at least 0.05 m from it through every retry).
+
+#### Scenario: Box taken away
+- **WHEN** `stop_for_box` runs and the rover has stood before the box for 3 s
+- **THEN** the box SHALL be removed, the result SHALL say how long after that the rover moved again, and the rover SHALL reach its goal
+
+### Requirement: Running a scenario against a simulator session
+`scripts/run_scenario.sh NAME` SHALL read what the scenario needs and the running session's options from `session.env`. Without a session it SHALL start one that fits (course, start place, lane controller, markers). A ready session that fits SHALL be used as it is. A session that does not fit or is not ready SHALL be left as it is and the scenario SHALL be NOT RUN with the reason, unless `--fresh` is given, which restarts it. The runner SHALL run in the container with the session's environment; Ctrl-C SHALL reach the runner, which ends the run itself. The result folder SHALL be copied to the session's state directory, `--all` SHALL run every scenario with one summary line each, and the exit code SHALL be the worst verdict.
+
+#### Scenario: No session running
+- **WHEN** `run_scenario.sh lane_keep_lap` is called while no simulator session runs
+- **THEN** it SHALL start a session with the hall course at the start place, run the scenario in it and leave it running
+
+#### Scenario: Session started with other options
+- **WHEN** the running session has markers on and the scenario needs them off
+- **THEN** the script SHALL name the difference, run nothing and exit 3, and with `--fresh` it SHALL restart the session with markers off

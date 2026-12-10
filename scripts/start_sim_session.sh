@@ -85,6 +85,16 @@
 #      Ready when the mode is announced, odometry reaches PX4 and the
 #      Control Center shows PX4 connected.
 #   6. Nav2 active (bt_navigator), RTAB-Map publishing.
+#   7. The nodes a drive needs are in the ROS graph. A node whose process
+#      runs but which is not in the graph is named with its pid; the start
+#      then fails (restart the session; nothing restarts by itself).
+#
+# The ROS waits of a stage run as one call of scripts/lib/session_wait.py in
+# the container: one ROS node for all of them, not a ros2 command line call
+# per check. Once ready, the start writes the options it was started with to
+# ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/session.env on the host and
+# /tmp/sim_session_<domain>/session.env in the container (run_scenario.sh and
+# the scenario runner read it; stop_sim_session.sh removes the host's).
 #
 # Drive configuration = what the rover boots into (scripts/systemd/units):
 # RoverManual (px4_bringup mode_type:=manual), reversible ESC
@@ -103,7 +113,8 @@
 #
 # The panes run in the tmux session sim_session_<domain> (tmux attach -t
 # sim_session_78; PX4's pxh> shell is in window px4). Logs and stage times:
-# ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/ on the host.
+# ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/ on the host, new each start
+# except its scenarios/ folder (results of run_scenario.sh, kept).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -115,6 +126,9 @@ LANE_MARKINGS="true"
 SURVEY_ERROR=""
 ODOM_DRIFT=""
 LANE_CONTROLLER="frenet"
+# Speed of the lane goals: "rover" = the real rover's 0.30 m/s, the only profile so far.
+# Written to session.env so that a scenario can say which speed its limits are for.
+SPEED_PROFILE="rover"
 MARKERS_FIRST_ONLY="false"
 COURSE_START=""
 COURSE_MARKERS="on"
@@ -256,19 +270,108 @@ new_window() {
     tmux new-window -d -t "${NAME}:" -n "${win}" "${script}"
     tmux pipe-pane -t "${NAME}:${win}" -o "cat >> '${STATE_DIR}/${win}.log'"
 }
-# Wait (in the container) until a topic matching an extended regex carries
-# a message. $1 regex, $2 label, $3 extra echo arguments (e.g. QoS flags).
-wait_topic_data() {
-    local regex="$1" label="$2" extra="${3:-}"
-    log "waiting for ${label} ..."
-    in_ct "deadline=\$((SECONDS + ${STAGE_TIMEOUT}));
-        while (( SECONDS < deadline )); do
-            t=\$(ros2 topic list --no-daemon 2>/dev/null | grep -Em1 '${regex}') || t=''
-            if [[ -n \"\$t\" ]] && timeout 8 ros2 topic echo --once ${extra} \"\$t\" >/dev/null 2>&1; then
-                echo \"\$t\"; exit 0
-            fi
-            sleep 1
-        done; exit 1" >/dev/null
+# Wait for parts of the session with scripts/lib/session_wait.py: one ROS
+# node in the container does all waits of a stage (a ros2 command line call
+# per check would be a DDS participant joining and leaving each time).
+# $1 timeout in seconds for all steps together, then one triple per step:
+#   STEP     a session_wait.py step (topic:, lifecycle:, text:, tf:, nodes:)
+#   LABEL    logged as "waiting for LABEL ..." when the step starts (empty:
+#            no line)
+#   FAILURE  the failure text if the step does not pass; the helper's FAIL,
+#            MISSING and NODES lines are logged first. Empty: not fatal,
+#            return 1 (the helper's lines are in checks.log only).
+# Leaves the text steps' matches in ROS_WAIT_MATCH and the nodes a nodes:
+# step did not find in ROS_WAIT_MISSING.
+ROS_WAIT_MATCH=()
+ROS_WAIT_MISSING=""
+ros_wait() {
+    local timeout="$1"; shift
+    local steps=() labels=() failures=() said=() cmd line i=0
+    while (( $# >= 3 )); do
+        steps+=("$1"); labels+=("$2"); failures+=("$3"); shift 3
+    done
+    cmd="python3 -u /workspace/scripts/lib/session_wait.py --timeout ${timeout}"
+    for line in "${steps[@]}"; do cmd+=" $(printf '%q' "${line}")"; done
+    ROS_WAIT_MATCH=()
+    ROS_WAIT_MISSING=""
+    [[ -z "${labels[0]}" ]] || log "waiting for ${labels[0]} ..."
+    while IFS= read -r line; do
+        echo "${line}" >> "${STATE_DIR}/checks.log"
+        case "${line}" in
+            "OK "*)
+                i=$((i + 1))
+                if (( i < ${#steps[@]} )) && [[ -n "${labels[i]}" ]]; then
+                    log "waiting for ${labels[i]} ..."
+                fi ;;
+            "MATCH "*)   ROS_WAIT_MATCH+=("${line#MATCH }") ;;
+            "MISSING "*) ROS_WAIT_MISSING="${line#MISSING }"; said+=("${line}") ;;
+            "FAIL "*|"NODES "*) said+=("${line}") ;;
+        esac
+    done < <(in_ct "${cmd}")
+    (( i < ${#steps[@]} )) || return 0
+    [[ -n "${failures[i]}" ]] || return 1
+    if (( ${#said[@]} )); then
+        for line in "${said[@]}"; do log "  ${line}"; done
+    else
+        log "  session_wait.py gave no answer (see ${STATE_DIR}/checks.log)"
+    fi
+    fail "${failures[i]}"
+}
+# PIDs of the session's processes (environment marker; the container shares
+# the host's process list), as stop_sim_session.sh finds them.
+session_pids() {
+    # grep exits 2 for the environ files of other users' processes: not an error here.
+    { grep -lsz -x "SIM_SESSION=${NAME}" /proc/[0-9]*/environ 2>/dev/null || true; } \
+        | sed -n 's|^/proc/\([0-9]*\)/environ$|\1|p' | sort -n
+}
+# PID of the session's simulation launch (ros2 launch robot_bringup); its
+# course files are in the container's /tmp/course_map-<uid>/<pid>-*/.
+launch_pid() {
+    local pid
+    for pid in $(session_pids); do
+        if tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null \
+                | grep -Eq '^[^ ]*python3 [^ ]*/ros2 launch robot_bringup '; then
+            echo "${pid}"
+            return 0
+        fi
+    done
+    return 1
+}
+# For each node name: "NODE PID" with the pid of the session's process that
+# runs it, or "NODE -" when none runs. launch_ros starts a named node with
+# __node:=<name>; others are found by their program; the costmaps run in the
+# controller and planner servers, telemetry_publisher in monitor_container.
+node_pids() {
+    python3 - "${NAME}" "$@" <<'EOF'
+import os
+import sys
+
+session, nodes = sys.argv[1], sys.argv[2:]
+HOSTED_BY = {'local_costmap': 'controller_server', 'global_costmap': 'planner_server',
+             'telemetry_publisher': 'monitor_container'}
+PROGRAM = {'ros_gz_bridge': 'parameter_bridge'}
+marker = ('SIM_SESSION=' + session).encode()
+procs = []
+for p in sorted((d for d in os.listdir('/proc') if d.isdigit()), key=int):
+    try:
+        with open(f'/proc/{p}/environ', 'rb') as f:
+            if marker not in f.read().split(b'\0'):
+                continue
+        with open(f'/proc/{p}/stat', 'rb') as f:
+            if f.read().rsplit(b')', 1)[1].split()[0] in (b'Z', b'X'):
+                continue
+        with open(f'/proc/{p}/cmdline', 'rb') as f:
+            argv = [a.decode(errors='replace') for a in f.read().split(b'\0') if a]
+    except (OSError, IndexError):
+        continue
+    procs.append((p, argv))
+for node in nodes:
+    carrier = HOSTED_BY.get(node.rsplit('/', 1)[-1], node.rsplit('/', 1)[-1])
+    program = PROGRAM.get(carrier, carrier)
+    pid = next((p for p, argv in procs if f'__node:={carrier}' in argv), None) or \
+        next((p for p, argv in procs if any(os.path.basename(a) == program for a in argv[:2])), None)
+    print(node, pid or '-')
+EOF
 }
 
 # ── preconditions ──────────────────────────────────────────────────────
@@ -357,11 +460,22 @@ else
     GAZEBO_ARGS="-s -r ${GZ_WORLD_FILE}"
 fi
 
-rm -rf "${STATE_DIR}"
+# A fresh state directory; results of earlier scenario runs stay.
+if [[ -d "${STATE_DIR}" ]]; then
+    find "${STATE_DIR}" -mindepth 1 -maxdepth 1 ! -name scenarios -exec rm -rf {} +
+fi
 mkdir -p "${STATE_DIR}"
 
 # A wrong course or place would only show as a launch error in the sim pane
-# and a stage timeout: check both first (same lookup as robot_bringup).
+# and a stage timeout: check both first (same lookup as robot_bringup). The
+# check also prints what session.env and stage 7 need: the course's name (its
+# file name), file and start place, and its roads and painted lines (they
+# decide which course nodes run).
+COURSE_NAME=""
+COURSE_FILE=""
+COURSE_SIM_START=""
+COURSE_ROADS=0
+COURSE_LINES=0
 if [[ -n "${COURSE_ARGS}" ]]; then
     check=$(in_ct "python3 - '${COURSE_ARG}' '${START_PLACE}' <<'EOF'
 import os, sys
@@ -378,8 +492,23 @@ course = load_course(path)
 names = sorted(p.name for p in course.places)
 if place and place != 'none' and place not in names:
     print('course %s has no place %s (places: %s)' % (course.name, place, ', '.join(names))); sys.exit(1)
+lines = 0
+if course.roads:
+    from course_map import geometry
+    lines = len(geometry.build(course).paint)
+print('COURSE_NAME=' + os.path.splitext(os.path.basename(path))[0])
+print('COURSE_FILE=' + os.path.realpath(path))
+print('COURSE_SIM_START=' + (course.sim_start or ''))
+print('COURSE_ROADS=%d' % len(course.roads))
+print('COURSE_LINES=%d' % lines)
 EOF
 ") || { echo "ERROR: ${check:-course check failed}" >&2; exit 2; }
+    while IFS='=' read -r key value; do
+        case "${key}" in
+            COURSE_NAME|COURSE_FILE|COURSE_SIM_START|COURSE_ROADS|COURSE_LINES)
+                printf -v "${key}" '%s' "${value}" ;;
+        esac
+    done <<< "${check}"
 fi
 : > "${STATE_DIR}/stages.txt"
 
@@ -480,8 +609,8 @@ MON_CMD="ros2 launch rover_monitor monitor.launch.py use_sim_time:=true use_gaze
 MON_CMD+=" depth_camera:=d435i tracking_expect_stream:=false enable_telemetry:=true bench_mode:=false"
 MON_CMD+=" publisher_config_file:=/workspace/src/rover_monitor/config/publisher.localhost.yaml"
 new_window monitor --ct "${MON_CMD}"
-wait_topic_data '^/monitor/health$' "rover health (/monitor/health)" \
-    || fail "no /monitor/health (log ${STATE_DIR}/monitor.log)"
+ros_wait "${STAGE_TIMEOUT}" \
+    'topic:^/monitor/health$' "rover health (/monitor/health)" "no /monitor/health (log ${STATE_DIR}/monitor.log)"
 if wait_cc any "fresh rover health"; then
     stage_done "3 rover_monitor + Control Center"
 else
@@ -491,8 +620,9 @@ fi
 # ── 4. PX4 SITL ────────────────────────────────────────────────────────
 log "Stage 4: PX4 SITL (reversible ESC, as the rover)"
 new_window px4 --script ./scripts/start_px4_sitl.sh --reversible-drive
-wait_topic_data '^/fmu/out/vehicle_status(_v[0-9]+)?$' "PX4 vehicle status on ROS" \
-    || fail "no PX4 vehicle status within ${STAGE_TIMEOUT} s (log ${STATE_DIR}/px4.log)"
+ros_wait "${STAGE_TIMEOUT}" \
+    'topic:^/fmu/out/vehicle_status(_v[0-9]+)?$' "PX4 vehicle status on ROS" \
+    "no PX4 vehicle status within ${STAGE_TIMEOUT} s (log ${STATE_DIR}/px4.log)"
 grep -aq "gz_bridge.*world: ${WORLD}" "${STATE_DIR}/px4.log" \
     || log "WARNING: PX4's log does not show its Gazebo bridge on world ${WORLD} yet"
 stage_done "4 PX4 SITL"
@@ -503,25 +633,68 @@ PX4B_CMD="ros2 launch px4_bringup px4_bringup.launch.py enable_mode_node:=true m
 PX4B_CMD+=" enable_vo_bridge:=true odom_topic:=/t265/odom_base enable_vehicle_odometry:=true"
 PX4B_CMD+=" reversible_drive:=true auto_activate:=true use_sim_time:=true"
 new_window px4_bringup --ct "${PX4B_CMD}"
-wait_topic_data '^/px4_modes/announce$' "the drive mode's announcement (/px4_modes/announce)" \
-    "--qos-durability transient_local --qos-reliability reliable" \
-    || fail "RoverManual did not announce itself (log ${STATE_DIR}/px4_bringup.log)"
-wait_topic_data '^/fmu/in/vehicle_visual_odometry$' "odometry to PX4 (/fmu/in/vehicle_visual_odometry)" \
-    || fail "no odometry reaches PX4 (log ${STATE_DIR}/px4_bringup.log)"
+# The announcement is latched (transient local): session_wait.py takes the
+# QoS from its publisher.
+ros_wait "${STAGE_TIMEOUT}" \
+    'topic:^/px4_modes/announce$' "the drive mode's announcement (/px4_modes/announce)" \
+    "RoverManual did not announce itself (log ${STATE_DIR}/px4_bringup.log)" \
+    'topic:^/fmu/in/vehicle_visual_odometry$' "odometry to PX4 (/fmu/in/vehicle_visual_odometry)" \
+    "no odometry reaches PX4 (log ${STATE_DIR}/px4_bringup.log)"
 wait_cc px4 "PX4 connected" || true
 stage_done "5 px4_bringup"
 
 # ── 6. Nav2 and RTAB-Map ───────────────────────────────────────────────
 log "Stage 6: Nav2 active, RTAB-Map publishing"
 # RTAB-Map's info topic is /info in this launch (not /rtabmap/info).
-wait_topic_data '^/(rtabmap/)?info$' "RTAB-Map (/info)" \
-    || fail "RTAB-Map publishes nothing (log ${STATE_DIR}/sim.log)"
-log "waiting for Nav2's bt_navigator to be active ..."
-in_ct "deadline=\$((SECONDS + ${STAGE_TIMEOUT}));
-    until timeout 10 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q '^active'; do
-        (( SECONDS < deadline )) || exit 1; sleep 2
-    done" || fail "Nav2 did not become active (log ${STATE_DIR}/sim.log)"
+ros_wait "${STAGE_TIMEOUT}" \
+    'topic:^/(rtabmap/)?info$' "RTAB-Map (/info)" "RTAB-Map publishes nothing (log ${STATE_DIR}/sim.log)" \
+    'lifecycle:/bt_navigator=active' "Nav2's bt_navigator to be active" \
+    "Nav2 did not become active (log ${STATE_DIR}/sim.log)"
 stage_done "6 Nav2 active"
+
+# ── 7. The nodes a drive needs, in the ROS graph ──────────────────────
+log "Stage 7: the nodes a drive needs in the ROS graph"
+# Taken from healthy sessions. Which course nodes run depends on the course:
+# the course localizer with any course, the route server and its relay with
+# roads (lanes), the lane marking localizer with painted lines and lane
+# markings on. Lane controller and markers on/off do not change the set.
+DRIVE_NODES="/robot_state_publisher,/ros_gz_bridge,/sim_t265_odom_relay,/rgbd_sync,/rtabmap,/rgbd_to_scan"
+DRIVE_NODES+=",/controller_server,/planner_server,/behavior_server,/bt_navigator,/velocity_smoother"
+DRIVE_NODES+=",/collision_monitor,/lifecycle_manager_navigation,/local_costmap/local_costmap"
+DRIVE_NODES+=",/global_costmap/global_costmap,/rover_manual_mode,/px4_vision_odom,/px4_vehicle_odometry"
+DRIVE_NODES+=",/telemetry_publisher"
+if [[ -n "${COURSE_ARGS}" ]]; then
+    DRIVE_NODES+=",/course_localizer"
+    (( COURSE_ROADS == 0 )) || DRIVE_NODES+=",/route_server,/route_plan_relay"
+    [[ "${LANE_MARKINGS}" != "true" ]] || (( COURSE_LINES == 0 )) || DRIVE_NODES+=",/lane_marking_localizer"
+fi
+# Everything was up by stage 6, so a node still missing after a minute will
+# not come: Fast DDS in this image has a discovery fault that leaves a node
+# running at 0 % CPU but gone from the graph, and only a restart clears it.
+NODES_TIMEOUT=$(( STAGE_TIMEOUT < 60 ? STAGE_TIMEOUT : 60 ))
+if ! ros_wait "${NODES_TIMEOUT}" "nodes:${DRIVE_NODES}" "the nodes a drive needs in the ROS graph" ""; then
+    if [[ -z "${ROS_WAIT_MISSING}" ]]; then
+        fail "the ROS graph could not be read (see ${STATE_DIR}/checks.log)"
+    fi
+    # shellcheck disable=SC2086  # one argument per node name
+    while read -r node pid; do
+        if [[ "${pid}" == "-" ]]; then
+            log "${node}: not in the ROS graph and its process is not running (logs in ${STATE_DIR})"
+        else
+            log "${node} (pid ${pid}): alive but not in the ROS graph: restart the session"
+        fi
+    done < <(node_pids ${ROS_WAIT_MISSING})
+    fail "not every node a drive needs is in the ROS graph (missing: ${ROS_WAIT_MISSING})"
+fi
+# TEST ONLY, from the environment (not an option): SIM_SESSION_TEST_STEP holds one
+# more session_wait.py step for stage 7, e.g. 'topic:^/no_such_topic$', to show
+# how a wait that does not pass is reported.
+if [[ -n "${SIM_SESSION_TEST_STEP:-}" ]]; then
+    log "TEST SETTING: SIM_SESSION_TEST_STEP ${SIM_SESSION_TEST_STEP}"
+    ros_wait 20 "${SIM_SESSION_TEST_STEP}" "the test step ${SIM_SESSION_TEST_STEP}" \
+        "the test step ${SIM_SESSION_TEST_STEP} did not pass (SIM_SESSION_TEST_STEP)"
+fi
+stage_done "7 drive nodes in the ROS graph"
 
 if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
     # With a start position other than the markers the localizer's status
@@ -530,9 +703,9 @@ if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
     # markers were seen.
     COURSE_POS=""
     if [[ "${COURSE_MARKERS}" == "off" || ( -n "${COURSE_START}" && "${COURSE_START}" != "markers" ) ]]; then
-        COURSE_POS="$(in_ct "timeout 15 ros2 topic echo --once --full-length --qos-durability transient_local \
-            --qos-reliability reliable /course_localizer/status std_msgs/msg/String 2>/dev/null" \
-            | tr -d '\n ' | grep -o 'position=[a-z]*;source=[a-z_]*' | head -1)"
+        if ros_wait 15 'text:/course_localizer/status:position=[a-z]*;source=[a-z_]*' "" ""; then
+            COURSE_POS="${ROS_WAIT_MATCH[0]:-}"
+        fi
     fi
     if [[ -n "${COURSE_POS}" ]]; then
         pos="${COURSE_POS%%;*}"; pos="${pos#position=}"
@@ -546,7 +719,7 @@ if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
             unconfirmed) log "course position from the start (${src:-none}), not yet confirmed by the lane lines" ;;
             *)           log "WARNING: course position unknown (start: ${src:-none}): see /course_localizer/status" ;;
         esac
-    elif in_ct "timeout 15 ros2 run tf2_ros tf2_echo course map 2>/dev/null | grep -qm1 Translation"; then
+    elif ros_wait 15 'tf:course>map' "" ""; then
         log "course -> map is known (two markers seen)"
     else
         log "course -> map not known yet: it comes once two markers are seen"
@@ -564,6 +737,56 @@ for i in r.get("items", []):
     print("    %s %s: %s" % (i.get("severity"), i.get("part"), i.get("message")))
 ' 2>/dev/null || log "Control Center not reachable for the readiness verdict"
 
+# The options the session runs with, for run_scenario.sh (host) and the
+# scenario runner (container). LAUNCH_PID tells a running session from an
+# ended one; LANE_MAP is the lane map this launch generated.
+LAUNCH_PID="$(launch_pid)" || LAUNCH_PID=""
+[[ -n "${LAUNCH_PID}" ]] \
+    || log "WARNING: the simulation's launch process was not found; session.env names no LAUNCH_PID"
+LANE_MAP=""
+if [[ -n "${LAUNCH_PID}" ]] && (( COURSE_ROADS > 0 )); then
+    LANE_MAP="$(in_ct "ls -d /tmp/course_map-\$(id -u)/${LAUNCH_PID}-*/lane_map.json 2>/dev/null | head -1")" \
+        || LANE_MAP=""
+fi
+EFFECTIVE_COURSE_START=""
+[[ -z "${COURSE_ARGS}" ]] || EFFECTIVE_COURSE_START="${COURSE_START:-markers}"
+SESSION_ENV_TEXT="$(
+    echo "# Options of the simulator session ${NAME}, written by start_sim_session.sh once"
+    echo "# the session was ready. Values are shell-quoted. Read by run_scenario.sh and the"
+    echo "# scenario runner; stop_sim_session.sh removes the host's copy."
+    for kv in \
+        "SESSION_NAME=${NAME}" \
+        "SESSION_STARTED=$(date -d "@${T0}" -Iseconds)" \
+        "SESSION_READY=$(date -Iseconds)" \
+        "LAUNCH_PID=${LAUNCH_PID}" \
+        "DOMAIN=${DOMAIN}" \
+        "GZ_PARTITION=${NAME}" \
+        "GZ_IP=127.0.0.1" \
+        "WORLD=${WORLD}" \
+        "COURSE=${COURSE}" \
+        "COURSE_NAME=${COURSE_NAME}" \
+        "COURSE_FILE=${COURSE_FILE}" \
+        "START_PLACE=${START_PLACE:-${COURSE_SIM_START}}" \
+        "LANE_MAP=${LANE_MAP}" \
+        "LANE_CONTROLLER=${LANE_CONTROLLER}" \
+        "SPEED_PROFILE=${SPEED_PROFILE}" \
+        "LANE_MARKINGS=${LANE_MARKINGS}" \
+        "COURSE_MARKERS=${COURSE_MARKERS}" \
+        "COURSE_START=${EFFECTIVE_COURSE_START}" \
+        "COURSE_POSE_FILE=${COURSE_POSE_FILE}" \
+        "MARKER_SURVEY_ERROR=${SURVEY_ERROR}" \
+        "MARKERS_FIRST_ONLY=${MARKERS_FIRST_ONLY}" \
+        "SIM_ODOM_DRIFT=${ODOM_DRIFT}" \
+        "START_POSE_ERROR=${START_POSE_ERROR}" \
+        "LANE_FRAME_DUMP=${LANE_FRAME_DUMP}" \
+        "GUI=${GUI}"; do
+        printf '%s=%q\n' "${kv%%=*}" "${kv#*=}"
+    done
+)"
+printf '%s\n' "${SESSION_ENV_TEXT}" > "${STATE_DIR}/session.env"
+in_ct "printf '%s\n' $(printf '%q' "${SESSION_ENV_TEXT}") > '${CT_DIR}/session.env'" \
+    || fail "could not write ${CT_DIR}/session.env in the container"
+
 echo ""
 echo "Stage times:"
 printf '  %s\n' "${STAGE_LINES[@]}"
@@ -572,5 +795,7 @@ echo ""
 echo "Session ${NAME} is up. Control Center: ${CC_URL}"
 echo "  Drive mode RoverManual selects itself while disarmed; arm, then drive or send a goal."
 echo "  Panes: tmux attach -t ${NAME}    Logs: ${STATE_DIR}"
+echo "  Options: ${STATE_DIR}/session.env (container: ${CT_DIR}/session.env)"
+echo "  Driving scenarios: ./scripts/run_scenario.sh NAME --domain ${DOMAIN}"
 echo "  ROS on the host side: ROS_DOMAIN_ID=${DOMAIN} ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_STATIC_PEERS="
 echo "  Stop: ./scripts/stop_sim_session.sh --domain ${DOMAIN}"

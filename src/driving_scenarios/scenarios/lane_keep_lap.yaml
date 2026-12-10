@@ -1,0 +1,46 @@
+# One lap of the hall's loop on its outer lane, with two lane goals.
+# Limits: where each comes from is said beside it (geometry, a parameter of the
+# stack, or the lead's own rule); none is "what a run showed plus a bit".
+format: 1
+name: lane_keep_lap
+description: >
+  One lap of the loop on its outer lane: from the start to the bays, then on round
+  the loop back to the start, judged on how closely base_link keeps to the lane centre.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: rover   # lane goals at 0.30 m/s: the speed these limits are set for
+init:
+  position: {place: start}     # tolerance and otherwise: the defaults (README)
+story:
+  - act: to_the_bays
+    action: {acquire_position: {place: goal_bays}}
+    # Sim seconds; a safety stop, not a verdict, and faster driving only makes the act
+    # shorter: 9.4 m of lane (9.38 m driven in the simulator) at the controller's lowest
+    # driving speed (FollowLane min_speed_mps 0.30 m/s) is 31 s; 180 s leave room for retries.
+    timeout_s: 180
+    expect:
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+  - act: back_to_the_start
+    action: {acquire_position: {place: start}}
+    timeout_s: 120         # safety stop: 8.4 m at the lowest driving speed is 28 s, four times that
+    expect:
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+expect:
+  lane_deviation:
+    # Geometry: lane centre to line centre 0.20 m, line half width 0.01 m, rover half
+    # width 0.087 m, the front swings out 0.014 m in a 2.0 m curve: 0.089 m.
+    max_m: 0.089
+    p95_m: 0.05            # lead's own rule: half the room
+  backward_m: 0.02         # lead's own rule: a forward drive does not reverse
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

@@ -1,0 +1,421 @@
+## Context
+
+The simulator session (`scripts/start_sim_session.sh`) runs the rover's real
+stack: Gazebo Harmonic with the hall course, RTAB-Map, Nav2 1.3.11 (lane goals
+through the route server and the Frenet lane controller, `add-lane-goal-rules`),
+the course localizer, PX4 SITL with RoverManual, and the Control Center as the
+view. Checks of the lane work were run by hand. This change adds a scenario
+suite that drives that stack from files and judges each drive on Gazebo's true
+pose, and makes the session start dependable enough to be started and reused
+by the suite.
+
+The simulator is about to drive at 2 m/s (the real rover stays at 0.30 m/s until
+its own calibration), so no limit may be fitted to one speed.
+
+## Goals / Non-Goals
+
+Goals: a scenario is a reviewable file; a run drives the real stack and gives
+PASS, FAIL, ABORTED or NOT RUN with the measured values and limits; every limit
+says where it comes from; whatever happens, a run ends with the rover stopped and
+disarmed and the boxes removed; the session start uses one ROS participant per
+stage, names a node that is missing from the graph, and says on file what it
+started.
+
+Non-goals: OpenSCENARIO XML or any OpenSCENARIO tool (`scenario_execution` and
+esmini are not in the image; no new dependency); the real rover; other road
+users, moving obstacles, parking; changing the stack (course_map, the Frenet
+controller, Nav2 bringup, robot_bringup are used as they are).
+
+## Decisions
+
+### D1. One YAML file per scenario, OpenSCENARIO's names where they match
+
+A file (`format: 1`) holds `name` (= file name), `description`, `course`, a
+`session` block (what the running session must have been started with:
+`lane_controller`, `course_markers`, `speed_profile`; checked, never changed;
+`speed_profile` `rover` means lane goals at the real rover's 0.30 m/s, `sim` the
+simulator's own faster profile once it exists, and a scenario's limits are set for
+the profile it names), optional
+`entities` (boxes), `init`, the `story` (acts in order) and optional story-wide
+`expect`. An act has one `action`, optional `events` (each fires once, while its
+act runs), an optional `stop_trigger`, `timeout_s` (sim seconds; required for
+`acquire_position` and for an own stop trigger) and its `expect`. Errors name the
+file and the key and are found before anything moves.
+
+The names follow ASAM OpenSCENARIO XML 1.4.0
+(<https://publications.pages.asam.net/standards/ASAM_OpenSCENARIO/ASAM_OpenSCENARIO_XML/v1.4.0/>,
+read on 2026-12-10). In OpenSCENARIO the `Storyboard` holds `Init`, `Story` and a
+`StopTrigger`; a `Story` holds `Act`s; an `Act` holds `ManeuverGroup`s (with
+`Maneuver`s and their `Event`s), a `StartTrigger` and a `StopTrigger`. Here a
+file has one story, an act has one action of the rover (its maneuver) and its
+events, and acts run one after the other. Base_link, the rear axle centre, is
+OpenSCENARIO's vehicle origin (section 6.3.4, projected to the ground).
+
+| here | OpenSCENARIO 1.4.0 | note |
+|---|---|---|
+| file, `init`, `story`, act | `Storyboard`, `Init`, `Story`, `Act` | one story per file; acts in sequence |
+| act `action` | the act's `Maneuver` | one action of the rover per act |
+| `events` | `Event` with `StartTrigger` | fires once; `cancel_goal`, `set_position`, `add_entity`, `delete_entity` |
+| `stop_trigger` | `Act` `StopTrigger` | default by action (below) |
+| trigger `[[c, c], [c]]` | `Trigger` / `ConditionGroup` / `Condition` | true when any group is true; a group when all its conditions are |
+| `{place: NAME}` | none | a named place of the course file |
+| `{lane: {road, lane, s, offset}}` | `LanePosition` (`roadId`, `laneId`, `s`, `offset`) | lane ids are names (`forward`, `backward`) |
+| `{course: {x, y, yaw_deg}}` | `WorldPosition` (x, y, h) | course frame, degrees |
+| `acquire_position` | `AcquirePositionAction` | a NavigateToPose goal in frame `course` |
+| `wait` | none | an act that ends after that time |
+| `cancel_goal` | none | the operator's "Cancel goal" |
+| `set_position` | none | publishes `/course_localizer/initial_pose` (optional error and sigmas) |
+| `add_entity`, `delete_entity` | `AddEntityAction`, `DeleteEntityAction` | a static box in Gazebo |
+| `entities` | `Entities` / `MiscObject` (obstacle) with `BoundingBox` | boxes only |
+| `stand_still` | `StandStillCondition` | true speed below 0.01 m/s for S s, within the act |
+| `traveled_distance` | `TraveledDistanceCondition` | path of base_link since the act started |
+| `elapsed` | `StoryboardElementStateCondition` with a delay | since the act started |
+| `goal`, `position_state` | none | the act's goal result; the localizer's state |
+| `expect` | none | OpenSCENARIO "does not include concepts for creating test verdicts"; its monitors (1.3.0) say whether the scenario ran as intended, not whether the system passed |
+
+Default stop triggers: `acquire_position` `[[{goal: done}, {stand_still: 1.0}]]`,
+`wait` `[[{elapsed: S}]]`, `set_position` and `cancel_goal` at once. There is no
+teleport: moving the model would break odometry and SLAM, which stay real; `init`
+checks where the rover stands and drives it there (`otherwise: drive`) or gives
+NOT RUN (`otherwise: fail`).
+
+Every condition counts within its act: path and elapsed time from the act's
+start, and the stand-still clock starts at the act's start at the latest. An act's
+goal does not outlive the act (OpenSCENARIO ends an act's actions with the act): a
+goal still running when the act ends is cancelled.
+
+### D2. The runner
+
+`ros2 run driving_scenarios run_scenario NAME|FILE` in the container, in the
+session's ROS domain and Gazebo partition. Order: load and check; connect
+(Gazebo's pose feed `/world/<world>/pose/info`, the NavigateToPose action server,
+`/course_localizer/status`, PX4's vehicle status: anything missing after 20 s is
+NOT RUN naming it), then read the stack parameters (D5); preconditions (roll and
+pitch at most 5 deg, no foreign goal running, the session fits the scenario,
+boxes left by an earlier run removed); `init`; boxes with `added: init`; the
+localizer must be `confirmed` within 30 s unless the first act is a
+`set_position`; arm (PX4 reports armed within 10 s, else NOT RUN with PX4's
+answer); the acts; the end.
+
+Samples at 20 Hz of sim time, plus one at each act's start: sim time, base_link x,
+y, yaw, roll, pitch in the course frame (Gazebo's true pose through the course's
+`sim.world_pose`), speed and path since the previous sample (below 0.01 m/s the
+path counts as 0: standing jitter is not path), lane piece, section and offset
+(course_map's lane map), the localizer's state, the stack's own base_link against
+the true one, the goal's state and Nav2's recovery count, and each box's pose.
+
+The runner stops a run by itself (cancel, disarm, ABORTED with the reason): roll
+or pitch above 15 deg; base_link further than 0.30 m from every lane centre while
+driving to a position; an act's `timeout_s`; the pose feed silent for 2 s of wall
+time; the action server or PX4's status gone; SIGINT or SIGTERM. Before the first
+arm command the same causes give NOT RUN. The end always runs: cancel a running
+goal, forced disarm after a zero velocity, wait for PX4 to report disarmed,
+remove every box the run added, check upright, write the result. Exit codes:
+PASS 0, FAIL 1, ABORTED 2, NOT RUN 3.
+
+It refuses to run without Gazebo's pose feed; there is no such feed on the
+rover, which keeps it off a real rover.
+
+It talks ROS directly in the session's domain (action client, `VehicleCommand`
+publisher) and never through the Control Center or MQTT: a command to the broker
+reaches whichever rover listens there.
+
+### D3. Verdicts
+
+All distances are at base_link along and across a heading (the rover's own or,
+for a stop, the target's), from Gazebo's true pose.
+
+| key | measured |
+|---|---|
+| `goal`, `error_code`, `reason_contains` | the act's goal result, error code and message |
+| `stop_error: {along_m, across_m, yaw_deg}` | the act's last sample against its target: along the target's heading (+ past it), across it (+ left of it), heading difference; limits bound the absolute values |
+| `lane_deviation: {max_m, p95_m}` | distance from the centre of the lane or connector base_link is on, samples faster than 0.05 m/s (as `course_map/scripts/lane_deviation.py`) |
+| `backward_m` | longest stretch driven against base_link's heading (standing does not end it) |
+| `moved_m` | largest distance from where base_link stood at the act's start |
+| `stop_distance: {after, decel_mps2, latency_s}` | path from the event until the rover stands, against v^2 / (2 decel) + v latency, v = the true speed when the event fired (over the last 0.02 s of pose messages) |
+| `clearance_at: {event, max_m}` | clearance to the nearest box in the sample at which the event fired |
+| `min_clearance_m` | smallest distance between the rover's outline (rectangle from base_link: front 0.237 m, rear 0.066 m, half width 0.087 m; course_map's rover size) and any box footprint; 0 is touching, below 0 overlap; the report gives it per Nav2 recovery count too |
+| `forward_after_stop: {stop, max_m}` | how far base_link got ahead of the place of its first stop while a box was in the world, along the heading it stood with; the first stop is the first sample at which the trigger `stop` holds (counted as the act's events count); backing up is allowed |
+| `position_state` | the localizer's state in every sample |
+| `estimate_error: {along_p95_m, across_p95_m}` | the stack's base_link (TF `course -> ackermann/base_link`) against the true one; always reported |
+| `duration_s`, `tilt_deg` | the act's (story's) sim seconds; largest roll or pitch |
+
+A limit input may be a number or a stack parameter read at run time (`node/name`
+or `node/name[index]`; its size is used, as Nav2 writes decelerations negative).
+
+### D4. Where each limit comes from
+
+| scenario | limit | origin |
+|---|---|---|
+| all lane acts | `stop_error` along 0.10 m | stack: `lane_goal_checker` `xy_goal_tolerance` 0.10 m |
+| all lane acts | `stop_error` across 0.089 m | geometry: lane centre to line centre 0.20 m, line half width 0.01 m, rover half width 0.087 m, front swing 0.014 m in a 2.0 m curve |
+| all lane acts | `stop_error` yaw 20 deg | stack: `yaw_goal_tolerance` 0.35 rad |
+| 1, 2 | `lane_deviation` max 0.089 m | geometry (as above) |
+| 1, 2 | `lane_deviation` p95 0.05 m | lead's own rule: half the room |
+| 1, 2, 3, 5 | `backward_m` 0.02 m | lead's own rule: a forward drive (or a stop) does not reverse; in 5 no recovery runs (the box goes after 3 s standing, before the progress checker gives up after 10 s; during a recovery it would be the first, a wait) |
+| 1, 2 | `position_state` confirmed | stack: lane goals need a confirmed position (`add-lane-goal-rules`) |
+| 1, 2 | `tilt_deg` 5 | lead's own rule: the hall floor is flat |
+| 2, 4 | `moved_m` 0.01 m | lead's own rule: standing means within 1 cm |
+| 3 | `stop_distance` | v^2 / (2 decel) + v latency; decel = `velocity_smoother/max_decel[0]` read at run time; latency 0.34 s (D5) |
+| 4 | 40 deg start error | stack: the lane lines search at most `acquire_max_yaw_deg` 25 deg |
+| 4 | `error_code` 91, reason | stack: `add-lane-goal-rules` (position unconfirmed) |
+| 4 | within 2 s | lead's own rule (the act's stop trigger: a goal still running after 2 s is cancelled and fails `goal`) |
+| 5, 6 | `min_clearance_m` 0.05 m | designed 0.083 m (Frenet `obstacle_stop_margin_m` 0.10 m before the first contact of the 0.22 m footprint circle, which falls 0.017 m short of the front); 0.033 m for what the design does not model: lead's own rule. In 6 over the whole act, every retry included |
+| 5 | `clearance_at` box_taken_away 0.15 m | lead's own rule: designed 0.083 m plus one 0.05 m costmap cell, rounded up; a larger gap means the stack sees the box nearer than it is |
+| 5, 6 | `forward_after_stop` 0.05 m | stack: one step of the Frenet controller's collision check (it checks its trajectory every 0.05 m from the rover's own position and stops 0.10 m before the first colliding sample, so a stop lands anywhere in a 0.05 m band); first stop = 1 s standing (as the default stop trigger takes a stop) after 2.0 m of path (the stop before the box comes after 2.7 to 2.9 m; the rover also stands at the act's start) |
+| 6 | `error_code` 105 | stack: Nav2 FollowPath FAILED_TO_MAKE_PROGRESS (progress checker 0.5 m in 10 s) after the lane tree's 6 retries |
+| 6 | `backward_m` 0.40 m | stack: the reversible lane tree recovers by a 5 s wait and a 0.30 m back-up in turns; one back-up went up to 0.36 m (lead's measurement); 0.10 m slack: lead's own rule |
+| all | `speed_profile` rover | the limits are set for lane goals at the rover's 0.30 m/s |
+| all | `timeout_s` | safety stops in sim seconds from the controller's lowest driving speed (FollowLane `min_speed_mps` 0.30 m/s), three to four times the drive; faster driving only shortens the acts |
+
+None is "what a run showed plus a bit".
+
+### D5. Limits that depend on speed
+
+The runner reads, after connecting, `controller_server` (`controller_frequency`,
+`FollowLane.max_speed_mps`, `min_speed_mps`, `max_accel_mps2`, `max_decel_mps2`,
+`max_lateral_accel_mps2`, `latency_s`, `speed_latency_s`,
+`obstacle_stop_margin_m`, `FollowPath.vx_max`, `vx_min`), `velocity_smoother`
+(`smoothing_frequency`, `feedback`, `max_velocity`, `min_velocity`, `max_accel`,
+`max_decel`) and `rover_manual_mode` (`max_speed`, `bidirectional_esc`,
+`reversible_esc.min_throttle`, `reversible_esc.speed_deadband`) with
+`GetParameters` (5 s wall), records them in the result and prints a summary. A
+limit taken from a parameter that cannot be read gives NOT RUN. Each act and the
+story record their real-time factor (sim seconds per wall second).
+
+What stops the rover after a cancel (read from the configuration and Nav2
+1.3.11; to be confirmed by runs): controller_server sees the cancel at its next
+cycle; the Frenet plugin keeps `nav2_core`'s `cancel()` (ends at once), so the
+server publishes one zero command ("Cancellation was successful. Stopping the
+robot."); velocity_smoother (open loop, 20 Hz) ramps its output to it at
+`max_decel` x (2.5 m/s^2 in `nav2_params.yaml`); collision_monitor passes it;
+RoverManual maps speed to throttle without a ramp (PX4's `RO_DECEL_LIM` is off
+in SITL); the wheel joints follow (velocity control; longitudinal friction 1.0
+allows about 9.8 m/s^2). So the smoother's deceleration governs, and the
+limit is v^2 / (2 max_decel) + v latency with v the true speed at the event.
+Latency 0.34 s is an upper estimate until runs give the value: about 0.02 s for
+bt_navigator to pass the cancel on; up to one control cycle until the controller
+server sees it, which paces its loop on wall time at 10 Hz, so a cycle is 0.1 s
+times the real-time factor in sim time (0.10 s at a factor of 1, 0.025 to 0.04 s
+at today's 0.25 to 0.4); 0.175 s dead time and 0.04 s lag from the controller's
+output to the wheel speed (`add-frenet-pursuit-controller`); 0.335 s in all,
+rounded up. The smoother runs on wall time too; at a real-time factor below 1 it
+acts sooner in sim time, so the limit errs long. The result keeps v, the limit and the latency the
+stop needed (`latency_used_s`), to set the value from runs.
+
+Sampling: 20 Hz of sim time is enough for every verdict here. At 2 m/s a sample
+is 0.10 m of path, fine for lane deviation; stop errors and `moved_m` are taken
+while the rover stands or creeps. An event fires at the sample at which its
+trigger holds (at most 0.05 s late), and `stop_distance` counts the path from that
+moment with the speed then. `min_clearance_m` could miss a contact shorter than
+50 ms at speed; at the boxes the rover is stopping, so no verdict needs a higher
+rate.
+
+### D6. Boxes
+
+A box is a static SDF model `scenario_<id>` (collision and visual, standing on
+the floor, so the depth camera, `/scan` and the costmaps see it) created and
+removed through Gazebo's `/world/<world>/create` and `/remove` services in the
+session's partition; the runner checks that it appeared in or left the pose
+feed. Its pose comes from the file's position (a lane position gives the pose
+`course_map.geometry` gives) through the course's `sim.world_pose`. The end
+removes every box the run added, after a pass, a failure, an exception or a
+signal; a box left by an earlier run is removed before the story.
+
+Each create or remove request runs in a child process (5 s timeout). Found in the
+simulator: gz.transport13's Python `request()` keeps the GIL while it waits, and the
+transport thread that would deliver the answer first has to hand the runner's pose
+subscription its messages, which needs the GIL; in the runner's own process 10 of
+10 requests (to `/gazebo/worlds`, with a pose subscription) ran into their 3 s
+timeout, and one box run gave NOT RUN for it.
+
+### D7. Session start
+
+`scripts/lib/session_wait.py --timeout S STEP...` (rclpy, in the container with
+the session's environment) does a list of waits as one node, in order, under one
+deadline: `topic:REGEX` (a matching topic carries a message; type and QoS taken
+from its publishers, so latched topics need no flags), `lifecycle:NODE=STATE`,
+`text:TOPIC:REGEX` (a `std_msgs/String`; prints the match), `tf:PARENT>CHILD`,
+`nodes:NAME,...`. One line `OK <step> <seconds>` per step; on failure `FAIL <step>:
+<what was seen instead>`, the missing nodes and every node it sees, exit 1; wrong
+steps exit 2.
+
+`start_sim_session.sh` makes one helper call per stage (3 health, 4 PX4 status,
+5 the mode's announcement and odometry to PX4, 6 RTAB-Map and Nav2 active, 7 the
+nodes) and one for the course report after them (the localizer's status, or
+`course -> map` with the markers), with the stage names, log lines and failure
+texts as before. No wait path uses a `ros2` command line call any more. Stage 7
+waits (at most 60 s; everything was up by stage 6) for the nodes a drive needs,
+taken from healthy sessions: `robot_state_publisher`, `ros_gz_bridge`,
+`sim_t265_odom_relay`, `rgbd_sync`, `rtabmap`, `rgbd_to_scan`, the Nav2 servers,
+`velocity_smoother`, `collision_monitor`, `lifecycle_manager_navigation`, both
+costmaps, `rover_manual_mode`, `px4_vision_odom`, `px4_vehicle_odometry`,
+`telemetry_publisher`, and with a course `course_localizer`, with roads
+`route_server` and `route_plan_relay`, with painted lines and lane markings on
+`lane_marking_localizer` (lane controller and markers do not change the set).
+For a missing node it finds the session's process that runs it (`__node:=<name>`
+or the program; costmaps in their servers, telemetry in `monitor_container`) and
+says "<node> (pid N): alive but not in the ROS graph: restart the session", or
+that its process is not running, and fails the start. Nothing restarts by
+itself.
+
+Once ready, the start writes `session.env` (shell-quoted `KEY=value` lines) on
+the host (`${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/`) and in the container
+(`/tmp/sim_session_<domain>/`): session name, start and ready times, the
+simulation's launch pid, domain, Gazebo partition and address, world, course
+argument, course name (file name), course file, start place, the lane map file
+of this launch, lane controller, speed profile (`SPEED_PROFILE=rover` for every
+session so far), lane markings, markers on or off, course start mode, pose file,
+the test settings and the window setting. A reader tells a
+running session from an ended one by the launch pid and the session marker in
+its environment. `stop_sim_session.sh` removes the host's file first; the
+container's copy goes with the next start. The start keeps
+`${STATE_DIR}/scenarios/` when it clears its state directory. A test-only
+environment variable `SIM_SESSION_TEST_STEP` adds one step to stage 7, to show
+how a failed wait is reported.
+
+### D8. run_scenario.sh
+
+Per scenario: `--describe` in the container gives what the scenario needs
+(course, init place, start place, lane controller, markers, speed profile); the
+session state comes from `session.env`. No session: start one with `--course C
+--start P --course-start place:P --course-markers off` (on when the scenario asks
+for markers) and the lane controller asked for; P is the init place, or the
+course's start place when the init names none. A scenario that needs a speed
+profile other than `rover` gets no session started (the start script has no
+option for another profile yet). A ready session that does not fit, or a
+session that is not ready (its start did not finish or failed, or its simulation
+ended while other parts run): say what is wrong, run nothing (NOT RUN);
+`--fresh` restarts it. A ready session that fits is used as it is. The runner
+runs in the container with the session's environment and a marker of the run;
+the compose client runs in a session of its own, so Ctrl-C reaches the script,
+which passes it on to the runner by its marker, while the client keeps showing
+the runner's output until the runner has cleaned up. The result folder is copied
+to `${STATE_DIR}/scenarios/`; the verdict is read from `result.json`. `--all`
+runs every scenario of the package in name order with one summary line each;
+after a failed session start or a signal the rest are not started (NOT RUN).
+Exit code: the worst verdict (3 also for wrong arguments).
+
+## Limits of this change
+
+No parking, no other road users, static boxes only (no moving obstacles), stop
+lines only through goals (a place before the line), simulator only. One story per
+file, acts in sequence. Results are judged on Gazebo's truth; the stack's own
+estimate is reported beside it.
+
+## Findings while building it (for the lead; not changed here)
+
+- F1. In reversible mode `nav2_bringup.launch.py` sets the velocity smoother's
+  `max_velocity` to `[forward_speed_limit 0.5, 0, 2.0]`, so the smoother caps
+  the speed at 0.5 m/s whatever the Frenet controller's `max_speed_mps` is.
+- F2. The smoother's `max_decel` is 2.5 m/s^2; with the Frenet controller planning
+  its stops at 3.0 m/s^2 (the planned simulator setting), a planned stop from v
+  ends v^2/2 (1/2.5 - 1/3) later than planned: 0.13 m at 2 m/s in real time.
+- F3. The simulator's rover model reaches 1.155 m/s at full wheel output (30 rad/s
+  on 38.5 mm wheels, `start_px4_sitl.sh`), below 2 m/s.
+- F4. Simulator sessions run `reversible_drive:=true`, whose lane tree
+  (`navigate_to_pose_on_lanes_reversible.xml`) backs up 0.30 m in its recoveries;
+  FAILED_TO_MAKE_PROGRESS passes `WouldAControllerRecoveryHelp`, so
+  `stop_for_box_abort`'s first `backward_m` 0.02 could not pass. Since the lane
+  recovery fix (a1878ee: a 5 s wait and the back-up in turns, 6 retries, no costmap
+  clear) the limit is the back-up plus slack, 0.40 m.
+- F5. `/scan` (depthimage_to_laserscan, `output_frame` ackermann/base_link) is
+  labelled base_link while its ranges are taken in the depth camera's frame,
+  0.198 m ahead: obstacles appear 0.198 m nearer (being fixed separately).
+- F6. (Lead's measurement) at the stop before the box the depth camera is about
+  0.17 m from it, under its 0.3 m minimum range, so the box stays in the local
+  costmap from memory only; clearing the costmap let the rover move within
+  0.22 s. The lane trees cleared the costmaps on every recovery until a1878ee;
+  they no longer do. Scenario 6's `min_clearance_m` over all retries and
+  `forward_after_stop` catch a rover that drives on.
+
+## Tests
+
+pytest in the package (no Gazebo; the session_wait test starts a small graph of
+its own on ROS domain 71, localhost only): scenario files and every kind of
+format error (file and key named), positions against `course_map.geometry`,
+triggers and conditions, each verdict on hand-made samples with known answers
+(`stop_error` signs for a target heading north, lane deviation percentiles,
+`backward_m`, `stop_distance` from the event speed, clearance geometry: ahead,
+beside, rotated, touching 0, overlapping below 0, `forward_after_stop` with a
+back-up and a pause), the runner with a fake rover and a fake truth source
+(pass, fail, act timeout, tilt, leaving the lanes, exception, SIGINT and SIGTERM,
+silent pose feed, PX4 status or action server gone, init elsewhere, refused arm,
+foreign goal, session misfit, unreadable parameter), boxes (format, pose, SDF,
+removal on pass, fail, exception, signal and timeout), the command line side
+(session.env written by bash and read back, ended sessions, `--describe`, output
+that goes away), and `session_wait.py` (each step kind passes; a missing topic
+fails after the timeout and prints the graph; missing nodes; wrong lifecycle
+state; text that does not match; missing transform; wrong steps). Counts are in
+tasks.md. The shell scripts are checked with `bash -n` and shellcheck.
+
+## Simulator results
+
+Simulator session on domain 78, 2026-12-10, main tree at a1878ee plus this change;
+other work built code at the same time, so the real-time factor was 0.24 to 0.55
+(0.33 typical). Every motion run: roll and pitch 0.00 deg before and after, PX4
+disarmed and no goal running at the end, no box left. Results in
+`/run/user/1000/sim_session_78/scenarios/` (about 100 KB per run).
+
+Session start (S-A). Start 1 (by `run_scenario.sh --all`, markers off, place
+start): stages 1 to 7 READY in 105 s (Nav2 65 s), course position confirmed by the
+lane lines. The start script made 6 `session_wait.py` processes, each one ROS
+participant: stages 3, 4, 5, 6, 7 and the course report (counted from the process
+list every 0.2 s). Start 2 (markers off, place start): READY with the same
+stages and 6 helpers, but the laptop suspended during its stage 6 (15:19 to 16:18),
+so its times are no measurement, and its course position was unknown 20 s after
+READY (not looked into; start 1 and 3 were confirmed). Start 3 (markers on, start
+by the markers): READY in 107 s, 6 helpers (the course report waited for `course
+-> map`), position confirmed by the markers. Failure test (`SIM_SESSION_TEST_STEP=
+topic:^/no_such_topic$`): after stage 6 the start logged `FAIL topic:^/no_such_topic$:
+no topic matches ^/no_such_topic$`, the node list and `FAILED: the test step
+topic:^/no_such_topic$ did not pass (SIM_SESSION_TEST_STEP)`, exit 1. Three starts
+say nothing about the rare Fast DDS discovery fault: it did not occur, which proves
+nothing either way. Health at the end of sessions 1 and 3: every Nav2 lifecycle node
+active, `/scan`, the T265 fisheye images and the D435i camera info flowing, 0 rtabmap
+errors in the session log, course position confirmed. The failure test's node list
+held a `ros2` CLI daemon on domain 78, not started by the start script's waits.
+
+| check | runs | result |
+|---|---|---|
+| S-B5 `--all` from a stopped session | 1 | one start, six scenarios, one summary: 5 PASS, `stop_for_box` NOT RUN (F7), exit 3 |
+| S-B2 `drive_and_stop` | 2 | PASS, PASS: stop error along -0.051, -0.045 / -0.041, -0.041 m, across within 0.003 m; standing at the line moved 0.000 m; lane deviation max 0.016 m, p95 0.015 m; nothing backward |
+| S-B4 `goal_refused_unconfirmed` | 2 | PASS, PASS: unconfirmed 1.0 to 1.1 s after the 40 deg start; goal aborted with 91 and "course position unconfirmed: position from initial_pose; ..." 0.04 s (sim) after it was sent; moved 0.000 m; confirmed again 1.4 to 1.8 s after the right start; `lane_keep_lap` ran after it both times (PASS) |
+| S-B1 `lane_keep_lap` | 2, one session | PASS, PASS: stop error along -0.040, -0.075 / -0.067, -0.078 m, across within 0.001 m, yaw within 1.1 deg; lane deviation max 0.015 / 0.017 m, p95 0.014 m; every sample confirmed; nothing backward |
+| S-B7 `stop_for_box` | 2 | NOT RUN (F7, before arming), then PASS: stood 0.092 m before the box (limits 0.05 and 0.15), nothing forward after the first stop, box removed after 3 s standing and the rover moved again 0.60 s (sim) later without a recovery; stop error along -0.038 m; box gone after the run |
+| S-B7 `stop_for_box_abort` | 1 | PASS: aborted 105 after 97.4 s (sim), 6 recoveries; clearance 0.125 m at the first stop, then per recovery count 0.125, 0.113, 0.113, 0.101, 0.101, 0.101 m; forward past the first stop 0.022 m (limit 0.05; the old 0.02 would have failed); longest back-up 0.341 m (limit 0.40); box removed |
+| S-B3 `stop_on_cancel` | 3 | PASS x3: cancel at 0.308 m/s each time; stop distance 0.048, 0.033, 0.043 m against the limit 0.124 m (0.308^2 / (2 x 2.5) + 0.308 x 0.34); standing 0.20 to 0.25 s (sim) after the cancel; latency the stops needed 0.094, 0.045, 0.077 s (at real-time factors 0.24 to 0.30, where the wall-time loops act sooner in sim time); nothing backward |
+| S-B6 SIGINT while driving | 1 | ABORTED as designed: SIGINT to `run_scenario.sh` 1.45 s (sim) into `lane_keep_lap`'s first act at 0.307 m/s; the script passed it on to the runner, which cancelled the goal (canceled), disarmed (PX4 disarmed 0.02 s later), checked upright (0.02 deg) and wrote the result; the next run found base_link 0.012 m further on, standing; script exit 2 |
+| S-B6 `timeout_s` too short | 1 | ABORTED as designed: a copy of `lane_keep_lap` with `timeout_s` 15 ended "act to_the_bays: timeout_s 15 ran out" at 0.307 m/s; goal cancelled, disarmed 0.02 s later, upright 0.00 deg; the next run found base_link 0.011 m further on, standing |
+
+- F7. (Found and fixed here.) gz.transport13's Python `request()` keeps the GIL while
+  it waits; with the runner's pose subscription in the same process every request
+  ran into its timeout (10 of 10 in a probe), so `stop_for_box` gave NOT RUN in the
+  first `--all`. The box requests now run in a child process (D6); every box since
+  was created and removed in under 1 s.
+
+Lead's check (2026-12-10, session 77, the same code, rover profile).
+- `--all` in a running session (forward test 0.17 m, upright): `drive_and_stop`,
+  `goal_refused_unconfirmed` and `lane_keep_lap` PASSED.
+- At `stop_for_box`'s arm, PX4 SITL's timer-driven modules stopped: rover_ackermann,
+  the outputs, the battery simulator and load_mon. ekf2 and the setpoints from ROS
+  went on. The rover never moved, and the goal aborted after 11 recoveries (FAIL).
+- PX4 then reported its battery unhealthy (no report for 5 s) and refused every arm,
+  so `stop_for_box_abort` and `stop_on_cancel` came back NOT RUN ("pre-flight checks
+  fail").
+- This is a PX4 SITL fault: one of about 270 armed logs on 12-09/10, cause open.
+  The runner did not notice it for 7 minutes (follow-up: a PX4 health watch).
+
+In a fresh session (forward test 0.127 m, upright):
+- `stop_for_box` PASS: it stood 0.074 m before the box with nothing forward, the box
+  was removed after 3 s standing, and the stop error along was -0.052 m.
+- `stop_for_box_abort` PASS: aborted 105 after 97.3 s (sim) with 6 recoveries;
+  closest 0.067 m, forward 0.015 m, longest back-up 0.336 m.
+- `stop_on_cancel` PASS: cancelled at 0.308 m/s, stopped within 0.030 m against the limit 0.124 m, nothing backward.
+
+## Open points
+
+- `latency_s` 0.34 of `stop_on_cancel` is an estimate; set it from the
+  `latency_used_s` of runs.
+- F1 to F3 need decisions outside this change before the simulator drives at
+  2 m/s; the `sim` speed profile then needs its own scenarios or limits.

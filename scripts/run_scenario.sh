@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+# Run driving scenarios (package driving_scenarios) in a simulator session.
+#
+# Usage (from host, dev container running):
+#   ./scripts/run_scenario.sh lane_keep_lap               # a scenario of the package
+#   ./scripts/run_scenario.sh path/to/my_scenario.yaml    # a scenario file in this repository
+#   ./scripts/run_scenario.sh --all                       # every scenario of the package
+#   ./scripts/run_scenario.sh stop_for_box --fresh --stop-after
+#
+# Options:
+#   --fresh        a session that does not fit the scenario, or that is not
+#                  ready, is stopped and one that fits is started (default:
+#                  say what is wrong and run nothing). A ready session that
+#                  fits is used as it is.
+#   --stop-after   stop the session at the end (scripts/stop_sim_session.sh)
+#   --all          every scenario of the package in name order, with one line
+#                  per scenario at the end
+#   --domain N     ROS domain of the session (default 78)
+#
+# Per scenario:
+#   1. What it needs from a session (course, init place, lane controller,
+#      markers): run_scenario --describe in the container.
+#   2. The session on the domain, from the session.env that
+#      start_sim_session.sh writes once the session is ready:
+#      - none runs: start one that fits: start_sim_session.sh --course C
+#        --start P --course-start place:P --course-markers off (on when the
+#        scenario asks for markers) [--lane-controller as asked], where P is
+#        the scenario's init place (the course's start place when the init
+#        names none);
+#      - one that does not fit the scenario's session: block: say what
+#        differs and run nothing (with --fresh: restart it);
+#      - one that is not ready (its start has not finished or failed, or its
+#        simulation has ended): say so and run nothing (with --fresh:
+#        restart it).
+#   3. The runner in the container, in the session's ROS domain and Gazebo
+#      partition. Ctrl-C or SIGTERM goes on to the runner: it cancels the
+#      goal, disarms, waits for PX4 to report disarmed and writes its
+#      result. No further scenario starts after that.
+#   4. The result (result.json, samples.csv) is copied from the container's
+#      /tmp/driving_scenarios/ to
+#      ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/scenarios/ (kept when a
+#      session starts again).
+#
+# Exit code: the worst verdict: 0 PASS, 1 FAIL, 2 ABORTED, 3 NOT RUN (also
+# for wrong arguments, and when no fitting session could be used or
+# started). The runner refuses to run without Gazebo's pose feed: it runs in
+# the simulator only.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/dc.sh"
+
+NOT_RUN=3
+FRESH=false
+STOP_AFTER=false
+ALL=false
+DOMAIN="78"
+TARGET=""
+
+usage() { echo "ERROR: $*" >&2; exit "${NOT_RUN}"; }
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --fresh)      FRESH=true; shift ;;
+        --stop-after) STOP_AFTER=true; shift ;;
+        --all)        ALL=true; shift ;;
+        --domain)     [[ $# -ge 2 && -n "$2" ]] || usage "--domain needs a value"
+                      DOMAIN="$2"; shift 2 ;;
+        --domain=*)   DOMAIN="${1#--domain=}"; shift ;;
+        -h|--help)    sed -n '2,/^set /{ /^#/s/^# \?//p }' "$0"; exit 0 ;;
+        -*)           usage "unknown option $1 (see --help)" ;;
+        *)            [[ -z "${TARGET}" ]] || usage "one scenario at a time, or --all"
+                      TARGET="$1"; shift ;;
+    esac
+done
+[[ "${DOMAIN}" =~ ^[0-9]+$ && "${DOMAIN}" -le 232 ]] || usage "--domain must be 0..232"
+[[ "${DOMAIN}" != "0" ]] || usage "domain 0 is the real rover's; pick another"
+if ${ALL}; then
+    [[ -z "${TARGET}" ]] || usage "--all runs every scenario of the package: give no name"
+else
+    [[ -n "${TARGET}" ]] || usage "give a scenario name or file, or --all (see --help)"
+fi
+
+NAME="sim_session_${DOMAIN}"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/${NAME}"
+SESSION_ENV_FILE="${STATE_DIR}/session.env"
+CT_SESSION_ENV_FILE="/tmp/${NAME}/session.env"   # the container's copy
+CT_RESULTS="/tmp/driving_scenarios"                # in the container
+# Exec only, as in start_sim_session.sh: compose `up` is never called here.
+export ROS_DDS_MODE=local
+DC_EXEC_ENV=""
+ROS_PREFIX='source /opt/ros/${ROS_DISTRO}/setup.bash; source /workspace/install/setup.bash;'
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+# A command in the container without the session's environment (no ROS traffic).
+in_ct() {
+    dcomp exec -T ackermann_slam bash -c "${ROS_PREFIX} $1"
+}
+# PIDs of the session's processes (environment marker; the container shares
+# the host's process list), as stop_sim_session.sh finds them.
+session_pids() {
+    # grep exits 2 for the environ files of other users' processes: not an error here.
+    { grep -lsz -x "SIM_SESSION=${NAME}" /proc/[0-9]*/environ 2>/dev/null || true; } \
+        | sed -n 's|^/proc/\([0-9]*\)/environ$|\1|p' | sort -n
+}
+
+# ── the scenario ───────────────────────────────────────────────────────
+SCENARIO_KEYS="SCENARIO_NAME SCENARIO_COURSE SCENARIO_INIT_PLACE SCENARIO_START_PLACE"
+SCENARIO_KEYS+=" SCENARIO_LANE_CONTROLLER SCENARIO_COURSE_MARKERS SCENARIO_SPEED_PROFILE"
+# What the scenario needs from a session (the SCENARIO_* variables, from the
+# runner's --describe) and its name or file as the container sees it
+# (CT_TARGET).
+describe_scenario() {
+    local target="$1" out key value host_path
+    for key in ${SCENARIO_KEYS}; do printf -v "${key}" '%s' ""; done
+    if [[ "${target}" == */* || -f "${target}" ]]; then
+        host_path="$(realpath -e "${target}" 2>/dev/null)" || { log "no scenario file ${target}"; return 1; }
+        if [[ "${host_path}" != "${PROJECT_DIR}/"* ]]; then
+            log "the scenario file must be inside ${PROJECT_DIR} (the container sees only that)"
+            return 1
+        fi
+        CT_TARGET="/workspace/${host_path#"${PROJECT_DIR}/"}"
+    else
+        CT_TARGET="${target}"
+    fi
+    if ! out="$(in_ct "python3 -m driving_scenarios.cli --describe $(printf '%q' "${CT_TARGET}")")"; then
+        log "scenario ${target}: cannot be read (the runner's message is above)"
+        return 1
+    fi
+    while IFS='=' read -r key value; do
+        [[ " ${SCENARIO_KEYS} " == *" ${key} "* ]] || continue
+        # Python's shlex.quote: plain words as they are, anything else in single quotes.
+        if [[ "${value}" =~ ^\'(.*)\'$ ]]; then value="${BASH_REMATCH[1]}"; fi
+        printf -v "${key}" '%s' "${value}"
+    done <<< "${out}"
+    if [[ -z "${SCENARIO_NAME}" || -z "${SCENARIO_COURSE}" ]]; then
+        log "scenario ${target}: --describe gave no name or course"
+        return 1
+    fi
+    log "scenario ${SCENARIO_NAME}: course ${SCENARIO_COURSE}, init place ${SCENARIO_INIT_PLACE:-none}," \
+        "lane controller ${SCENARIO_LANE_CONTROLLER}, markers ${SCENARIO_COURSE_MARKERS}," \
+        "speed profile ${SCENARIO_SPEED_PROFILE:-any}"
+}
+
+# ── the session ────────────────────────────────────────────────────────
+# The session's options as SESS_<KEY> (start_sim_session.sh writes the values
+# shell-quoted).
+read_session_env() {
+    local line
+    while IFS= read -r line; do
+        [[ "${line}" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || continue
+        eval "SESS_${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
+    done < "${SESSION_ENV_FILE}"
+}
+# SESSION_STATE: ready; none; unready (its processes or its tmux session run
+# but there is no session.env: the start has not finished, or it failed); or
+# ended (session.env names a simulation that runs no more while other parts
+# still run). SESSION_WHY says it in words.
+# shellcheck disable=SC2154  # SESS_* come from session.env
+find_session() {
+    local running=false
+    unset "${!SESS_@}"
+    SESSION_WHY=""
+    if [[ -n "$(session_pids)" ]] || tmux has-session -t "${NAME}" 2>/dev/null; then
+        running=true
+    fi
+    if [[ -f "${SESSION_ENV_FILE}" ]]; then
+        read_session_env
+        if [[ "${SESS_LAUNCH_PID:-}" =~ ^[0-9]+$ ]] \
+                && grep -qsz -x "SIM_SESSION=${NAME}" "/proc/${SESS_LAUNCH_PID}/environ"; then
+            SESSION_STATE=ready
+            return 0
+        fi
+        if ${running}; then
+            SESSION_STATE=ended
+            SESSION_WHY="its simulation (launch pid ${SESS_LAUNCH_PID:-?}) has ended while other parts still run"
+            return 0
+        fi
+        unset "${!SESS_@}"   # left over from a session that is gone
+    fi
+    if ${running}; then
+        SESSION_STATE=unready
+        SESSION_WHY="it runs but has no ${SESSION_ENV_FILE}: its start has not finished, or it failed"
+    else
+        SESSION_STATE=none
+    fi
+}
+# What differs between the scenario's needs and the session, one line each
+# (the runner checks the same again before it drives).
+# shellcheck disable=SC2154  # SESS_* come from session.env
+session_misfits() {
+    if [[ "${SESS_COURSE_NAME:-}" != "${SCENARIO_COURSE}" ]]; then
+        echo "course: the scenario needs ${SCENARIO_COURSE}, the session runs ${SESS_COURSE_NAME:-none}"
+    fi
+    if [[ "${SCENARIO_LANE_CONTROLLER}" != "any" \
+            && "${SESS_LANE_CONTROLLER:-}" != "${SCENARIO_LANE_CONTROLLER}" ]]; then
+        echo "lane controller: the scenario needs ${SCENARIO_LANE_CONTROLLER}," \
+             "the session runs ${SESS_LANE_CONTROLLER:-?}"
+    fi
+    if [[ "${SCENARIO_COURSE_MARKERS}" != "any" \
+            && "${SESS_COURSE_MARKERS:-}" != "${SCENARIO_COURSE_MARKERS}" ]]; then
+        echo "course markers: the scenario needs ${SCENARIO_COURSE_MARKERS}," \
+             "the session has ${SESS_COURSE_MARKERS:-?}"
+    fi
+    if [[ "${SCENARIO_SPEED_PROFILE:-any}" != "any" \
+            && "${SESS_SPEED_PROFILE:-}" != "${SCENARIO_SPEED_PROFILE}" ]]; then
+        echo "speed profile: the scenario needs ${SCENARIO_SPEED_PROFILE}," \
+             "the session runs ${SESS_SPEED_PROFILE:-?}"
+    fi
+}
+START_FAILED=false
+start_session() {
+    local place="${SCENARIO_START_PLACE}" markers="off" args
+    if [[ -z "${place}" ]]; then
+        log "cannot start a session for ${SCENARIO_NAME}: its init names no place and course" \
+            "${SCENARIO_COURSE} has no start place (sim.start)"
+        START_FAILED=true
+        return 1
+    fi
+    # start_sim_session.sh starts every session with the rover's speed profile so far.
+    if [[ "${SCENARIO_SPEED_PROFILE:-any}" != "any" && "${SCENARIO_SPEED_PROFILE}" != "rover" ]]; then
+        log "cannot start a session for ${SCENARIO_NAME}: it needs speed profile" \
+            "${SCENARIO_SPEED_PROFILE}, and start_sim_session.sh starts the rover's only"
+        START_FAILED=true
+        return 1
+    fi
+    [[ "${SCENARIO_COURSE_MARKERS}" != "on" ]] || markers="on"
+    args=(--domain "${DOMAIN}" --course "${SCENARIO_COURSE}" --start "${place}"
+          --course-start "place:${place}" --course-markers "${markers}")
+    [[ "${SCENARIO_LANE_CONTROLLER}" == "any" ]] || args+=(--lane-controller "${SCENARIO_LANE_CONTROLLER}")
+    log "starting a session for ${SCENARIO_NAME}: ./scripts/start_sim_session.sh ${args[*]}"
+    if ! "${SCRIPT_DIR}/start_sim_session.sh" "${args[@]}"; then
+        START_FAILED=true
+        return 1
+    fi
+}
+stop_session() {
+    log "stopping session ${NAME}"
+    "${SCRIPT_DIR}/stop_sim_session.sh" --domain "${DOMAIN}"
+}
+# A ready session that fits the scenario, started or restarted as the options
+# allow. Returns 1, having said why, when there is none.
+ensure_session() {
+    local misfits
+    find_session
+    case "${SESSION_STATE}" in
+        none)
+            start_session || return 1 ;;
+        ready)
+            misfits="$(session_misfits)"
+            [[ -n "${misfits}" ]] || return 0
+            log "session ${NAME} does not fit ${SCENARIO_NAME}:"
+            echo "    ${misfits//$'\n'/$'\n'    }"
+            if ! ${FRESH}; then
+                log "nothing run (--fresh restarts the session for the scenario)"
+                return 1
+            fi
+            stop_session || return 1
+            start_session || return 1 ;;
+        *)
+            log "session ${NAME} is not ready: ${SESSION_WHY}"
+            if ! ${FRESH}; then
+                log "nothing run: stop it (./scripts/stop_sim_session.sh --domain ${DOMAIN}) or use --fresh"
+                return 1
+            fi
+            stop_session || return 1
+            start_session || return 1 ;;
+    esac
+    find_session
+    if [[ "${SESSION_STATE}" != "ready" ]]; then
+        log "the session that was started is not ready: ${SESSION_WHY:-no running session}"
+        START_FAILED=true
+        return 1
+    fi
+    misfits="$(session_misfits)"
+    if [[ -n "${misfits}" ]]; then
+        log "the session that was started does not fit ${SCENARIO_NAME}:"
+        echo "    ${misfits//$'\n'/$'\n'    }"
+        START_FAILED=true
+        return 1
+    fi
+}
+
+# ── the run ────────────────────────────────────────────────────────────
+RUN_TAG=""
+INTERRUPTED=""
+# Ctrl-C or SIGTERM: on to the runner (found by the marker of this run in its
+# environment), which stops the rover and writes its result.
+# shellcheck disable=SC2317  # called through trap
+on_signal() {
+    local sig="$1" pids
+    INTERRUPTED="${sig}"
+    [[ -n "${RUN_TAG}" ]] || return 0
+    pids="$({ grep -lsz -x "DRIVING_SCENARIO_RUN=${RUN_TAG}" /proc/[0-9]*/environ 2>/dev/null || true; } \
+            | sed -n 's|^/proc/\([0-9]*\)/environ$|\1|p')"
+    [[ -n "${pids}" ]] || return 0
+    log "SIG${sig}: passed on to the scenario runner (pid ${pids//$'\n'/ }); it stops the rover and writes its result"
+    # shellcheck disable=SC2086  # one pid per word
+    kill -s "${sig}" ${pids} 2>/dev/null || true
+}
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
+# The runner in the container, its output shown as it comes. Sets
+# RESULT_NAME; returns the runner's exit code.
+# shellcheck disable=SC2154  # SESS_* come from session.env; _dc_args and DC_CMD from dc.sh
+run_runner() {
+    local stamp env cmd bg code
+    stamp="$(date +%Y%m%d_%H%M%S)"
+    RESULT_NAME="${SCENARIO_NAME}_${stamp}"
+    RUN_TAG="${NAME}_$$_${stamp}"
+    # The session's environment (SIM_SESSION too: stop_sim_session.sh then
+    # stops a runner with the session) and the marker of this run.
+    env="SIM_SESSION=${NAME} ROS_DOMAIN_ID=${SESS_DOMAIN:-${DOMAIN}} ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST"
+    env+=" ROS_STATIC_PEERS= GZ_PARTITION=${SESS_GZ_PARTITION:-${NAME}} GZ_IP=${SESS_GZ_IP:-127.0.0.1}"
+    env+=" DRIVING_SCENARIO_RUN=${RUN_TAG}"
+    cmd="${ROS_PREFIX} exec python3 -u -m driving_scenarios.cli $(printf '%q' "${CT_TARGET}")"
+    cmd+=" --result-dir $(printf '%q' "${CT_RESULTS}/${RESULT_NAME}")"
+    cmd+=" --session-env $(printf '%q' "${CT_SESSION_ENV_FILE}")"
+    DC_EXEC_ENV="${env}"
+    dc_exec_args exec -T ackermann_slam bash -c "${cmd}"
+    DC_EXEC_ENV=""
+    # The compose client runs in a session of its own: Ctrl-C in the terminal
+    # reaches this script (which passes it on to the runner) but not the
+    # client, which keeps showing the runner's output until the runner ends.
+    setsid -w "${DC_CMD[@]}" -f "${COMPOSE_FILE}" "${_dc_args[@]}" &
+    bg=$!
+    while :; do
+        code=0
+        wait "${bg}" || code=$?
+        # A signal ends `wait` early (code above 128) while the runner still cleans up.
+        if (( code > 128 )) && kill -0 "${bg}" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+    RUN_TAG=""
+    return "${code}"
+}
+# Copy the run's result folder from the container to ${STATE_DIR}/scenarios/.
+copy_result() {
+    mkdir -p "${STATE_DIR}/scenarios"
+    dcomp exec -T ackermann_slam tar -C "${CT_RESULTS}" -cf - "${RESULT_NAME}" 2>/dev/null \
+        | tar -C "${STATE_DIR}/scenarios" -xf - 2>/dev/null
+}
+verdict_of() {
+    python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["verdict"])' "$1" 2>/dev/null
+}
+code_of() {
+    case "$1" in
+        PASS) echo 0 ;; FAIL) echo 1 ;; ABORTED) echo 2 ;; *) echo 3 ;;
+    esac
+}
+
+# ── main ───────────────────────────────────────────────────────────────
+if ! dcomp ps --services --filter status=running 2>/dev/null | grep -qx ackermann_slam; then
+    usage "the dev container (compose service ackermann_slam) is not running: start it first"
+fi
+
+TARGETS=()
+if ${ALL}; then
+    while IFS= read -r line; do
+        [[ -z "${line}" ]] || TARGETS+=("${line}")
+    done < <(in_ct "python3 -m driving_scenarios.cli --list" || true)
+    (( ${#TARGETS[@]} )) \
+        || usage "no scenarios found (is driving_scenarios built in the container's /workspace/install?)"
+    log "scenarios: ${TARGETS[*]}"
+else
+    TARGETS=("${TARGET}")
+fi
+
+WORST=0
+SUMMARY=()
+for target in "${TARGETS[@]}"; do
+    name="${target}"
+    verdict="NOT RUN"
+    where=""
+    if [[ -n "${INTERRUPTED}" ]]; then
+        where="(not started: interrupted)"
+    elif ${START_FAILED}; then
+        where="(not started: no session)"
+    elif describe_scenario "${target}"; then
+        name="${SCENARIO_NAME}"
+        if ensure_session; then
+            echo ""
+            log "running ${SCENARIO_NAME} in session ${NAME}"
+            code=0
+            run_runner || code=$?
+            if copy_result; then
+                where="${STATE_DIR}/scenarios/${RESULT_NAME}"
+                verdict="$(verdict_of "${where}/result.json")" || verdict=""
+            fi
+            if [[ -z "${verdict}" ]]; then
+                log "no result.json came back (runner exit code ${code}); counted as NOT RUN"
+                verdict="NOT RUN"
+            fi
+            log "${SCENARIO_NAME}: ${verdict}; result: ${where:-not copied (container: ${CT_RESULTS}/${RESULT_NAME})}"
+        fi
+    fi
+    c="$(code_of "${verdict}")"
+    (( c <= WORST )) || WORST="${c}"
+    SUMMARY+=("$(printf '%-28s %-8s %s' "${name}" "${verdict}" "${where}")")
+done
+
+if ${ALL}; then
+    echo ""
+    echo "Scenarios in session ${NAME}:"
+    printf '  %s\n' "${SUMMARY[@]}"
+fi
+if ${STOP_AFTER}; then
+    stop_session || true
+fi
+exit "${WORST}"
