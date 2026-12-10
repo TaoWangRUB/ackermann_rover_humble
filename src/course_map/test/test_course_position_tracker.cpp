@@ -610,7 +610,8 @@ TEST(CoursePositionTracker, ConfirmedFallsBackAfterDrivingWithoutSupport)
     tr.lane_pose(kRover, lane_R(), kOdomBase, 0.2 * (i + 1));
   }
   ASSERT_EQ(tr.position(), Position::kConfirmed);
-  // Drive 4.1 m straight on (odometry along its own heading).
+  // Drive 4.1 m straight on (odometry along its own heading), the lane camera
+  // running with no line in view (frames with too few points, no pose).
   double t = 1.0;
   Transform2 q = kOdomBase;
   for (int i = 0; i < 41; ++i) {
@@ -618,6 +619,7 @@ TEST(CoursePositionTracker, ConfirmedFallsBackAfterDrivingWithoutSupport)
     q.y += 0.1 * std::sin(q.yaw);
     t += 0.1;
     tr.odometry(q, t);
+    tr.lane_frame(false, false, t, false);
   }
   EXPECT_EQ(tr.position(), Position::kUnconfirmed);
   EXPECT_NE(tr.detail().find("no lane pose and no marker fit over"), std::string::npos) << tr.detail();
@@ -682,6 +684,171 @@ TEST(CoursePositionTracker, NoTimeoutWithoutFrames)
   EXPECT_EQ(tr.position(), Position::kUnconfirmed) << tr.detail();
 }
 
+// Lane camera silence. Confirmed by the lines (20 frames with accepted lane
+// poses, 5 Hz, standing), then nothing from the lane node while the
+// odometry ticks at 10 Hz. The twin gets the same calls with the rule off.
+struct SilenceRun
+{
+  CoursePositionTracker tr;
+  CoursePositionTracker twin;
+  double t;   // the last lane frame
+};
+
+SilenceRun confirmed_then_silent(const TrackerOptions & o)
+{
+  TrackerOptions off = o;
+  off.lane_silent_s = 0.0;
+  SilenceRun r{with_prior(0.0, o), with_prior(0.0, off), 0.0};
+  r.t = frames(r.tr, 0.0, 20, true);
+  frames(r.twin, 0.0, 20, true);
+  return r;
+}
+
+TEST(CoursePositionTracker, ASilentLaneCameraUnconfirmsWhileDriving)
+{
+  auto r = confirmed_then_silent(TrackerOptions{});
+  ASSERT_TRUE(r.tr.confirmed()) << r.tr.detail();
+  // 0.3 m/s along the heading.
+  auto tick = [&r](double dt) {
+      const Transform2 q = compose(kOdomBase, Transform2{0.3 * dt, 0.0, 0.0});
+      r.tr.odometry(q, r.t + dt);
+      r.twin.odometry(q, r.t + dt);
+    };
+  for (int i = 1; i <= 19; ++i) {
+    tick(0.1 * i);
+  }
+  EXPECT_TRUE(r.tr.confirmed()) << "1.9 s without a lane frame: " << r.tr.detail();
+  tick(2.1);
+  EXPECT_EQ(r.tr.position(), Position::kUnconfirmed);
+  EXPECT_NE(r.tr.detail().find("no longer backed: no lane frame for 2.1 s (lane camera or lane node silent)"),
+    std::string::npos) << r.tr.detail();
+  EXPECT_EQ(r.tr.detail().find("marker fit"), std::string::npos) << r.tr.detail();
+  EXPECT_EQ(r.tr.detail().find("widened"), std::string::npos) << r.tr.detail();
+  EXPECT_EQ(r.tr.accepted_since_prior(), 0u);   // to be earned again
+  // Not widened: the covariance is the twin's (rule off, still confirmed).
+  EXPECT_TRUE(r.twin.confirmed()) << r.twin.detail();
+  for (std::size_t i = 0; i < 9; ++i) {
+    EXPECT_EQ(r.tr.filter().covariance()[i], r.twin.filter().covariance()[i]) << i;
+  }
+}
+
+TEST(CoursePositionTracker, ASilentLaneCameraUnconfirmsWhileStanding)
+{
+  // The same standing (no odometry motion): the sigmas stay, the position
+  // does not; then it stays unconfirmed with the reason, never unknown.
+  auto r = confirmed_then_silent(TrackerOptions{});
+  ASSERT_TRUE(r.tr.confirmed()) << r.tr.detail();
+  const RoverSigmas before = r.tr.sigmas();
+  for (int i = 1; i <= 19; ++i) {
+    r.tr.odometry(kOdomBase, r.t + 0.1 * i);
+  }
+  EXPECT_TRUE(r.tr.confirmed()) << "1.9 s without a lane frame: " << r.tr.detail();
+  r.tr.odometry(kOdomBase, r.t + 2.1);
+  EXPECT_EQ(r.tr.position(), Position::kUnconfirmed);
+  EXPECT_NE(r.tr.detail().find("no longer backed: no lane frame for 2.1 s (lane camera or lane node silent)"),
+    std::string::npos) << r.tr.detail();
+  const RoverSigmas after = r.tr.sigmas();
+  EXPECT_NEAR(after.along, before.along, 1e-12);
+  EXPECT_NEAR(after.across, before.across, 1e-12);
+  EXPECT_NEAR(after.yaw, before.yaw, 1e-12);
+  for (int i = 22; i <= 600; ++i) {
+    r.tr.odometry(kOdomBase, r.t + 0.1 * i);
+  }
+  EXPECT_EQ(r.tr.position(), Position::kUnconfirmed);
+  EXPECT_NE(r.tr.detail().find("no lane frame for 2.1 s"), std::string::npos) << r.tr.detail();
+}
+
+TEST(CoursePositionTracker, FramesWithoutAPoseAreNotSilence)
+{
+  // The lane camera running with no line in view (frames with too few
+  // points, 5 Hz) while driving 1.5 m: confirmed throughout.
+  auto r = confirmed_then_silent(TrackerOptions{});
+  ASSERT_TRUE(r.tr.confirmed()) << r.tr.detail();
+  for (int i = 1; i <= 50; ++i) {
+    const double dt = 0.1 * i;
+    r.tr.odometry(compose(kOdomBase, Transform2{0.3 * dt, 0.0, 0.0}), r.t + dt);
+    if (i % 2 == 0) {
+      r.tr.lane_frame(false, false, r.t + dt, false);
+    }
+    ASSERT_TRUE(r.tr.confirmed()) << dt << " s: " << r.tr.detail();
+  }
+}
+
+TEST(CoursePositionTracker, AMarkerFitInTheWindowKeepsTheConfirmation)
+{
+  // Markers in use: marker fits at 1 Hz (RTAB-Map's updates) back the
+  // position while the lane node is silent; once they stop as well, the
+  // position becomes unconfirmed after lane_silent_s and the reason names
+  // both.
+  TrackerOptions o;
+  o.markers_in_use = true;
+  auto tr = with_prior(0.0, o);
+  const double t0 = frames(tr, 0.0, 20, true);
+  ASSERT_TRUE(tr.confirmed()) << tr.detail();
+  const Transform2 z = compose(kRover, inverse(kOdomBase));   // the fit as course -> odom
+  const Mat3 R = cov_from_rover_sigmas(0.05, 0.05, 1.0 * kDeg, 0.0);
+  for (int i = 1; i <= 50; ++i) {
+    const double t = t0 + 0.1 * i;
+    if (i % 10 == 0) {
+      tr.marker_fit(z, R, kOdomBase, true, t);
+    }
+    tr.odometry(kOdomBase, t);
+    ASSERT_TRUE(tr.confirmed()) << 0.1 * i << " s: " << tr.detail();
+  }
+  const double t_fit = t0 + 5.0;   // the last fit
+  for (int i = 1; i <= 19; ++i) {
+    tr.odometry(kOdomBase, t_fit + 0.1 * i);
+  }
+  EXPECT_TRUE(tr.confirmed()) << "1.9 s after the last fit: " << tr.detail();
+  tr.odometry(kOdomBase, t_fit + 2.1);
+  EXPECT_EQ(tr.position(), Position::kUnconfirmed);
+  EXPECT_NE(tr.detail().find("no longer backed: no lane frame and no marker fit for 2.1 s (lane camera or lane "
+    "node silent)"), std::string::npos) << tr.detail();
+}
+
+TEST(CoursePositionTracker, AfterSilenceLanePosesConfirmAsAfterAPrior)
+{
+  auto r = confirmed_then_silent(TrackerOptions{});
+  r.tr.odometry(kOdomBase, r.t + 2.5);
+  ASSERT_EQ(r.tr.position(), Position::kUnconfirmed) << r.tr.detail();
+  // Frames come back without a pose (no line in view): frames alone do not
+  // confirm.
+  double t = frames(r.tr, r.t + 2.5, 10, false, false);
+  EXPECT_EQ(r.tr.position(), Position::kUnconfirmed) << r.tr.detail();
+  EXPECT_NE(r.tr.detail().find("no lane frame for 2.5 s"), std::string::npos) << r.tr.detail();
+  // Accepted lane poses: 4 are not enough, the 5th confirms.
+  t = frames(r.tr, t, 4, true);
+  EXPECT_EQ(r.tr.position(), Position::kUnconfirmed) << r.tr.detail();
+  frames(r.tr, t, 1, true);
+  EXPECT_EQ(r.tr.position(), Position::kConfirmed) << r.tr.detail();
+}
+
+TEST(CoursePositionTracker, LaneSilenceOffNeverFires)
+{
+  TrackerOptions o;
+  o.lane_silent_s = 0.0;
+  auto tr = with_prior(0.0, o);
+  const double t0 = frames(tr, 0.0, 20, true);
+  ASSERT_TRUE(tr.confirmed()) << tr.detail();
+  for (int i = 1; i <= 600; ++i) {   // 60 s standing without a lane frame
+    tr.odometry(kOdomBase, t0 + 0.1 * i);
+  }
+  EXPECT_TRUE(tr.confirmed()) << tr.detail();
+}
+
+TEST(CoursePositionTracker, LaneSilenceLeavesAnUnconfirmedPositionAlone)
+{
+  // A prior that no lane frame has backed: 10 s without frames leave it
+  // unconfirmed with the prior's reason.
+  auto tr = with_prior(0.0);
+  for (int i = 1; i <= 100; ++i) {
+    tr.odometry(kOdomBase, 0.1 * i);
+  }
+  EXPECT_EQ(tr.position(), Position::kUnconfirmed);
+  EXPECT_EQ(tr.detail().rfind("position from place; not yet backed by lane lines", 0), 0u) << tr.detail();
+  EXPECT_EQ(tr.detail().find("no lane frame"), std::string::npos) << tr.detail();
+}
+
 TEST(CoursePositionTracker, ResetDropsEverything)
 {
   auto tr = with_prior();
@@ -695,8 +862,11 @@ TEST(CoursePositionTracker, ResetDropsEverything)
 TEST(CoursePositionTracker, PoseFileDueOncePerStopWhileConfirmed)
 {
   // Without the lane condition (as with markers, no lane frames counted).
+  // The ticks below are up to 2.1 s apart with no lane frame between them:
+  // the lane silence rule (its own tests) off.
   TrackerOptions o;
   o.pose_file_min_accepted = 0;
+  o.lane_silent_s = 0.0;
   auto tr = with_prior(0.0, o);
   EXPECT_FALSE(tr.pose_file_due(5.0));   // not confirmed
   for (int i = 0; i < 5; ++i) {
@@ -720,7 +890,11 @@ TEST(CoursePositionTracker, PoseFileDueOncePerStopWhileConfirmed)
 
 TEST(CoursePositionTracker, PoseFileOnlyOnSolidGround)
 {
-  auto tr = with_prior();
+  // The stop below jumps 2.5 s without a lane frame: the lane silence rule
+  // (its own tests) off.
+  TrackerOptions o;
+  o.lane_silent_s = 0.0;
+  auto tr = with_prior(0.0, o);
   double t = frames(tr, 0.0, 20, true);
   ASSERT_TRUE(tr.confirmed());
   // Drive 0.2 m and stop: R1's sequence at the stop, accepted frames with one

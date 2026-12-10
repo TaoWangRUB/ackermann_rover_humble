@@ -84,6 +84,7 @@ void CoursePositionTracker::set_prior(
 double CoursePositionTracker::marker_fit(
   const Transform2 & z, const Mat3 & R, const Transform2 & q, bool have_q, double t)
 {
+  last_fit_t_ = std::max(last_fit_t_, t);
   double w = 0.0;
   if (!confirmed() || !filter_.initialised()) {
     // Not confirmed: the fit replaces the state. Mixing it with a prior
@@ -130,6 +131,7 @@ void CoursePositionTracker::reset(const std::string & detail)
 LaneUpdate CoursePositionTracker::lane_pose(
   const Transform2 & z, const Mat3 & Rz, const Transform2 & q, double t)
 {
+  last_lane_t_ = std::max(last_lane_t_, t);
   LaneUpdate up;
   if (!known() || !filter_.initialised()) {
     return up;
@@ -190,6 +192,7 @@ void CoursePositionTracker::support_entry(bool accepted)
 
 void CoursePositionTracker::lane_frame(bool had_pose, bool ambiguous, double t, bool enough_points)
 {
+  last_lane_t_ = std::max(last_lane_t_, t);
   if (!known()) {
     return;
   }
@@ -301,6 +304,9 @@ void CoursePositionTracker::evaluate(double t)
     std::to_string(support_.size()) + " lane frames gave an accepted lane pose";
   if (position_ == Position::kConfirmed) {
     bool lost_support = false;
+    // Time since the newest lane frame or marker fit (a confirmed position
+    // has had one of them).
+    const double silent = t - std::max(last_lane_t_, last_fit_t_);
     if (support_.size() >= window && share < o_.support_min_share) {
       set_position(Position::kUnconfirmed, "no longer backed: only " + share_text + " (need " +
         fixed(100.0 * o_.support_min_share, 0) + " %)");
@@ -309,6 +315,10 @@ void CoursePositionTracker::evaluate(double t)
       set_position(Position::kUnconfirmed, "no longer backed: the last " + std::to_string(o_.support_streak) +
         " lane frames gave no accepted lane pose");
       lost_support = true;
+    } else if (o_.lane_silent_s > 0.0 && silent > o_.lane_silent_s) {
+      set_position(Position::kUnconfirmed, std::string("no longer backed: no lane frame") +
+        (o_.markers_in_use ? " and no marker fit" : "") + " for " + fixed(silent, 1) +
+        " s (lane camera or lane node silent)");
     } else if (s.across > o_.unconfirm_sigma_across_m) {
       set_position(Position::kUnconfirmed, "no longer backed: sigma across " + fixed(s.across, 3) +
         " m above " + fixed(o_.unconfirm_sigma_across_m, 3) + " m");

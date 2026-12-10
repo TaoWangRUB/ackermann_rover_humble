@@ -398,7 +398,9 @@ TEST_F(LocalizerLane, MapOdomCorrectionDoesNotMoveTheRoverOnTheLines)
 
 TEST_F(LocalizerLane, TestSettingIgnoresFitsAfterTheFirst)
 {
-  start(true, {"-p", "test_ignore_marker_fits_after_first:=true"});
+  // No lane frame comes here and the later fits are ignored, so the lane
+  // silence rule (tested in test_course_localizer_start) is off.
+  start(true, {"-p", "test_ignore_marker_fits_after_first:=true", "-p", "lane_silent_s:=0.0"});
   const Pose truth{0.5, -0.2, 10.0 * kDeg};
   const Pose rover{2.0, 0.3, 0.0};
   const Pose q = compose(inverse(truth), rover);

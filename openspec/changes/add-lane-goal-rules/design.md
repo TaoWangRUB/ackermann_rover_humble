@@ -109,11 +109,21 @@ sent: the blackboard entry `<prefix>_msg` of the code name `<prefix>_code`
 whose value is the result's code. The messages are cleared after each goal.
 Rejected: patching Nav2 (no image change); the reason in the log only.
 
-Limit: with the position `unknown` there is no `course -> map`, and a goal
-given in `course` is refused by Nav2's navigator when it transforms the
-goal at reception, before the tree; Nav2 then aborts the goal without a
-result, so `error_code` is 0 and `error_msg` empty, and the reason is in
-bt_navigator's log only. A goal in `map` reaches the guard (code 92).
+Limit: with the position `unknown` the localizer sends no `course -> map`,
+and what happens to a goal given in `course` depends on its time stamp. A
+goal stamped with the current time, as the Control Center sends it, is
+refused by Nav2's navigator when it transforms the goal at reception,
+before the tree; Nav2 then aborts the goal without a result, so
+`error_code` is 0 and `error_msg` empty, and the reason is in
+bt_navigator's log only (G1a). A goal with a zero stamp is transformed
+with the newest TF, and tf2 still holds the last `course -> map` from
+before the position was lost: the goal reaches the guard and fails with 92
+and the reason, 12 ms after it started and without motion (the lead's
+check of this change, record `leadV4b`, goal `unknown_course`). A goal in
+`map` reaches the guard (code 92) either way. For tools: a goal sent from a
+node that is not on the simulator's clock must carry a zero stamp; with a
+wall-clock stamp the navigator refuses every goal in `course` at reception
+("extrapolation into the future"), whatever the position.
 
 The reason is logged once per goal (again only when the code changes).
 
@@ -392,16 +402,24 @@ explained above), no regression; G5 pass.
   about 2.9 m (10 s simulated) on odometry alone after the lane node
   stopped before the state changed. That rule belongs to
   `add-marker-free-course-start` and was not changed here.
+  `add-lane-silence-rule` now ends the confirmation 2 s after the last
+  lane frame (and, with markers in use, the last marker fit): with the lane
+  node stopped as in G2 the rover came to a standstill 0.6 to 0.7 m after
+  the stop.
 - The first status after the localizer initialises (one message, 60 ms in
   G5) carries x = y = 0 and a fused-minus-fit of metres: the published
   transform is still the identity then. Seen with the old keys as well;
   not changed.
-- A goal in `course` while the position is `unknown` is refused by Nav2's
-  navigator (no `course -> map`) without a result: code 0, empty message,
-  the reason only in bt_navigator's log (D3, G1a). Closing it needs either
-  a goal check before the transform (a navigator override of
-  `goalReceived`, which in 1.3.11 cannot set a result) or the localizer
-  keeping `course -> map` while unknown (rejected in D1). Not done.
+- A goal in `course` stamped with the current time (as the Control Center
+  sends it) while the position is `unknown` is refused by Nav2's navigator
+  (no `course -> map`) without a result: code 0, empty message, the reason
+  only in bt_navigator's log (D3, G1a). With a zero stamp the same goal
+  reaches the guard through the last `course -> map` that tf2 still holds
+  and fails with 92 and the reason (D3, the lead's check). Closing the gap
+  for stamped goals needs either a goal check before the transform (a
+  navigator override of `goalReceived`, which in 1.3.11 cannot set a
+  result) or the localizer keeping `course -> map` while unknown (rejected
+  in D1). Not done.
 - `rover_monitor` and the Control Center do not show `error_msg`; the
   operator sees the monitor's own text for an aborted goal. Showing the
   reason is a Control Center change (non-goal here).

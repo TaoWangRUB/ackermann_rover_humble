@@ -107,6 +107,12 @@
  * Confirmed -> unconfirmed also when the last support_streak counted lane
  * frames gave no accepted lane pose; on losing support (that or
  * the share) the covariance is widened once by the start sigmas.
+ * With lane poses on, confirmed -> unconfirmed also after more than
+ * lane_silent_s (2.0 s, node clock; 0 = off) without a lane frame (a lane
+ * pose handed to the tracker, or a new frame in the lane node's status) and,
+ * with markers in use, without a valid marker fit: a silent lane camera or
+ * lane node. Checked at every odometry tick, so also while no lane message
+ * comes and while the rover stands; no widening.
  * pose_file (empty = off): written once per stop of standstill_s while
  * confirmed (with lane_status_topic: since the stop at least
  * pose_file_min_lane_frames counted lane frames gave an accepted lane pose and
@@ -222,6 +228,7 @@ public:
 
     // Lane poses from the painted lines (lane_marking_localizer). Empty = off.
     const auto lane_topic = declare_parameter<std::string>("lane_pose_topic", "");
+    lane_on_ = !lane_topic.empty();
     base_frame_ = declare_parameter<std::string>("base_frame", "ackermann/base_link");
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
     // The labels come right after RTAB-Map's update; its map -> odom of the
@@ -288,7 +295,6 @@ public:
         labels_topic, rclcpp::QoS(1).reliable(),
         [this](visualization_msgs::msg::MarkerArray::ConstSharedPtr msg) {on_labels(*msg);});
     }
-    lane_on_ = !lane_topic.empty();
     filter_mode_ = lane_on_ || start_mode_ != "markers" || !use_markers_;
     if (filter_mode_) {
       tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
@@ -465,6 +471,18 @@ private:
     // acquire_max_xy_m / acquire_max_yaw_deg).
     to.lost_sigma_xy_m = 0.5 * declare_parameter<double>("acquire_max_xy_m", 0.5);
     to.lost_sigma_yaw_rad = 0.5 * declare_parameter<double>("acquire_max_yaw_deg", 25.0) * M_PI / 180.0;
+    // A silent lane camera or lane node (only with lane poses on; 0 = off):
+    // confirmed -> unconfirmed after more than this (node clock) without a
+    // lane frame (a lane pose, or a new frame in the lane node's status) and,
+    // with markers in use, without a valid marker fit.
+    const double lane_silent_s = declare_parameter<double>("lane_silent_s", 2.0);
+    to.lane_silent_s = lane_on_ ? std::max(0.0, lane_silent_s) : 0.0;
+    to.markers_in_use = use_markers_;
+    if (lane_on_) {
+      RCLCPP_INFO(get_logger(), "lane silence: %s", to.lane_silent_s > 0.0 ?
+        ("a confirmed position becomes unconfirmed after " + fixed(to.lane_silent_s, 1) + " s without a lane frame" +
+        (use_markers_ ? " and without a marker fit" : "")).c_str() : "off (lane_silent_s 0)");
+    }
     tracker_ = CoursePositionTracker(to);
 
     // The start prior.

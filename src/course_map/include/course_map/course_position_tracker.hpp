@@ -33,7 +33,10 @@
 //                              support_window of counted lane frames below
 //                              support_min_share accepted, or the last
 //                              support_streak counted lane frames all
-//                              without an accepted lane pose. On the last two (support lost) the
+//                              without an accepted lane pose, or no lane
+//                              frame and no marker fit for more than
+//                              lane_silent_s (see Lane camera silence below).
+//                              On the support rules (share and streak) the
 //                              covariance is widened once by widen_sigma_xy_m
 //                              / widen_sigma_yaw_rad (rover frame; the start
 //                              sigmas), so that the lane node's search window
@@ -65,6 +68,15 @@
 // report (two topics in course_localizer) does not matter, and no flag is
 // shared between them. A pose dropped before the tracker (no TF at its
 // stamp) counts for neither side.
+// Lane camera silence: every lane_pose and lane_frame call is a sign of life
+// of the lane camera and lane node, whatever its outcome and whatever the
+// position (a frame without a pose is the camera seeing no line, not
+// silence); every marker_fit is one of the markers. A confirmed position
+// with neither for more than lane_silent_s (t of the call minus the newest
+// of those times) becomes unconfirmed: a sensor fault, so no widening (the
+// estimate is not contradicted, only no longer backed). Checked on every
+// call, odometry() included, so also while no lane message comes and while
+// the rover stands. Only a confirmed position is touched.
 // Sigmas are those of the rover's pose (base in the course frame, H P H^T),
 // along and across its heading.
 // Standing: after standstill_s with the odometry still (the standstill
@@ -83,6 +95,7 @@
 #include <cmath>
 #include <cstddef>
 #include <deque>
+#include <limits>
 #include <string>
 
 #include "course_map/course_map_filter.hpp"
@@ -155,6 +168,14 @@ struct TrackerOptions
   // pose fused as a new view (0 = off: every lane pose is a new view).
   double same_view_xy_m{0.02};
   double same_view_yaw_rad{1.0 * M_PI / 180.0};
+  // Lane camera silence (0 = off): confirmed -> unconfirmed after more than
+  // this without a lane frame and without a marker fit. Measured in the
+  // simulator: lane frames 0.26 to 0.29 s apart (median), p99 below 0.9 s,
+  // the largest gap 1.5 s.
+  double lane_silent_s{2.0};
+  // Markers in use (course_localizer: use_markers): the silence reason then
+  // names the marker fits too. Wording only.
+  bool markers_in_use{false};
 };
 
 class CoursePositionTracker
@@ -271,6 +292,9 @@ private:
   bool low_support_{false};          // unconfirmed with the share below support_min_share
   double low_support_since_{0.0};
   std::size_t low_support_frames_{0};
+  // lane camera silence: t of the newest lane frame / marker fit (-inf: none yet)
+  double last_lane_t_{-std::numeric_limits<double>::infinity()};
+  double last_fit_t_{-std::numeric_limits<double>::infinity()};
 
   // standstill
   bool have_still_anchor_{false};

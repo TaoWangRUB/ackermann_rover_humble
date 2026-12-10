@@ -1,7 +1,8 @@
 // course_localizer without markers (change add-marker-free-course-start),
 // node level like test_course_localizer_lane.cpp: start modes, the position
 // states in the status, the initial pose topic, use_markers false, the labels
-// timeout rules, the remembered pose file, and start_mode markers as before.
+// timeout rules, the remembered pose file, start_mode markers as before, and
+// a silent lane node taking the confirmation back.
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -766,6 +767,97 @@ TEST_F(LocalizerStart, PoseFileAtStandstillThenRememberedStart)
   start(true, {"-p", "start_mode:=auto", "-p", "pose_file:=" + (dir_ / "none.yaml").string()});
   ASSERT_TRUE(wait_value("position", "unknown", 5.0)) << status_;
   EXPECT_NE(status_.find("waiting for markers"), std::string::npos) << status_;
+}
+
+TEST_F(LocalizerStart, ASilentLaneNodeTakesTheConfirmationBack)
+{
+  // Confirmed by the lines, the rover standing. Frames without a pose (no
+  // line in view) keep it confirmed; then the lane node falls silent (no
+  // status, no pose): unconfirmed with the reason within lane_silent_s (2 s,
+  // the default) + one status period (0.5 s here), the sigmas as they were.
+  // Frames and accepted lane poses again: confirmed again.
+  start(true, kPlaceStart + std::vector<std::string>{"-p", "use_markers:=false"});
+  ASSERT_TRUE(wait_value("position", "unconfirmed", 5.0)) << status_;
+  int frames = 0;
+  send_lane_status(frames, "", 100);   // the baseline
+  spin_for(0.2);
+  for (int i = 0; i < 6; ++i) {
+    send_lane_pose(kRover);
+    spin_for(0.1);
+    send_lane_status(++frames, "ok", 100);
+    spin_for(0.1);
+  }
+  ASSERT_TRUE(wait_value("position", "confirmed", 3.0)) << status_;
+  for (int i = 0; i < 12; ++i) {   // 3 s of frames with too few points
+    send_lane_status(++frames, "no_fit", 10);
+    spin_for(0.25);
+    ASSERT_EQ(value("position"), "confirmed") << status_;
+  }
+  const std::string across = value("sigma_across_m");
+  send_lane_status(++frames, "no_fit", 10);   // the last frame
+  const auto last = std::chrono::steady_clock::now();
+  spin_for(3.0, [this]() {return value("position") != "confirmed";});
+  const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count();
+  ASSERT_EQ(value("position"), "unconfirmed") << status_;
+  EXPECT_GT(waited, 2.0) << status_;
+  EXPECT_LE(waited, 2.0 + 0.5) << status_;
+  EXPECT_NE(status_.find(";detail=no longer backed: no lane frame for "), std::string::npos) << status_;
+  EXPECT_NE(status_.find(" s (lane camera or lane node silent)"), std::string::npos) << status_;
+  EXPECT_EQ(status_.find("marker fit"), std::string::npos) << status_;
+  EXPECT_EQ(status_.find("widened"), std::string::npos) << status_;
+  EXPECT_EQ(status_.rfind("state=not_initialised", 0), 0u) << status_;
+  EXPECT_EQ(value("sigma_across_m"), across) << status_;
+  for (int i = 0; i < 6; ++i) {
+    send_lane_pose(kRover);
+    spin_for(0.1);
+    send_lane_status(++frames, "ok", 100);
+    spin_for(0.1);
+  }
+  EXPECT_TRUE(wait_value("position", "confirmed", 3.0)) << status_;
+  stop();
+
+  // lane_silent_s 0: no frame for 3 s, still confirmed.
+  start(true, kPlaceStart + std::vector<std::string>{"-p", "use_markers:=false", "-p", "lane_silent_s:=0.0"});
+  ASSERT_TRUE(wait_value("position", "unconfirmed", 5.0)) << status_;
+  for (int i = 0; i < 6; ++i) {
+    send_lane_pose(kRover);
+    spin_for(0.1);
+  }
+  ASSERT_TRUE(wait_value("position", "confirmed", 3.0)) << status_;
+  spin_for(3.0);
+  EXPECT_EQ(value("position"), "confirmed") << status_;
+}
+
+TEST_F(LocalizerStart, MarkerFitsBackThePositionWhileTheLaneNodeIsSilent)
+{
+  // Markers in use (place start, confirmed by the lines): valid marker fits
+  // every 0.5 s keep the position confirmed for 3 s without a lane frame;
+  // once they stop as well, unconfirmed within lane_silent_s + one status
+  // period of the last fit (it enters marker_tf_delay_s, 0.1 s, after its
+  // labels), the reason naming both.
+  start(true, kPlaceStart);
+  ASSERT_TRUE(wait_value("position", "unconfirmed", 5.0)) << status_;
+  for (int i = 0; i < 6; ++i) {
+    send_lane_pose(kRover);
+    spin_for(0.1);
+  }
+  ASSERT_TRUE(wait_value("position", "confirmed", 3.0)) << status_;
+  auto last = std::chrono::steady_clock::now();
+  for (int i = 0; i < 6; ++i) {
+    send_labels(course_map_truth());
+    last = std::chrono::steady_clock::now();
+    spin_for(0.5);
+    ASSERT_EQ(value("position"), "confirmed") << status_;
+  }
+  EXPECT_EQ(value("markers_used"), "3") << status_;
+  spin_for(3.0, [this]() {return value("position") != "confirmed";});
+  const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count();
+  ASSERT_EQ(value("position"), "unconfirmed") << status_;
+  EXPECT_GT(waited, 2.0) << status_;
+  EXPECT_LE(waited, 2.0 + 0.15 + 0.5) << status_;
+  EXPECT_NE(status_.find(";detail=no longer backed: no lane frame and no marker fit for "), std::string::npos)
+    << status_;
+  EXPECT_NE(status_.find(" s (lane camera or lane node silent)"), std::string::npos) << status_;
 }
 
 }  // namespace
