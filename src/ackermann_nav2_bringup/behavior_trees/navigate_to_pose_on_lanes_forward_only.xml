@@ -5,7 +5,7 @@
   passes route_graph to nav2_bringup.launch.py); the free-space trees stay
   the default everywhere else.
   Selected with route_graph set and reversible_drive:=false: a forward-only ESC cannot back up,
-  so the recoveries are clearing the costmaps and waiting.
+  so the one recovery is waiting.
 
   No lane goal without a confirmed course position: CoursePositionConfirmed
   (this package's ackermann_lane_goal_bt_nodes, loaded through bt_navigator's
@@ -23,8 +23,16 @@
   A failed FollowPath is not retried on the same path (unlike in the free-space
   trees): the controller aborted with "Resulting plan has 0 poses in it" when it
   was retried on a route the rover had left (sim, 2026-12-09). The failure goes
-  to the outer recovery, which clears the costmaps and starts the sequence
-  again, so a new route is computed from where the rover stands.
+  to the outer recovery, which waits and starts the sequence again, so a new
+  route is computed from where the rover stands.
+
+  The recovery never clears a costmap (the free-space trees do). The depth camera sees
+  forward only, and nothing closer than its minimum range (0.3 m in the simulator). An
+  obstacle the rover has stopped for, or one beside it during a pass, is then held in the
+  local costmap from memory alone, and a clear would erase it. Measured in the simulator on
+  2026-12-10: the rover stood 0.13 m before a box, the local costmap was cleared once, and
+  the rover drove on within 0.22 s. What the camera can see again its rays clear without
+  any service call; what it cannot see again stays, and the goal fails after the retries.
 
   The route (ComputeRoute: nearest graph node to the rover, shortest way along
   the lane graph in driving direction, nearest node to the goal) is computed
@@ -35,6 +43,19 @@
   below restarts the tree (the retry then starts from where the rover stands
   after the recovery). The graph is in the course frame, so the path is in
   that frame; the controller transforms it each cycle.
+
+  The route gets the goal from HoldGoalInFrame (same library), not straight
+  from the blackboard. bt_navigator keeps the goal in map, stamped with the
+  moment it accepted it, and the route server converts it into the course
+  frame at that stamp. Its TF buffer holds 10 s, and FollowPath alone needs
+  10 s to fail for want of progress, so every retry failed with a transform
+  error and no retry ever drove again (sim, 2026-12-10). HoldGoalInFrame
+  converts the goal into the route's frame once per goal, at its own stamp,
+  and hands every retry that same course pose with a zero stamp: a lane goal
+  is a point on the course, and it does not move with later corrections of
+  the course placement. The frame is {route_frame}: the navigator puts there
+  its route_frame parameter, which nav2_bringup.launch.py takes from the route
+  server's route_frame in the parameter file.
 
   The route ends at the graph node nearest the goal; EndPathAtGoal (same
   library, run with every new route) makes the path end at the goal's
@@ -60,8 +81,9 @@
           <ControllerSelector selected_controller="{selected_controller}" default_controller="FollowPath" topic_name="controller_selector"/>
           <GoalUpdatedController>
             <Sequence name="RouteEndingAtTheGoal">
-              <ComputeRoute use_poses="true" goal="{goal}" path="{route_path}" route="{route}" error_code_id="{compute_path_error_code}"/>
-              <EndPathAtGoal input_path="{route_path}" goal="{goal}" output_path="{path}" tail_m="0.6" max_extension_m="0.3" max_goal_offset_m="0.5" topic_name="lane_plan"/>
+              <HoldGoalInFrame input_goal="{goal}" frame="{route_frame}" output_goal="{route_goal}"/>
+              <ComputeRoute use_poses="true" goal="{route_goal}" path="{route_path}" route="{route}" error_code_id="{compute_path_error_code}"/>
+              <EndPathAtGoal input_path="{route_path}" goal="{route_goal}" output_path="{path}" tail_m="0.6" max_extension_m="0.3" max_goal_offset_m="0.5" topic_name="lane_plan"/>
             </Sequence>
           </GoalUpdatedController>
           <FollowPath path="{path}" controller_id="{selected_controller}" error_code_id="{follow_path_error_code}"/>
@@ -74,10 +96,6 @@
           <ReactiveFallback name="RecoveryFallback">
             <GoalUpdated/>
             <RoundRobin name="RecoveryActions">
-              <Sequence name="ClearingActions">
-                <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
-                <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
-              </Sequence>
               <Wait wait_duration="5.0"/>
             </RoundRobin>
           </ReactiveFallback>

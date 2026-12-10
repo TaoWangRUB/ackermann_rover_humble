@@ -36,10 +36,11 @@ target_include_directories(${PROJECT_NAME}_lane_goal PUBLIC
   $<INSTALL_INTERFACE:include>)
 
 # Behaviour tree nodes of the lane trees (bt_navigator plugin_lib_names: ackermann_lane_goal_bt_nodes):
-# CoursePositionConfirmed, EndPathAtGoal.
+# CoursePositionConfirmed, HoldGoalInFrame, EndPathAtGoal.
 add_library(ackermann_lane_goal_bt_nodes SHARED
   src/plugins/course_position_confirmed_condition.cpp
   src/plugins/end_path_at_goal_action.cpp
+  src/plugins/hold_goal_in_frame_action.cpp
   src/plugins/register_lane_goal_bt_nodes.cpp)
 target_link_libraries(ackermann_lane_goal_bt_nodes ${PROJECT_NAME}_lane_goal)
 target_compile_definitions(ackermann_lane_goal_bt_nodes PRIVATE BT_PLUGIN_EXPORT)

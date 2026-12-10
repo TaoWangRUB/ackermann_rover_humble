@@ -5,12 +5,18 @@
 //    status (no position) follows its state;
 //  - EndPathAtGoal alone: goal in another frame through the TF buffer, the path published on its
 //    topic; no transform -> the route's path unchanged;
+//  - HoldGoalInFrame alone: the goal converted at its own stamp while the transform moves, the
+//    same pose for the same goal after the buffer has lost that time, a new goal converted again,
+//    no transform -> the goal passed on and converted at a later tick; always the frame given and
+//    a zero stamp once converted;
 //  - the package's two lane trees (behavior_trees/navigate_to_pose_on_lanes_*.xml) with Nav2's
 //    control nodes and conditions and stand-ins for its action nodes (ComputeRoute, FollowPath,
 //    the recoveries): a goal without a confirmed position fails at the first tick with nothing
 //    else started; a drive (FollowPath running) and a running recovery are halted when the
-//    position stops being confirmed; FollowPath gets the path ending at the goal; the result's
-//    code and message as bt_navigator and the navigator take them from the blackboard.
+//    position stops being confirmed; FollowPath gets the path ending at the goal; the route gets
+//    the goal in the course frame with a zero stamp, and on a retry the identical pose although
+//    the course placement moved; no recovery clears a costmap; the result's code and message as
+//    bt_navigator and the navigator take them from the blackboard.
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -257,7 +263,8 @@ protected:
         BT::InputPort<geometry_msgs::msg::PoseStamped>("goal"),
         BT::OutputPort<nav_msgs::msg::Path>("path"), BT::OutputPort("route"),
         BT::OutputPort<uint16_t>("error_code_id")},
-      &route_, [](StandIn & n) {
+      &route_, [this](StandIn & n) {
+        routed_goals_.push_back(n.getInput<geometry_msgs::msg::PoseStamped>("goal").value());
         n.setOutput("path", crossRoute("course"));
         n.setOutput("error_code_id", static_cast<uint16_t>(0));
         return NodeStatus::SUCCESS;
@@ -298,6 +305,8 @@ protected:
     ASSERT_NE(at, std::string::npos);
     xml.replace(at, from.size(), "status_topic=\"" + status_topic_ + "\"");
     bb_->set<geometry_msgs::msg::PoseStamped>("goal", goalInMap(1.2, 0.0));
+    // As NavigateToPoseWithErrorMsg puts its route_frame parameter on the blackboard.
+    bb_->set<std::string>("route_frame", "course");
     tree_ = std::make_unique<BT::Tree>(factory_.createTreeFromText(xml, bb_));
   }
 
@@ -316,6 +325,57 @@ protected:
   int follow_fail_left_{0};
   NodeStatus wait_result_{NodeStatus::RUNNING};
   nav_msgs::msg::Path followed_;
+  std::vector<geometry_msgs::msg::PoseStamped> routed_goals_;
+};
+
+/// A transform course -> drift (drift's origin at course (x, y), not turned) at time t_s.
+geometry_msgs::msg::TransformStamped driftAt(double t_s, double x, double y)
+{
+  geometry_msgs::msg::TransformStamped t;
+  t.header.frame_id = "course";
+  t.header.stamp = rclcpp::Time(static_cast<int64_t>(t_s * 1e9), RCL_ROS_TIME);
+  t.child_frame_id = "drift";
+  t.transform.translation.x = x;
+  t.transform.translation.y = y;
+  t.transform.rotation.w = 1.0;
+  return t;
+}
+
+geometry_msgs::msg::PoseStamped goalIn(const std::string & frame, double t_s, double x, double y)
+{
+  geometry_msgs::msg::PoseStamped g;
+  g.header.frame_id = frame;
+  g.header.stamp = rclcpp::Time(static_cast<int64_t>(t_s * 1e9), RCL_ROS_TIME);
+  g.pose.position.x = x;
+  g.pose.position.y = y;
+  g.pose.orientation.w = 1.0;
+  return g;
+}
+
+bool zeroStamp(const geometry_msgs::msg::PoseStamped & p)
+{
+  return p.header.stamp.sec == 0 && p.header.stamp.nanosec == 0;
+}
+
+class HoldGoal : public LaneGoalBt
+{
+protected:
+  void SetUp() override
+  {
+    LaneGoalBt::SetUp();
+    const std::string xml =
+      "<root BTCPP_format=\"4\"><BehaviorTree ID=\"T\"><HoldGoalInFrame input_goal=\"{goal}\" "
+      "frame=\"course\" output_goal=\"{route_goal}\"/></BehaviorTree></root>";
+    tree_ = std::make_unique<BT::Tree>(factory_.createTreeFromText(xml, bb_));
+  }
+
+  /// Ticks once with this goal; the node's output.
+  geometry_msgs::msg::PoseStamped held(const geometry_msgs::msg::PoseStamped & goal)
+  {
+    bb_->set<geometry_msgs::msg::PoseStamped>("goal", goal);
+    EXPECT_EQ(tree_->tickExactlyOnce(), NodeStatus::SUCCESS);
+    return bb_->get<geometry_msgs::msg::PoseStamped>("route_goal");
+  }
 };
 
 }  // namespace
@@ -444,6 +504,73 @@ TEST_F(LaneGoalBt, ErrorMessageFromTheBlackboard)
   EXPECT_FALSE(bb->getEntry("follow_path_error_msg"));   // not created by clearing
 }
 
+TEST_F(HoldGoal, ConvertsAtTheGoalsStampWhileTheTransformMoves)
+{
+  // The course placement moved by 0.4 m between 10 s and 11 s; the goal was given at 10 s.
+  tf_->setTransform(driftAt(10.0, 1.0, 2.0), "test", false);
+  tf_->setTransform(driftAt(11.0, 1.4, 2.0), "test", false);
+  const auto out = held(goalIn("drift", 10.0, 0.5, 0.0));
+  EXPECT_EQ(out.header.frame_id, "course");
+  EXPECT_TRUE(zeroStamp(out));
+  EXPECT_NEAR(out.pose.position.x, 1.5, 1e-9);   // not 1.9 (the latest transform)
+  EXPECT_NEAR(out.pose.position.y, 2.0, 1e-9);
+}
+
+TEST_F(HoldGoal, SameGoalSameOutputAfterTheBufferLostItsTime)
+{
+  tf_->setTransform(driftAt(10.0, 1.0, 2.0), "test", false);
+  const auto goal = goalIn("drift", 10.0, 0.5, 0.0);
+  const auto first = held(goal);
+  // Minutes later: the buffer no longer holds 10 s, and the placement has moved.
+  tf_->clear();
+  tf_->setTransform(driftAt(200.0, 1.7, 2.3), "test", false);
+  for (int i = 0; i < 3; ++i) {
+    const auto again = held(goal);
+    EXPECT_EQ(again, first);
+  }
+  EXPECT_NEAR(first.pose.position.x, 1.5, 1e-9);
+  EXPECT_NEAR(first.pose.position.y, 2.0, 1e-9);
+}
+
+TEST_F(HoldGoal, NewGoalIsConvertedAgain)
+{
+  tf_->setTransform(driftAt(10.0, 1.0, 2.0), "test", false);
+  const auto first = held(goalIn("drift", 10.0, 0.5, 0.0));
+  tf_->setTransform(driftAt(20.0, 1.7, 2.3), "test", false);
+  // The same point given again later is a new goal.
+  const auto second = held(goalIn("drift", 20.0, 0.5, 0.0));
+  EXPECT_EQ(second.header.frame_id, "course");
+  EXPECT_TRUE(zeroStamp(second));
+  EXPECT_NEAR(second.pose.position.x, 2.2, 1e-9);
+  EXPECT_NEAR(second.pose.position.y, 2.3, 1e-9);
+  EXPECT_NE(second, first);
+  // A goal whose time is no longer in the buffer: the latest transform.
+  tf_->clear();
+  tf_->setTransform(driftAt(300.0, 0.0, 1.0), "test", false);
+  const auto third = held(goalIn("drift", 20.0, 0.5, 0.1));
+  EXPECT_NEAR(third.pose.position.x, 0.5, 1e-9);
+  EXPECT_NEAR(third.pose.position.y, 1.1, 1e-9);
+  // A goal already in the frame: as it is, with a zero stamp.
+  const auto in_course = held(goalIn("course", 300.0, -1.0, -2.2));
+  EXPECT_EQ(in_course.header.frame_id, "course");
+  EXPECT_TRUE(zeroStamp(in_course));
+  EXPECT_DOUBLE_EQ(in_course.pose.position.x, -1.0);
+  EXPECT_DOUBLE_EQ(in_course.pose.position.y, -2.2);
+}
+
+TEST_F(HoldGoal, WithoutTransformTheGoalPassesAndIsConvertedLater)
+{
+  const auto goal = goalIn("drift", 10.0, 0.5, 0.0);
+  const auto passed = held(goal);   // no transform course -> drift at all
+  EXPECT_EQ(passed, goal);
+  tf_->setTransform(driftAt(10.0, 1.0, 2.0), "test", false);
+  const auto converted = held(goal);
+  EXPECT_EQ(converted.header.frame_id, "course");
+  EXPECT_TRUE(zeroStamp(converted));
+  EXPECT_NEAR(converted.pose.position.x, 1.5, 1e-9);
+  EXPECT_NEAR(converted.pose.position.y, 2.0, 1e-9);
+}
+
 class LaneTree : public LaneGoalBt, public ::testing::WithParamInterface<std::string>
 {
 protected:
@@ -491,6 +618,12 @@ TEST_P(LaneTree, DriveIsHaltedWhenThePositionIsNoLongerConfirmed)
     EXPECT_EQ(tree_->tickExactlyOnce(), NodeStatus::RUNNING);
   }
   EXPECT_EQ(route_.starts, 1);   // once per goal
+  // The route gets the goal in its own frame, with a zero stamp.
+  ASSERT_EQ(routed_goals_.size(), 1u);
+  EXPECT_EQ(routed_goals_[0].header.frame_id, "course");
+  EXPECT_TRUE(zeroStamp(routed_goals_[0]));
+  EXPECT_NEAR(routed_goals_[0].pose.position.x, 1.2, 1e-9);
+  EXPECT_NEAR(routed_goals_[0].pose.position.y, 0.0, 1e-9);
   EXPECT_EQ(follow_.starts, 1);
   EXPECT_GE(follow_.running_ticks, 5);
   // FollowPath drives the path ending at the goal (1.2, 0.0), not at the node (y 0.1222).
@@ -508,9 +641,9 @@ TEST_P(LaneTree, DriveIsHaltedWhenThePositionIsNoLongerConfirmed)
 TEST_P(LaneTree, RunningRecoveryIsHaltedToo)
 {
   const bool reversible = GetParam().find("reversible") != std::string::npos;
-  // FollowPath fails (105) and the recoveries take turns: clearing, wait, (back up). The last
-  // one of the turn stays running.
-  follow_fail_left_ = reversible ? 3 : 2;
+  // FollowPath fails (105) and the recoveries take turns: wait, (back up). The last one of the
+  // turn stays running.
+  follow_fail_left_ = reversible ? 2 : 1;
   wait_result_ = reversible ? NodeStatus::SUCCESS : NodeStatus::RUNNING;
   createLaneTree(GetParam());
   publish(kConfirmed);
@@ -523,7 +656,9 @@ TEST_P(LaneTree, RunningRecoveryIsHaltedToo)
   }
   ASSERT_EQ(last.starts, 1);
   EXPECT_EQ(tree_->tickExactlyOnce(), NodeStatus::RUNNING);
-  EXPECT_EQ(clear_.starts, 2);   // one turn: local and global costmap
+  // No recovery clears a costmap: the box the rover stands before is inside the depth
+  // camera's minimum range and lives in the local costmap from memory alone.
+  EXPECT_EQ(clear_.starts, 0);
   EXPECT_EQ(resultCode(), 105);   // what FollowPath left
 
   publish(kUnknown);
@@ -533,6 +668,41 @@ TEST_P(LaneTree, RunningRecoveryIsHaltedToo)
   EXPECT_EQ(resultCode(), ackermann_nav2_bringup::kCoursePositionUnknown);
   EXPECT_EQ(ackermann_nav2_bringup::errorMsgFromBlackboard(*bb_, kErrorCodeNames, resultCode()),
     "course position unknown: no lane pose for 20 s");
+}
+
+TEST_P(LaneTree, RetryRoutesTheSameCoursePose)
+{
+  // FollowPath fails once (105); the recovery (a wait) succeeds and the retry routes again.
+  follow_fail_left_ = 1;
+  wait_result_ = NodeStatus::SUCCESS;
+  createLaneTree(GetParam());
+  publish(kConfirmed);
+  std::this_thread::sleep_for(300ms);
+  const auto end = std::chrono::steady_clock::now() + 3s;
+  while (route_.starts < 2 && std::chrono::steady_clock::now() < end) {
+    if (route_.starts == 1 && follow_.starts == 1) {
+      // After the first route the course placement moves by 0.3 m (a correction).
+      geometry_msgs::msg::TransformStamped t;
+      t.header.frame_id = "course";
+      t.child_frame_id = "map";
+      t.transform.translation.x = kMapX + 0.3;
+      t.transform.translation.y = kMapY;
+      t.transform.rotation.z = std::sin(kMapYaw / 2);
+      t.transform.rotation.w = std::cos(kMapYaw / 2);
+      tf_->setTransform(t, "test", true);
+    }
+    tree_->tickExactlyOnce();
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_EQ(route_.starts, 2);
+  ASSERT_EQ(routed_goals_.size(), 2u);
+  EXPECT_EQ(routed_goals_[1], routed_goals_[0]);   // the identical pose
+  EXPECT_EQ(routed_goals_[1].header.frame_id, "course");
+  EXPECT_TRUE(zeroStamp(routed_goals_[1]));
+  EXPECT_NEAR(routed_goals_[1].pose.position.x, 1.2, 1e-9);
+  EXPECT_EQ(wait_.starts, 1);
+  EXPECT_EQ(clear_.starts, 0);
+  EXPECT_EQ(tree_->tickExactlyOnce(), NodeStatus::RUNNING);   // driving again
 }
 
 INSTANTIATE_TEST_SUITE_P(

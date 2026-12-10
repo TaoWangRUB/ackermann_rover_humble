@@ -9,6 +9,10 @@
 // afterwards, as bt_navigator clears the codes. Later Nav2 versions do the same in bt_navigator
 // itself (error_code_name_prefixes with "_error_code" / "_error_msg").
 //
+// It also puts its route_frame parameter (the route server's frame, which nav2_bringup.launch.py
+// copies from the route server's parameters) on the blackboard as "route_frame", where the lane
+// trees' HoldGoalInFrame reads it. No such parameter: no entry.
+//
 // Selected by nav2_bringup.launch.py for lane sessions only (route_graph set):
 // bt_navigator navigate_to_pose.plugin = ackermann_nav2_bringup::NavigateToPoseWithErrorMsg.
 #ifndef ACKERMANN_NAV2_BRINGUP__NAVIGATE_TO_POSE_WITH_ERROR_MSG_HPP_

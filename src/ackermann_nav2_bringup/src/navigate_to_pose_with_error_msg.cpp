@@ -70,13 +70,23 @@ bool NavigateToPoseWithErrorMsg::configure(
   rclcpp_lifecycle::LifecycleNode::WeakPtr node,
   std::shared_ptr<nav2_util::OdomSmoother> odom_smoother)
 {
+  std::string route_frame;
   if (auto n = node.lock()) {
     // Declared by bt_navigator's action server before this runs.
     if (n->has_parameter("error_code_names")) {
       error_code_names_ = n->get_parameter("error_code_names").as_string_array();
     }
+    if (!n->has_parameter("route_frame")) {
+      n->declare_parameter("route_frame", std::string());
+    }
+    route_frame = n->get_parameter("route_frame").as_string();
   }
-  return nav2_bt_navigator::NavigateToPoseNavigator::configure(node, odom_smoother);
+  const bool ok = nav2_bt_navigator::NavigateToPoseNavigator::configure(node, odom_smoother);
+  // The blackboard exists by now and is the one every tree of this navigator is created with.
+  if (!route_frame.empty() && bt_action_server_) {
+    bt_action_server_->getBlackboard()->set<std::string>("route_frame", route_frame);
+  }
+  return ok;
 }
 
 void NavigateToPoseWithErrorMsg::goalCompleted(

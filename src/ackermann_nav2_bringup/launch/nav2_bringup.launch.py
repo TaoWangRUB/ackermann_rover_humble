@@ -176,36 +176,43 @@ def lane_bt_navigator_params(params_file):
     plugin_lib_names gets the lane tree nodes, error_code_names the course position guard's
     code (the lowest non-zero code of these names becomes the result's error_code), and
     navigate_to_pose the navigator that also fills error_msg. Lists the file already sets are
-    kept and extended, not replaced.
+    kept and extended, not replaced. route_frame is the route server's route_frame from the
+    same file (left out when the file sets none): the navigator puts it on the blackboard, where
+    the lane trees hold the goal in that frame (HoldGoalInFrame), so the frame's name is written
+    in one place only.
     """
     import yaml
 
     with open(params_file, 'r') as f:
         data = yaml.safe_load(f) or {}
 
-    def find_bt_navigator(d):
+    def find_node_params(d, node):
         if not isinstance(d, dict):
             return {}
-        if isinstance(d.get('bt_navigator'), dict):
-            return d['bt_navigator'].get('ros__parameters') or {}
+        if isinstance(d.get(node), dict):
+            return d[node].get('ros__parameters') or {}
         for v in d.values():   # under a namespace key
-            found = find_bt_navigator(v)
+            found = find_node_params(v, node)
             if found:
                 return found
         return {}
 
-    current = find_bt_navigator(data)
+    current = find_node_params(data, 'bt_navigator')
+    route_frame = find_node_params(data, 'route_server').get('route_frame')
     plugins = list(current.get('plugin_lib_names') or [])
     codes = list(current.get('error_code_names') or NAV2_DEFAULT_ERROR_CODE_NAMES)
     if LANE_GOAL_BT_PLUGIN_LIB not in plugins:
         plugins.append(LANE_GOAL_BT_PLUGIN_LIB)
     if COURSE_POSITION_ERROR_CODE not in codes:
         codes.append(COURSE_POSITION_ERROR_CODE)
-    return {
+    params = {
         'plugin_lib_names': plugins,
         'error_code_names': codes,
         'navigate_to_pose.plugin': LANE_GOAL_NAVIGATOR,
     }
+    if route_frame:
+        params['route_frame'] = str(route_frame)
+    return params
 
 
 def _trees_for_follow_lane(nav_to_pose_xml, other_xmls):
@@ -415,8 +422,9 @@ def launch_setup(context, *args, **kwargs):
         'RCUTILS_LOGGING_BUFFERED_STREAM', '1'
     )
 
-    # Lane goals: the lane trees' BT nodes (course position guard, path ending at the goal)
-    # and the navigator that reports why a goal failed.
+    # Lane goals: the lane trees' BT nodes (course position guard, goal held in the route's
+    # frame, path ending at the goal), the navigator that reports why a goal failed, and the
+    # route server's frame for the trees.
     lane_navigator_params = lane_bt_navigator_params(params_file) if on_lanes else {}
 
     # Drive along the lanes: the route server and the relay that keeps the

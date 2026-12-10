@@ -49,7 +49,26 @@ def test_lane_params_extend_the_package_parameter_file():
         'error_code_names': ['compute_path_error_code', 'follow_path_error_code',
                              'course_position_error_code'],
         'navigate_to_pose.plugin': 'ackermann_nav2_bringup::NavigateToPoseWithErrorMsg',
+        'route_frame': 'course',
     }
+
+
+@pytest.mark.parametrize('name', ['nav2_params.yaml', 'nav2_params_rpp.yaml'])
+def test_lane_trees_get_the_route_servers_frame(name):
+    path = os.path.join(PKG_DIR, 'config', name)
+    with open(path) as f:
+        route_server = yaml.safe_load(f)['route_server']['ros__parameters']
+    params = launch_module.lane_bt_navigator_params(path)
+    assert params['route_frame'] == route_server['route_frame'] == 'course'
+
+
+def test_no_route_frame_without_one_in_the_file(tmp_path):
+    path = _write_yaml(tmp_path, {'bt_navigator': {'ros__parameters': {'global_frame': 'map'}},
+                                  'route_server': {'ros__parameters': {'base_frame': 'b'}}})
+    assert 'route_frame' not in launch_module.lane_bt_navigator_params(path)
+    path = _write_yaml(tmp_path, {'rover': {'route_server': {'ros__parameters': {
+        'route_frame': 'lanes'}}}})
+    assert launch_module.lane_bt_navigator_params(path)['route_frame'] == 'lanes'
 
 
 def test_lane_params_keep_what_the_file_sets(tmp_path):
@@ -90,19 +109,31 @@ def test_lane_tree_is_guarded_and_follows_the_path_ending_at_the_goal(path):
     assert rest.tag == 'RecoveryNode'
     # Everything that drives or recovers sits below the guard.
     assert not [n for n in root.iter('CoursePositionConfirmed') if n is not guard]
-    for tag in ('ComputeRoute', 'EndPathAtGoal', 'FollowPath', 'ClearEntireCostmap', 'Wait'):
+    for tag in ('ComputeRoute', 'EndPathAtGoal', 'FollowPath', 'Wait'):
         assert list(rest.iter(tag)), tag
+    # No lane recovery clears a costmap: an obstacle closer than the depth camera's minimum
+    # range, or beside the rover, is in the local costmap from memory alone.
+    for tag in ('ClearEntireCostmap', 'ClearCostmapExceptRegion', 'ClearCostmapAroundRobot',
+                'ClearCostmapAroundPose'):
+        assert not list(root.iter(tag)), tag
     # The route goes through EndPathAtGoal to FollowPath.
     (route,) = list(rest.iter('ComputeRoute'))
     (end,) = list(rest.iter('EndPathAtGoal'))
     (follow,) = list(rest.iter('FollowPath'))
     assert end.get('input_path') == route.get('path') == '{route_path}'
     assert end.get('output_path') == follow.get('path') == '{path}'
-    assert end.get('goal') == route.get('goal') == '{goal}'
     assert end.get('topic_name') == 'lane_plan'
-    # Both are refreshed only when the goal changes.
+    # Both get the goal held in the route's frame (the navigator's route_frame), converted
+    # before them in the same sequence.
+    (hold,) = list(rest.iter('HoldGoalInFrame'))
+    assert hold.get('input_goal') == '{goal}'
+    assert hold.get('frame') == '{route_frame}'
+    assert end.get('goal') == route.get('goal') == hold.get('output_goal') == '{route_goal}'
+    (sequence,) = [s for s in rest.iter('Sequence') if route in list(s)]
+    assert list(sequence)[:3] == [hold, route, end]
+    # All three are refreshed only when the goal changes.
     (updated,) = list(rest.iter('GoalUpdatedController'))
-    assert route in list(updated.iter()) and end in list(updated.iter())
+    assert all(n in list(updated.iter()) for n in (hold, route, end))
 
 
 def _shape(element):
