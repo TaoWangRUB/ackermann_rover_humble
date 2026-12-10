@@ -128,4 +128,13 @@ def table(result: Dict[str, Any]) -> str:
     rtf = story.get('real_time_factor')
     if rtf is not None:
         out.append(f'real-time factor of the story: {rtf:.2f} (sim s per wall s)')
+    pf = result.get('px4_failure')
+    if pf:
+        detail = ', '.join(pf.get('flags') or []) or pf.get('reason', '')
+        out.append(f'PX4 failure ({pf.get("kind")}): {detail}' if detail else f'PX4 failure ({pf.get("kind")})')
+    for key, e in (result.get('px4_evidence') or {}).items():
+        if isinstance(e, dict):
+            out.append(f'PX4 evidence {key}: {e.get("file", "-")}' + (f' ({e["error"]})' if e.get('error') else ''))
+        else:
+            out.append(f'PX4 evidence {key}: {e}')
     return '\n'.join(out)

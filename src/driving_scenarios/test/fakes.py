@@ -3,7 +3,7 @@ the pose feed, the world's boxes and a straight lane. No ROS, no Gazebo."""
 
 import math
 
-from driving_scenarios.rover import GoalState, LocalizerState, Px4State
+from driving_scenarios.rover import CommandState, FailsafeState, GoalState, LocalizerState, Px4State
 from driving_scenarios.scenario import ENTITY_PREFIX
 from driving_scenarios.truth import TruthState
 
@@ -91,10 +91,24 @@ class FakeLanes:
         return {'piece': 'L0', 'section': 'straight', 'offset': y, 'distance': abs(y)}
 
 
+# PX4's failsafe flags as the simulator has them while healthy: no RC, GCS, offboard link or
+# mission (as in the PX4 log of 2026-12-10).
+HEALTHY_FLAGS = {'angular_velocity_invalid': False, 'attitude_invalid': False, 'local_position_invalid': False,
+                 'local_velocity_invalid': False, 'global_position_invalid': False, 'home_position_invalid': False,
+                 'auto_mission_missing': True, 'offboard_control_signal_lost': True,
+                 'manual_control_signal_lost': True, 'gcs_connection_lost': True, 'battery_warning': 0,
+                 'battery_low_remaining_time': False, 'battery_unhealthy': False, 'fd_critical_failure': False,
+                 'fd_esc_arming_failure': False, 'fd_imbalanced_prop': False, 'fd_motor_failure': False}
+
+
 class FakeRover:
     """Arms at once (unless arm_refused), drives straight to a goal at the sim's speed and stops
     stop_short_m before it; refuses goals (91) while the position is not confirmed; a cancel
-    ends the goal at once and the rover rolls cancel_roll_m further."""
+    ends the goal at once and the rover rolls cancel_roll_m further.
+
+    PX4: failsafe flags (flags), vehicle_status.failsafe (failsafe); stuck: the drive gets its
+    command but the rover does not move; start_delay_s: the rover moves that long after the
+    command first comes. The command (/cmd_vel) is the sim's speed while a goal drives, else 0."""
 
     def __init__(self, sim, position='confirmed'):
         self.sim = sim
@@ -118,6 +132,16 @@ class FakeRover:
         self.set_positions = []
         self.after_set_position = 'unconfirmed'
         self.raise_in_estimate_at = None
+        self.flags = dict(HEALTHY_FLAGS)
+        self.flags_count = 0
+        self.failsafe = False
+        self.stuck = False
+        self.start_delay_s = 0.0
+        self._commanded_for = 0.0
+        self.cmd = 0.0
+        self.cmd_wall = None
+        self.cmd_count = 0
+        self.publishing = True     # False: no /cmd_vel comes any more (the last one ages)
         # The stack's parameters as the simulator ran them at the start of this change
         # (nav2_params.yaml, the lane overlay, the reversible launch values).
         self.params = {
@@ -144,7 +168,14 @@ class FakeRover:
             else:
                 g.status = 'active'
         s = self.sim
-        if g is not None and g.status == 'active' and self.armed:
+        self.flags_count += 1
+        driving = g is not None and g.status == 'active' and self.armed
+        if self.publishing:
+            self.cmd = s.speed if driving else 0.0
+            self.cmd_wall = s.wall
+            self.cmd_count += 1
+        self._commanded_for = self._commanded_for + dt if driving else 0.0
+        if driving and not self.stuck and self._commanded_for > self.start_delay_s:
             tx, ty, tyaw = self.target
             dx, dy = tx - s.x, ty - s.y
             d = math.hypot(dx, dy)
@@ -163,7 +194,16 @@ class FakeRover:
 
     # rover interface
     def px4(self):
-        return Px4State(2 if self.armed else 1, 0, True, self.px4_count, 'fake')
+        return Px4State(2 if self.armed else 1, 0, not self.flags.get('battery_unhealthy'), self.px4_count, 'fake',
+                        self.failsafe, 0)
+
+    def px4_flags(self):
+        return FailsafeState(dict(self.flags), self.flags_count)
+
+    def command(self):
+        if self.cmd_wall is None:
+            return None
+        return CommandState(self.cmd, 0.0, self.cmd_wall, self.cmd_count)
 
     def localizer(self):
         return LocalizerState(self.position, 'place', f'position={self.position};source=place', 1)

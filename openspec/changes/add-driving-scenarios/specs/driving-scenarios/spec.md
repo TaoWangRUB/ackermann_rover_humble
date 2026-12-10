@@ -33,6 +33,25 @@ The runner SHALL stop a run by itself and give ABORTED with the reason when roll
 - **WHEN** an exception is raised while an act runs
 - **THEN** the end SHALL still cancel, disarm and remove the boxes, and the result SHALL say ABORTED with the error
 
+### Requirement: PX4 watches while armed
+While PX4 reports armed during a run, the runner SHALL stop the run at once with ABORTED (exit 2), then cancel the goal and disarm, when PX4 cannot drive: `vehicle_status.failsafe` is set, PX4 disarmed by itself, or one of the failsafe flags `battery_unhealthy`, `fd_motor_failure`, `fd_esc_arming_failure`, `fd_critical_failure` is set (reason "PX4 health failure while armed: FLAGS"); or the command the drive mode gets (`/cmd_vel`) is at least 0.1 m/s in magnitude, or the drive mode's speed dead band if larger, while base_link's true speed stays below 0.02 m/s for 2 s of sim time (reason "the drive does not respond: commanded X m/s for 2 s, rover still"). A command older than 0.5 s of wall time SHALL not count. After such a stop, once the rover is disarmed, the runner SHALL write PX4's work queue status, its perf counters and a backtrace of its threads (or gdb's refusal when ptrace is not allowed) into the result directory and name them in `result.json`. A refused arm SHALL be NOT RUN naming the failsafe flags that are set.
+
+#### Scenario: Battery unhealthy while driving
+- **WHEN** PX4's failsafe flags report `battery_unhealthy` while the rover drives to a position
+- **THEN** the run SHALL end ABORTED with "PX4 health failure while armed: battery_unhealthy", the goal SHALL be cancelled, the rover disarmed, and the evidence files named in `result.json`
+
+#### Scenario: Drive without response
+- **WHEN** the drive mode gets 0.3 m/s for 2 s of sim time and the rover does not move
+- **THEN** the run SHALL end ABORTED with "the drive does not respond: commanded 0.30 m/s for 2 s, rover still"
+
+#### Scenario: Standing armed
+- **WHEN** the rover stands armed with a zero command (a planned stop, a stand_still trigger, a recovery's Wait, the stop before a box)
+- **THEN** the drive response watch SHALL not stop the run
+
+#### Scenario: Flags of a session without RC and GCS
+- **WHEN** `manual_control_signal_lost`, `gcs_connection_lost`, `offboard_control_signal_lost` and `auto_mission_missing` are set, as in a simulator session without RC, GCS, offboard link and mission
+- **THEN** they SHALL neither stop a run nor be named as the reason an arm was refused
+
 ### Requirement: Verdicts on the true pose at base_link
 The runner SHALL sample Gazebo's true pose at 20 Hz of sim time and at each act's start, and judge distances at base_link along and across a heading. The verdicts SHALL be: the goal's result, error code and reason; the stop error along and across the target's heading and in yaw; the lane deviation (largest and 95th percentile, while faster than 0.05 m/s); the longest backward stretch; the largest distance from the act's start position; the stop distance after an event against v^2 / (2 decel) + v latency with v the true speed when the event fired; the clearance between the rover's outline and a box when an event fired; the smallest clearance (0 touching, below 0 overlapping), also per Nav2 recovery count; the largest forward movement past the place of the first stop while a box is in the world; the position state; the stack's estimate against the truth; duration; tilt. Each verdict SHALL record the measured value and the limit, and every limit in the package's scenarios SHALL say in a comment whether it comes from geometry, a stack parameter or the lead's own rule.
 
@@ -68,6 +87,10 @@ The package SHALL hold `lane_keep_lap` (a lap of the loop on its outer lane), `d
 #### Scenario: No session running
 - **WHEN** `run_scenario.sh lane_keep_lap` is called while no simulator session runs
 - **THEN** it SHALL start a session with the hall course at the start place, run the scenario in it and leave it running
+
+#### Scenario: PX4 failure in --all
+- **WHEN** a scenario in `--all` ends with a PX4 failure (a PX4 watch or a refused arm) and more scenarios follow
+- **THEN** the script SHALL log "PX4 failure: session restarted" after restarting the session as `--fresh` does and go on; after a second PX4 failure in the same run it SHALL start no further scenario, exit 3 and leave the session running unless `--stop-after`
 
 #### Scenario: Session started with other options
 - **WHEN** the running session has markers on and the scenario needs them off

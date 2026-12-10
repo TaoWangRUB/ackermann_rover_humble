@@ -89,13 +89,13 @@ goal still running when the act ends is cancelled.
 `ros2 run driving_scenarios run_scenario NAME|FILE` in the container, in the
 session's ROS domain and Gazebo partition. Order: load and check; connect
 (Gazebo's pose feed `/world/<world>/pose/info`, the NavigateToPose action server,
-`/course_localizer/status`, PX4's vehicle status: anything missing after 20 s is
-NOT RUN naming it), then read the stack parameters (D5); preconditions (roll and
+`/course_localizer/status`, PX4's vehicle status and failsafe flags: anything
+missing after 20 s is NOT RUN naming it), then read the stack parameters (D5); preconditions (roll and
 pitch at most 5 deg, no foreign goal running, the session fits the scenario,
 boxes left by an earlier run removed); `init`; boxes with `added: init`; the
 localizer must be `confirmed` within 30 s unless the first act is a
 `set_position`; arm (PX4 reports armed within 10 s, else NOT RUN with PX4's
-answer); the acts; the end.
+answer and the failsafe flags that are set, D9); the acts; the end.
 
 Samples at 20 Hz of sim time, plus one at each act's start: sim time, base_link x,
 y, yaw, roll, pitch in the course frame (Gazebo's true pose through the course's
@@ -107,8 +107,8 @@ the true one, the goal's state and Nav2's recovery count, and each box's pose.
 The runner stops a run by itself (cancel, disarm, ABORTED with the reason): roll
 or pitch above 15 deg; base_link further than 0.30 m from every lane centre while
 driving to a position; an act's `timeout_s`; the pose feed silent for 2 s of wall
-time; the action server or PX4's status gone; SIGINT or SIGTERM. Before the first
-arm command the same causes give NOT RUN. The end always runs: cancel a running
+time; the action server or PX4's status gone; SIGINT or SIGTERM; while armed, the
+PX4 watches (D9). Before the first arm command the same causes give NOT RUN. The end always runs: cancel a running
 goal, forced disarm after a zero velocity, wait for PX4 to report disarmed,
 remove every box the run added, check upright, write the result. Exit codes:
 PASS 0, FAIL 1, ABORTED 2, NOT RUN 3.
@@ -295,7 +295,82 @@ the runner's output until the runner has cleaned up. The result folder is copied
 to `${STATE_DIR}/scenarios/`; the verdict is read from `result.json`. `--all`
 runs every scenario of the package in name order with one summary line each;
 after a failed session start or a signal the rest are not started (NOT RUN).
-Exit code: the worst verdict (3 also for wrong arguments).
+A scenario PX4 could not run (`px4_failure` in `result.json`: a PX4 watch, D9,
+or arming refused) would leave the rest of `--all` to fail the same way: the
+first time the session is restarted as `--fresh` does ("PX4 failure: session
+restarted"; not after the last scenario), the second time no further scenario
+starts, the exit code is 3 and the session stays up for a look unless
+`--stop-after`. Exit code: the worst verdict (3 also for wrong arguments).
+
+### D9. PX4 watches while armed
+
+Seen on 2026-12-10 (lead's run, F8): at an arm PX4 SITL's timer-driven modules
+stopped (rover_ackermann, so no actuator outputs, then the gz_bridge outputs, the
+battery simulator, load_mon) while PX4 stayed armed in the drive mode without a
+failsafe. The rover never moved, Nav2 retried for 7 minutes, the scenario came
+back FAIL on four verdicts, and the next two NOT RUN with only "pre-flight checks
+fail". The runner now watches PX4 while it reports armed and the guards run
+(from the arm to the end), and stops the run at once (ABORTED, exit 2; the end
+cancels and disarms):
+
+- Health: "PX4 health failure while armed: FLAGS", from `vehicle_status`
+  (`failsafe`: PX4 took an action other than a warning, which includes the drive
+  mode's requirements, `mode_req_*`, no longer being met; an arming state other
+  than armed: PX4 disarmed by itself) and these `px4_msgs/FailsafeFlags`
+  (`/fmu/out/failsafe_flags`, no message version) fields, each one because PX4
+  can go on driving with it set, at most warning:
+
+| flag | why it ends a run |
+|---|---|
+| `battery_unhealthy` | battery_status missing or faulty; once armed longer than `COM_SPOOLUP_TIME` PX4 only warns (failsafe.cpp); the battery simulator is one of the timer-driven modules that stopped (the flag seen, 5 s after the arm) |
+| `fd_motor_failure` | a motor failure; PX4's action is `COM_ACT_FAIL_ACT`, which can be a warning |
+| `fd_esc_arming_failure` | an ESC did not arm: no drive |
+| `fd_critical_failure` | attitude limit or external trigger; a warning only with the flight termination circuit breaker set |
+
+  Not counted: `auto_mission_missing`, `offboard_control_signal_lost`,
+  `manual_control_signal_lost`, `gcs_connection_lost` (set from the start in the
+  simulator's PX4 log: no RC, GCS, offboard link or mission; PX4's parameters
+  decide whether they matter), the estimator flags (PX4 judges them against the
+  mode and then sets `failsafe`; a hall has no global position at all),
+  `battery_warning` (PX4's low-battery action sets `failsafe`), and the flags of
+  other vehicle types.
+- Drive response: "the drive does not respond: commanded X m/s for N s, rover
+  still" when the command the drive mode gets (`/cmd_vel`, collision_monitor's
+  output) is at least 0.1 m/s in magnitude and base_link's true speed stays
+  below 0.02 m/s for N = 2 s of sim time; X is the smallest command in that
+  time. 0.1 m/s is twice the drive mode's speed dead band (0.05 m/s, from which on
+  every command starts the motor at its minimum throttle); a larger dead band read
+  from the stack raises it. 0.02 m/s is twice the stand-still speed. N: the
+  simulator's drive answers a command in about 0.25 s (dead time 0.175 s and lag
+  0.04 s, `add-frenet-pursuit-controller`), so 2 s, eight times that, never trips
+  on a healthy start, and a rover that does not move costs nothing in those 2 s.
+  Only a command younger than 0.5 s of wall time counts (it comes at 20 Hz), so a
+  controller that stopped publishing leaves no command behind. A planned stop, a
+  `stand_still` trigger, a recovery's Wait and the controller's stop before a box
+  all command zero, so standing armed never trips it; a recovery's BackUp
+  (-0.15 m/s) counts by its magnitude.
+- A refused arm is NOT RUN with the failsafe flags that are set (the four always
+  set in the simulator kept apart in `result.json`), and `px4_failure` kind
+  `arming`. PX4 does not answer the arm command over the bridge
+  (`vehicle_command_ack` is not bridged), so the flags are the only reason the
+  runner can give.
+- After a health or drive stop, once the rover is stopped and disarmed (a
+  backtrace halts PX4 while gdb reads it), the runner writes PX4's state into the
+  result directory: `px4_work_queue.txt` (`px4-work_queue status`),
+  `px4_perf.txt` (`px4-perf`; both clients in `/px4/build/px4_sitl_default/bin/`
+  reach PX4 through `/tmp/px4-sock-0`) and `px4_threads_bt.txt` (`gdb -p PID
+  -batch -ex 'thread apply all bt'` on the process named px4 that carries the
+  session's marker). Checked on 2026-12-10: the container's user has no
+  capabilities (CapEff 0), the host has Yama `ptrace_scope` 1, and gdb could not
+  attach to a process of the same user ("Could not attach to process"). So the
+  runner's own backtrace is expected to fail; the file keeps gdb's refusal and
+  `result.json` says why. `result.json` names the files under `px4_evidence`.
+  The runner itself takes no privileges. `run_scenario.sh` on the host then
+  takes the backtrace as the container's root (`docker compose exec -u root`,
+  the same read-only gdb command) into `px4_threads_bt_root.txt` in the copied
+  result folder, before any restart of the session (lead's decision of
+  2026-12-10: the backtrace is the evidence that shows which PX4 thread stands
+  still, and a stall seen once in about 270 arms must not pass without it).
 
 ## Limits of this change
 
@@ -306,6 +381,14 @@ estimate is reported beside it.
 
 ## Findings while building it (for the lead; not changed here)
 
+- F8. (Lead's run, 2026-12-10 16:31 to 16:46, session 77.) At an arm PX4 SITL's
+  timer-driven modules stopped: rover_ackermann (scheduled on an interval), so no
+  `actuator_motors` and `actuator_servos`, then the gz_bridge outputs, the battery
+  simulator and load_mon; the data-driven modules (ekf2, sensors) and the external
+  mode's setpoints went on, PX4 stayed armed in nav_state 24 without a failsafe,
+  and 5 s later "Preflight Fail: Battery unhealthy". 1 of about 270 armed SITL logs
+  on 2026-12-09 and 12-10. The root cause inside PX4 stays with the lead; D9 makes
+  the runner stop at once and keep the evidence.
 - F1. In reversible mode `nav2_bringup.launch.py` sets the velocity smoother's
   `max_velocity` to `[forward_speed_limit 0.5, 0, 2.0]`, so the smoother caps
   the speed at 0.5 m/s whatever the Frenet controller's `max_speed_mps` is.
@@ -418,5 +501,8 @@ In a fresh session (forward test 0.127 m, upright):
 
 - `latency_s` 0.34 of `stop_on_cancel` is an estimate; set it from the
   `latency_used_s` of runs.
+- D9 is tested with fakes only: the watches on a live session (that they stay
+  silent through every scenario, the flags as the bridge delivers them, the
+  evidence commands against the running PX4) need a simulator run.
 - F1 to F3 need decisions outside this change before the simulator drives at
   2 m/s; the `sim` speed profile then needs its own scenarios or limits.

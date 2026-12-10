@@ -42,11 +42,20 @@
 #      /tmp/driving_scenarios/ to
 #      ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/scenarios/ (kept when a
 #      session starts again).
+#   5. With --all, a scenario PX4 could not run (result.json px4_failure: a
+#      health failure while armed, a drive that did not respond, arming
+#      refused) would leave the rest to fail the same way: the first time the
+#      session is restarted as --fresh does; the second time the run stops
+#      (exit 3) and the session stays up for a look, unless --stop-after.
+#   6. After a run a PX4 watch stopped, when the runner could not take PX4's
+#      thread backtrace itself (the kernel refuses ptrace to the container's
+#      user), gdb takes it as the container's root into the result folder
+#      (px4_threads_bt_root.txt), before any restart of the session.
 #
 # Exit code: the worst verdict: 0 PASS, 1 FAIL, 2 ABORTED, 3 NOT RUN (also
-# for wrong arguments, and when no fitting session could be used or
-# started). The runner refuses to run without Gazebo's pose feed: it runs in
-# the simulator only.
+# for wrong arguments, when no fitting session could be used or started, and
+# after a second PX4 failure in --all). The runner refuses to run without
+# Gazebo's pose feed: it runs in the simulator only.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -350,6 +359,87 @@ copy_result() {
 verdict_of() {
     python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["verdict"])' "$1" 2>/dev/null
 }
+# The kind of PX4 failure the runner recorded (health, drive, arming), empty if none.
+px4_failure_of() {
+    python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("px4_failure") or {}).get("kind", ""))' \
+        "$1" 2>/dev/null
+}
+
+# ── PX4 failure policy (test_cli.py runs this block on its own) ─────────
+PX4_FAILURES=0
+PX4_STOP=false
+# A scenario PX4 could not run, in --all ($1: the kind, $2: the scenario,
+# $3: true when more scenarios follow). The first time the session is
+# restarted as --fresh does; the second time no further scenario starts.
+after_px4_failure() {
+    PX4_FAILURES=$((PX4_FAILURES + 1))
+    if (( PX4_FAILURES > 1 )); then
+        log "a second PX4 failure (${1}, ${2}) in this run: no further scenario; the session stays up for a look"
+        PX4_STOP=true
+        return 0
+    fi
+    if [[ "${3}" != "true" ]]; then
+        log "PX4 failure (${1}) in ${2}: no scenario follows; the session stays as it is for a look"
+        return 0
+    fi
+    log "PX4 failure (${1}) in ${2}: restarting the session"
+    if stop_session && start_session; then
+        log "PX4 failure: session restarted"
+    else
+        log "PX4 failure: the session could not be restarted"
+        START_FAILED=true
+    fi
+}
+# The PX4 failure kind when a PX4 watch stopped the run and the runner's
+# evidence has no thread backtrace ($1: result.json), empty otherwise.
+backtrace_missing_of() {
+    python3 -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+kind = (r.get("px4_failure") or {}).get("kind", "")
+bt = (r.get("px4_evidence") or {}).get("backtrace") or {}
+print(kind if kind in ("health", "drive") and (bt.get("error") or not bt) else "")' "$1" 2>/dev/null
+}
+# The thread backtrace as the container's root ($1: the result folder on the
+# host), when the runner's own attempt was refused: with
+# kernel.yama.ptrace_scope 1 only root may attach to a process that is not
+# gdb's own child. gdb only reads: PX4 halts while it reads and goes on
+# afterwards. Runs before a restart of the session, which would end the PX4
+# the evidence is about.
+root_backtrace() {
+    local dir="$1" kind pid out
+    kind="$(backtrace_missing_of "${dir}/result.json")" || kind=""
+    [[ -n "${kind}" ]] || return 0
+    pid="$(session_px4_pid)" || pid=""
+    if [[ -z "${pid}" ]]; then
+        log "PX4 evidence: no px4 process of session ${NAME}: no thread backtrace"
+        return 0
+    fi
+    out="${dir}/px4_threads_bt_root.txt"
+    root_gdb_bt "${pid}" > "${out}" 2>&1 || true
+    if grep -q '^Thread [0-9]' "${out}"; then
+        log "PX4 evidence: thread backtrace taken as the container's root: ${out}"
+    else
+        log "PX4 evidence: the thread backtrace as the container's root failed too: ${out}"
+    fi
+}
+# ── end of the PX4 failure policy ──────────────────────────────────────
+# PID of the session's PX4: the process named px4 with the session's marker.
+session_px4_pid() {
+    local p
+    for p in $(session_pids); do
+        if [[ "$(cat "/proc/${p}/comm" 2>/dev/null)" == "px4" ]]; then
+            echo "${p}"
+            return 0
+        fi
+    done
+    return 0
+}
+# gdb's backtrace of every thread of process $1, as the container's root.
+root_gdb_bt() {
+    dc_exec_args exec -T -u root ackermann_slam gdb -p "$1" -batch -ex 'thread apply all bt'
+    timeout 120 "${DC_CMD[@]}" -f "${COMPOSE_FILE}" "${_dc_args[@]}"
+}
 code_of() {
     case "$1" in
         PASS) echo 0 ;; FAIL) echo 1 ;; ABORTED) echo 2 ;; *) echo 3 ;;
@@ -375,12 +465,16 @@ fi
 
 WORST=0
 SUMMARY=()
+done_count=0
 for target in "${TARGETS[@]}"; do
+    done_count=$((done_count + 1))
     name="${target}"
     verdict="NOT RUN"
     where=""
     if [[ -n "${INTERRUPTED}" ]]; then
         where="(not started: interrupted)"
+    elif ${PX4_STOP}; then
+        where="(not started: second PX4 failure)"
     elif ${START_FAILED}; then
         where="(not started: no session)"
     elif describe_scenario "${target}"; then
@@ -399,6 +493,13 @@ for target in "${TARGETS[@]}"; do
                 verdict="NOT RUN"
             fi
             log "${SCENARIO_NAME}: ${verdict}; result: ${where:-not copied (container: ${CT_RESULTS}/${RESULT_NAME})}"
+            [[ -z "${where}" ]] || root_backtrace "${where}"
+            if ${ALL} && [[ -z "${INTERRUPTED}" && -n "${where}" ]]; then
+                px4_kind="$(px4_failure_of "${where}/result.json")"
+                more=false
+                (( done_count >= ${#TARGETS[@]} )) || more=true
+                [[ -z "${px4_kind}" ]] || after_px4_failure "${px4_kind}" "${SCENARIO_NAME}" "${more}"
+            fi
         fi
     fi
     c="$(code_of "${verdict}")"
@@ -413,5 +514,8 @@ if ${ALL}; then
 fi
 if ${STOP_AFTER}; then
     stop_session || true
+fi
+if ${PX4_STOP}; then
+    exit 3
 fi
 exit "${WORST}"

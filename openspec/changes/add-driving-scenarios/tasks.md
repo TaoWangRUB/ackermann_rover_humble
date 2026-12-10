@@ -35,3 +35,14 @@
 - [x] 5.8 S-B7: `stop_for_box` PASS once after the fix (once NOT RUN before it), `stop_for_box_abort` PASS once with every retry's clearance and the largest forward and backward movement; the box gone after each run.
 - [ ] 5.10 Three runs in all of every scenario. Reached with the lead's runs: lane_keep_lap 3, drive_and_stop 3, goal_refused_unconfirmed 3, stop_on_cancel 4 PASS. Open: stop_for_box 2 PASS (+1 NOT RUN F7, +1 FAIL in the PX4 SITL stall), stop_for_box_abort 2 PASS.
 - [ ] 5.11 Set `stop_on_cancel`'s `latency_s` from runs at a real-time factor near 1.
+
+## 6. PX4 watches (after the lead's run of 2026-12-10, F8)
+- [x] 6.1 Health while armed (`px4_watch.health_failures`, `rover.py` failsafe_flags and vehicle_status): `vehicle_status.failsafe`, a disarm by PX4, `battery_unhealthy`, `fd_motor_failure`, `fd_esc_arming_failure`, `fd_critical_failure` end the run: ABORTED "PX4 health failure while armed: FLAGS", then cancel and disarm.
+- [x] 6.2 A refused arm names the failsafe flags that are set (the four always set in the simulator kept apart).
+- [x] 6.3 Drive response (`px4_watch.DriveWatch`, /cmd_vel): told to drive at 0.1 m/s or more (or the drive mode's larger dead band) and still (below 0.02 m/s) for 2 s of sim time: ABORTED "the drive does not respond: ...".
+- [x] 6.4 Evidence after a health or drive stop (`evidence.py`): `px4_work_queue.txt`, `px4_perf.txt`, `px4_threads_bt.txt` (gdb's refusal kept when ptrace is not allowed), named in `result.json`.
+- [x] 6.5 `run_scenario.sh --all`: the first PX4 failure restarts the session as `--fresh` does, the second stops the run (exit 3, session left up unless `--stop-after`).
+- [x] 6.6 Unit tests with fakes (test_px4_watch, test_evidence, test_runner, test_cli).
+- [x] 6.8 `run_scenario.sh`: when the runner's backtrace was refused, the backtrace as the container's root into `px4_threads_bt_root.txt` in the result folder, before any restart (test_cli).
+- [x] 6.7 In the simulator (lead, 2026-12-10, session on domain 77): the watches stayed silent in `drive_and_stop`, `goal_refused_unconfirmed` (both PASS) and a lap at the simulator's speed profile (top 2.02 m/s); the failsafe flags arrive over the bridge (the runner connects only with them); with PX4's rover controller stopped (`px4-rover_ackermann stop`) a run ended after 2.1 s of sim time as ABORTED "the drive does not respond: commanded 0.30 m/s for 2 s, rover still", disarmed, with `px4_work_queue.txt`, `px4_perf.txt`, the refused backtrace and `px4_threads_bt_root.txt` (31 threads) in the result folder.
+- [ ] 6.9 Not yet seen in the simulator: a health flag while armed (for example the battery simulator stopped), a refused arm naming its flags, `--all` restarting the session after a PX4 failure (unit tests only).

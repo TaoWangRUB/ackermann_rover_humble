@@ -2,27 +2,33 @@
 
 Order of a run (the brief of this package's change):
   connect        Gazebo's true pose feed, the Nav2 action server, the localizer status, PX4's
-                 status (and the subscribers the runner publishes to); anything missing after
-                 20 s of wall time: NOT RUN, naming what is missing. Then the stack's speed and
-                 acceleration parameters are read and recorded; a limit that is taken from one
-                 that cannot be read gives NOT RUN
+                 status and failsafe flags (and the subscribers the runner publishes to);
+                 anything missing after 20 s of wall time: NOT RUN, naming what is missing.
+                 Then the stack's speed and acceleration parameters are read and recorded; a
+                 limit that is taken from one that cannot be read gives NOT RUN
   preconditions  upright (roll and pitch at most 5 deg), no goal of someone else running,
                  the session fits the scenario; leftover boxes of an earlier run are removed
   init           base_link within the tolerance of the init position, or driven there first
                  (otherwise: drive; not judged), or NOT RUN (otherwise: fail; never arms)
   boxes          entities with added: init are spawned
   confirmed      the localizer's position confirmed (30 s), unless the first act sets it
-  arm            PX4 reports armed within 10 s, else NOT RUN with PX4's answer
+  arm            PX4 reports armed within 10 s, else NOT RUN with PX4's answer and the failsafe
+                 flags that are set
   acts           each act: its action, its events, until its stop trigger; a goal does not
                  outlive its act
   end            always, whatever happened: cancel a running goal, forced disarm and wait for
-                 PX4 to report it, remove every box this run added, upright check, result
+                 PX4 to report it, remove every box this run added, upright check, result;
+                 after a PX4 watch stopped the run, evidence from PX4 (evidence.py)
 
 The runner stops a run by itself (ABORTED with the reason) when roll or pitch exceeds 15 deg,
 base_link is more than 0.30 m from every lane centre while driving to a position, an act's
 timeout_s runs out, the pose feed is silent for 2 s of wall time, PX4's status or the action
 server disappears, or on SIGINT / SIGTERM. Before the runner has sent its first arm command
-nothing can move, and the same stops give NOT RUN.
+nothing can move, and the same stops give NOT RUN. While PX4 reports armed two PX4 watches
+stop it too (px4_watch.py): a health failure (vehicle_status.failsafe, a failsafe flag that
+keeps PX4 from driving, or a disarm by PX4 itself), and a drive that does not respond (told
+to drive at 0.1 m/s or more, the rover still for 2 s of sim time); result.json then has
+px4_failure, which run_scenario.sh --all reads.
 
 Sim time comes from Gazebo's pose feed; durations and timeouts are sim seconds. The rover,
 the pose feed, the world (boxes) and the lane model are objects with small interfaces
@@ -41,6 +47,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from . import judges
 from .judges import JudgeInput, Sample
+from .px4_watch import DriveWatch, health_failures, set_flags
 from .report import stack_text
 from .scenario import Act, Action, Entity, ENTITY_PREFIX, Pose, Scenario, trigger_text
 from .triggers import STAND_STILL_SPEED_MPS, EventState, Snapshot, StandStillClock, trigger_true
@@ -66,6 +73,17 @@ ENTITY_WAIT_WALL_S = 5.0      # for a box to appear in or leave the pose feed
 TRUTH_BUFFER_S = 5.0          # true poses kept to compare with the stack's transform
 SPEED_WINDOW_S = 0.02         # the true speed at an event: over this much sim time of pose messages
 PARAM_WAIT_WALL_S = 5.0       # for the stack's parameter services
+ARMED = 2                     # vehicle_status ARMING_STATE_ARMED
+
+# The drive response watch (px4_watch.DriveWatch): told to drive, the rover must move.
+DRIVE_MIN_CMD_MPS = 0.1       # |/cmd_vel| that counts as told to drive; the drive mode turns the
+#                               motor from its speed dead band (0.05 m/s) on; a larger dead band
+#                               read from the stack raises it
+DRIVE_STILL_MPS = 0.02        # true speed below this is standing (twice the stand-still speed)
+DRIVE_STILL_S = 2.0           # sim s told to drive and still; the simulator's drive answers a
+#                               command in about 0.25 s (dead time 0.175 s and lag 0.04 s measured in
+#                               add-frenet-pursuit-controller), so 2 s never trips on a healthy start
+CMD_FRESH_WALL_S = 0.5        # a /cmd_vel older than this (wall; it comes at 20 Hz) is no command
 
 # Stack parameters every result records (node/name), so that runs with other speeds and
 # limits can be compared. A scenario's limits may name more; those must be readable.
@@ -133,7 +151,8 @@ class Runner:
     def __init__(self, scenario: Scenario, rover, truth, world, lanes, session: Dict[str, str],
                  environ: Dict[str, str], meta: Optional[Dict[str, Any]] = None,
                  sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
-                 poll_s: float = 0.005, log: Callable[[str], None] = print):
+                 poll_s: float = 0.005, log: Callable[[str], None] = print,
+                 evidence: Optional[Callable[[str], Dict[str, Any]]] = None):
         self.sc = scenario
         self.rover = rover
         self.truth = truth
@@ -160,6 +179,9 @@ class Runner:
         self._guards = False                 # tilt, PX4 and action server stops (after the preconditions)
         self._may_move = False               # an arm command went out: stops are ABORTED, not NOT RUN
         self._arm_tried = False
+        self._armed_ok = False               # PX4 reported armed for this run: the PX4 watches apply
+        self._evidence = evidence            # collects PX4 evidence when a PX4 watch stops the run
+        self._drive = DriveWatch(DRIVE_MIN_CMD_MPS, DRIVE_STILL_MPS, DRIVE_STILL_S, CMD_FRESH_WALL_S)
         self._px4_count = -1
         self._px4_seen_t = 0.0
         self._server_check_wall = -math.inf
@@ -233,6 +255,8 @@ class Runner:
                 self._stop(f'PX4 status disappeared (no vehicle_status for {PX4_SILENT_S:g} s)')
             if self._server_gone_t is not None and st.sim_t - self._server_gone_t > SERVER_GONE_S:
                 self._stop('the Nav2 action server navigate_to_pose disappeared')
+            if self._armed_ok:
+                self._check_px4_health(px4)
         if st.sim_t >= self._next_sample_t:
             self._take_sample(st, check)
         return st
@@ -269,11 +293,34 @@ class Runner:
         c = judges.clearance(smp, self.boxes) if ents else None
         self.clearances.append(None if c is None else c[0])
         self._next_sample_t = (math.floor(st.sim_t / SAMPLE_PERIOD_S) + 1) * SAMPLE_PERIOD_S
+        if check and self._guards and self._armed_ok:
+            cmd = self.rover.command()
+            reason = self._drive.update(st.sim_t, speed, cmd.linear_x if cmd else None,
+                                        self._mono() - cmd.wall_t if cmd else None)
+            if reason:
+                self.result['px4_failure'] = {'kind': 'drive', 'reason': reason, 'act': self._act_label,
+                                              't': st.sim_t, 'commanded_mps': round(self._drive.cmd_min, 3),
+                                              'still_s': self._drive.still_s}
+                self._stop(reason)
         if check and self._lane_guard and (loc is None or loc['distance'] > LANE_ABORT_M):
             near = self.lanes.locate(st.x, st.y)
             if near is None or near['distance'] > LANE_ABORT_M:
                 self._stop(f'base_link left the lanes: {near["distance"] if near else math.inf:.2f} m from the '
                            f'nearest lane centre at ({st.x:.2f}, {st.y:.2f}) (limit {LANE_ABORT_M:g} m)')
+
+    def _check_px4_health(self, px4):
+        """While armed: a failure that keeps PX4 from driving ends the run (ABORTED)."""
+        if px4 is None:
+            return
+        flags = self.rover.px4_flags()
+        failures = health_failures(px4.failsafe, flags.flags if flags else None)
+        if px4.arming_state != ARMED:
+            failures.insert(0, 'disarmed by PX4')
+        if failures:
+            self.result['px4_failure'] = {'kind': 'health', 'flags': failures, 'act': self._act_label,
+                                          't': self._now, 'arming_state': px4.arming_state,
+                                          'nav_state': px4.nav_state}
+            self._stop(f'PX4 health failure while armed: {", ".join(failures)}')
 
     def _locate(self, x, y, yaw):
         c = self._locate_cache
@@ -413,6 +460,11 @@ class Runner:
             node, name = k.rsplit('/', 1)
             nested.setdefault(node, {})[name] = v
         self.result['stack_parameters'] = nested
+        deadband = self.params.get('rover_manual_mode/reversible_esc.speed_deadband')
+        if self.params.get('rover_manual_mode/bidirectional_esc') and isinstance(deadband, (int, float)):
+            self._drive.min_cmd_mps = max(DRIVE_MIN_CMD_MPS, float(deadband))
+        self.result['drive_watch'] = {'min_cmd_mps': self._drive.min_cmd_mps, 'still_mps': self._drive.still_mps,
+                                      'still_s': self._drive.still_s, 'fresh_wall_s': self._drive.fresh_wall_s}
         missing = [p.text() for p in need if judges.resolve_limit(p, self.params)[0] is None]
         if missing:
             raise NotRun("the scenario's limits need stack parameters that could not be read: " + ', '.join(missing))
@@ -538,6 +590,7 @@ class Runner:
         self._may_move = True
         if self._armed():
             self.result.setdefault('arm', {'already_armed': True})
+            self._armed_ok = True
             return
         self._arm_tried = True
         w0, t0 = self._mono(), self._now
@@ -550,6 +603,7 @@ class Runner:
                 last = self._now
             self._tick()
             if self._armed():
+                self._armed_ok = True
                 self.result['arm'] = {'armed_after_s': self._now - t0, 'commands': sends,
                                       'answers': self.rover.arm_answers(w0)}
                 self.log(f'armed after {self._now - t0:.1f} s ({sends} command{"s" if sends > 1 else ""})')
@@ -559,9 +613,16 @@ class Runner:
                 answers = self.rover.arm_answers(w0)
                 state = (f'arming state {p.arming_state}, nav state {p.nav_state}, pre-flight checks '
                          f'{"pass" if p.pre_flight_checks_pass else "fail"}') if p else 'no status'
-                self.result['arm'] = {'armed_after_s': None, 'commands': sends, 'answers': answers}
+                flags = self.rover.px4_flags()
+                named, always = set_flags(flags.flags if flags else None)
+                why = (f'failsafe flags set: {", ".join(named)}' if named else
+                       'no failsafe flag set beyond those always set in the simulator (the reason is in '
+                       "PX4's health report on its console)")
+                self.result['arm'] = {'armed_after_s': None, 'commands': sends, 'answers': answers,
+                                      'flags_set': named, 'flags_always_set_in_sim': always}
+                self.result['px4_failure'] = {'kind': 'arming', 'flags': named, 'act': self._act_label}
                 raise NotRun(f'PX4 did not arm within {ARM_WAIT_S:g} s: PX4 answered '
-                             f'{", ".join(answers) or "nothing"} ({state})')
+                             f'{", ".join(answers) or "nothing"} ({state}; {why})')
 
     # -- the story -----------------------------------------------------------
 
@@ -816,4 +877,12 @@ class Runner:
                 problems.append(f'not upright at the end: roll {math.degrees(st.roll):.1f} deg, '
                                 f'pitch {math.degrees(st.pitch):.1f} deg')
         end['problems'] = problems
+        # After the rover is stopped and disarmed (a backtrace halts PX4 while gdb reads it).
+        pf = self.result.get('px4_failure') or {}
+        if pf.get('kind') in ('health', 'drive') and self._evidence is not None:
+            self.log("end: collecting PX4's work queue status, perf counters and thread backtrace")
+            try:
+                self.result['px4_evidence'] = self._evidence(pf['kind'])
+            except Exception as e:   # noqa: BLE001 - evidence must not hide the verdict
+                self.result['px4_evidence'] = {'error': repr(e)}
         return problems

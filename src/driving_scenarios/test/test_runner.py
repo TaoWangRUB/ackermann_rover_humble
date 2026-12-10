@@ -420,3 +420,140 @@ def test_speed_profile_misfit(tmp_path):
     assert r['verdict'] == 'NOT RUN'
     assert 'speed profile: the scenario needs rover, the session runs sim' in r['reason']
     assert rover.arm_commands == 0
+
+
+# -- the PX4 watches: health while armed, a drive that does not respond -----------------------
+
+def evidence_recorder():
+    calls = []
+
+    def collect(kind):
+        calls.append(kind)
+        return {'work_queue': {'file': 'px4_work_queue.txt'}, 'perf': {'file': 'px4_perf.txt'},
+                'backtrace': {'file': 'px4_threads_bt.txt', 'error': 'ptrace not permitted as the container user'}}
+    return collect, calls
+
+
+def test_px4_health_failure_while_armed(tmp_path):
+    sc = scenario(tmp_path)
+    collect, calls = evidence_recorder()
+    runner, sim, rover, world, lines = make_runner(sc, evidence=collect)
+    sim.at(101.0, lambda: rover.flags.update(battery_unhealthy=True))
+    r = runner.run()
+    assert r['verdict'] == 'ABORTED' and r['exit_code'] == 2
+    assert r['reason'] == 'PX4 health failure while armed: battery_unhealthy'
+    assert r['px4_failure']['kind'] == 'health' and r['px4_failure']['flags'] == ['battery_unhealthy']
+    assert r['px4_failure']['t'] == pytest.approx(101.0, abs=0.05)
+    assert rover.cancels == 1
+    stopped_and_disarmed(rover, r)
+    # Evidence after the rover is stopped and disarmed, named in the result.
+    assert calls == ['health']
+    assert r['px4_evidence']['backtrace']['file'] == 'px4_threads_bt.txt'
+
+
+def test_px4_failsafe_or_own_disarm_while_armed(tmp_path):
+    for change, reason in ((lambda rv: setattr(rv, 'failsafe', True), 'vehicle_status.failsafe'),
+                           (lambda rv: setattr(rv, 'armed', False), 'disarmed by PX4'),
+                           (lambda rv: rv.flags.update(fd_motor_failure=True), 'fd_motor_failure')):
+        sc = scenario(tmp_path)
+        runner, sim, rover, world, lines = make_runner(sc)
+        sim.at(101.0, lambda rv=rover, c=change: c(rv))
+        r = runner.run()
+        assert r['verdict'] == 'ABORTED'
+        assert r['reason'] == f'PX4 health failure while armed: {reason}'
+        assert r['end']['disarm']['arming_state'] == 1 and rover.cancels == 1
+
+
+def test_simulator_flags_and_estimator_flags_do_not_stop_a_run(tmp_path):
+    sc = scenario(tmp_path)
+    runner, sim, rover, world, lines = make_runner(sc)
+    rover.flags.update(global_position_invalid=True)     # no GPS in the hall
+    r = runner.run()
+    assert r['verdict'] == 'PASS', r['reason']
+    assert 'px4_failure' not in r
+
+
+def test_refused_arm_names_the_failing_flags(tmp_path):
+    sc = scenario(tmp_path)
+    collect, calls = evidence_recorder()
+    runner, sim, rover, world, lines = make_runner(sc, evidence=collect)
+    rover.arm_refused = True
+    rover.flags['battery_unhealthy'] = True
+    r = runner.run()
+    assert r['verdict'] == 'NOT RUN' and r['exit_code'] == 3
+    assert r['reason'].endswith('pre-flight checks fail; failsafe flags set: battery_unhealthy)')
+    assert r['px4_failure']['kind'] == 'arming' and r['px4_failure']['flags'] == ['battery_unhealthy']
+    assert r['arm']['flags_always_set_in_sim'] == ['auto_mission_missing', 'offboard_control_signal_lost',
+                                                   'manual_control_signal_lost', 'gcs_connection_lost']
+    assert calls == []          # no evidence for a refused arm: PX4 never drove
+    assert rover.goals == []
+
+
+def test_refused_arm_without_a_flag_says_where_the_reason_is(tmp_path):
+    sc = scenario(tmp_path)
+    runner, sim, rover, world, lines = make_runner(sc)
+    rover.arm_refused = True
+    r = runner.run()
+    assert 'no failsafe flag set beyond those always set in the simulator' in r['reason']
+    assert r['px4_failure'] == {'kind': 'arming', 'flags': [], 'act': 'init'}
+
+
+def test_drive_that_does_not_respond(tmp_path):
+    sc = scenario(tmp_path)
+    collect, calls = evidence_recorder()
+    runner, sim, rover, world, lines = make_runner(sc, evidence=collect)
+    rover.stuck = True          # PX4 gets the command, the wheels do not turn
+    r = runner.run()
+    assert r['verdict'] == 'ABORTED' and r['exit_code'] == 2
+    assert r['reason'] == 'the drive does not respond: commanded 0.50 m/s for 2 s, rover still'
+    assert r['px4_failure']['kind'] == 'drive' and r['px4_failure']['commanded_mps'] == 0.5
+    # 2 s (sim) after the goal, not at the act's 60 s timeout.
+    assert r['acts'][0]['duration_s'] == pytest.approx(2.0, abs=0.1)
+    stopped_and_disarmed(rover, r)
+    assert calls == ['drive']
+
+
+def test_a_slow_start_is_not_a_drive_failure(tmp_path):
+    sc = scenario(tmp_path)
+    runner, sim, rover, world, lines = make_runner(sc)
+    rover.start_delay_s = 0.4   # the simulator's drive answers in about 0.25 s
+    r = runner.run()
+    assert r['verdict'] == 'PASS', r['reason']
+
+
+def test_standing_with_a_zero_command_never_trips_the_drive_watch(tmp_path):
+    # A goal reached, then 30 s standing armed (stand_still trigger, planned stop, a recovery's
+    # Wait or the controller's stop before a box all command zero).
+    sc = scenario(tmp_path, story=[drive_act('first'),
+                                   {'act': 'stand', 'action': {'wait': 30.0}, 'expect': {'moved_m': 0.01}},
+                                   drive_act('second', x=3.0)])
+    runner, sim, rover, world, lines = make_runner(sc)
+    r = runner.run()
+    assert r['verdict'] == 'PASS', r['reason']
+    assert 'px4_failure' not in r
+
+
+def test_a_stale_command_does_not_trip_the_drive_watch(tmp_path):
+    # The command stops coming while the rover stands (the controller ended its goal without a
+    # zero): the last value ages and no longer counts.
+    sc = scenario(tmp_path, story=[drive_act('first'),
+                                   {'act': 'stand', 'action': {'wait': 10.0}, 'expect': {'moved_m': 0.01}}])
+    runner, sim, rover, world, lines = make_runner(sc)
+
+    def stop_publishing_with_a_drive_command():
+        rover.cmd, rover.publishing = 0.5, False
+    sim.at(106.0, stop_publishing_with_a_drive_command)
+    r = runner.run()
+    assert r['verdict'] == 'PASS', r['reason']
+
+
+def test_drive_watch_minimum_follows_a_larger_dead_band(tmp_path):
+    sc = scenario(tmp_path, story=[drive_act(timeout_s=8.0)])
+    runner, sim, rover, world, lines = make_runner(sc, sim=FakeSim(speed=0.15))
+    rover.params.update({'rover_manual_mode/bidirectional_esc': True,
+                         'rover_manual_mode/reversible_esc.speed_deadband': 0.2})
+    rover.stuck = True          # 0.15 m/s is inside that dead band: standing is what the drive does
+    r = runner.run()
+    assert r['drive_watch']['min_cmd_mps'] == 0.2
+    assert r['verdict'] == 'ABORTED' and r['reason'].startswith('act drive: timeout_s 8 ran out')
+    assert 'px4_failure' not in r

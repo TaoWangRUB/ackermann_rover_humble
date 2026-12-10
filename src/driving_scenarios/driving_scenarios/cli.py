@@ -23,6 +23,7 @@ import sys
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from . import evidence as px4_evidence
 from . import report
 from .runner import VERDICT_CODES, Runner, session_misfits
 from .scenario import Scenario, ScenarioError, load_scenario, resolve_scenario, scenario_names
@@ -215,7 +216,9 @@ def main(argv=None) -> int:
     truth = GazeboTruth(world, course_in_world)
     gz_world = GazeboWorld(world, course_in_world)
     rover = RosRover()
-    runner = Runner(sc, rover, truth, gz_world, lanes, session, dict(os.environ), meta=meta, log=say)
+    session_name = session.get('SESSION_NAME') or os.environ.get('SIM_SESSION', '')
+    runner = Runner(sc, rover, truth, gz_world, lanes, session, dict(os.environ), meta=meta, log=say,
+                    evidence=lambda kind: px4_evidence.collect(result_dir, session_name))
     try:
         result = runner.run()
     finally:

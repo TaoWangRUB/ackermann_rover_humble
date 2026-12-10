@@ -26,8 +26,13 @@ fit, or one that is not ready (its start has not finished or failed, or its simu
 is not changed: the script says what is wrong and stops; `--fresh` restarts it. A ready session
 that fits is used as it is. `--all` runs every scenario of the package in name order and prints
 one line per scenario. Ctrl-C or SIGTERM goes on to the runner, which stops the rover and writes
-its result; no further scenario starts. The exit code is the worst verdict (3 also for wrong
-arguments or no usable session). Results are copied to
+its result; no further scenario starts. In `--all`, a scenario PX4 could not run (a PX4 health
+failure or a drive that did not respond while armed, or arming refused: `px4_failure` in
+`result.json`) would leave the rest to fail the same way: the first time the script restarts the
+session as `--fresh` does ("PX4 failure: session restarted") and goes on; the second time it starts
+no further scenario, exits 3 and leaves the session up for a look (stopped with `--stop-after`).
+The exit code is the worst verdict (3 also for wrong arguments, no usable session, or a second PX4
+failure). Results are copied to
 `${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/scenarios/` on the host, which a new session start
 keeps.
 
@@ -45,7 +50,12 @@ a session.env whose simulation (`LAUNCH_PID`) has ended gives NOT RUN.
 Results go to `--result-dir` (default `/tmp/driving_scenarios/<name>_<date>_<time>/`):
 `result.json` (scenario, git commit, session options, the stack parameters the run used, per act
 the times, events, verdicts with values and limits, the report values) and `samples.csv` (20 Hz
-of sim time).
+of sim time). After a PX4 watch stopped the run, also `px4_work_queue.txt`
+(`px4-work_queue status`), `px4_perf.txt` (`px4-perf`) and `px4_threads_bt.txt` (gdb, `thread apply
+all bt` on the session's PX4; as the container's user only where the kernel allows ptrace, else
+the file holds gdb's refusal), named in `result.json` under `px4_evidence`. When the runner's
+backtrace was refused, `scripts/run_scenario.sh` takes it as the container's root into
+`px4_threads_bt_root.txt` in the result folder on the host.
 
 ## Verdicts and exit codes
 
@@ -64,11 +74,34 @@ give NOT RUN. Whatever happens, the end cancels a running goal, disarms (forced,
 velocity) and waits until PX4 reports it, removes every box the run added, and checks that the
 rover is upright.
 
+While PX4 reports armed, two PX4 watches stop a run too (ABORTED, exit 2):
+
+- PX4 health: "PX4 health failure while armed: FLAGS" when `vehicle_status.failsafe` is set (PX4
+  took a failsafe action, which includes the drive mode's own requirements no longer being met),
+  PX4 disarmed by itself, or one of these failsafe flags is set: `battery_unhealthy` (PX4 only
+  warns once armed longer than `COM_SPOOLUP_TIME`; in the simulator its battery simulator is one
+  of the timer-driven modules that stopped together with the rover controller on 2026-12-10),
+  `fd_motor_failure`, `fd_esc_arming_failure`, `fd_critical_failure` (each can be a warning only,
+  by PX4's parameters). Not counted: `auto_mission_missing`, `offboard_control_signal_lost`,
+  `manual_control_signal_lost`, `gcs_connection_lost` (set all the time without RC, GCS, offboard
+  link and mission) and the estimator flags (PX4 judges them by the mode and then sets
+  `vehicle_status.failsafe`).
+- Drive response: "the drive does not respond: commanded X m/s for 2 s, rover still" when the
+  command the drive mode gets (`/cmd_vel`, after collision_monitor) is at least 0.1 m/s in
+  magnitude (or the drive mode's speed dead band if larger) and base_link's true speed stays below
+  0.02 m/s for 2 s of sim time. The simulator's drive answers a command in about 0.25 s. Only a
+  fresh command counts (younger than 0.5 s of wall time), so a planned stop, a `stand_still`
+  trigger, a recovery's Wait or the controller's stop before a box (all a zero command) never trip
+  it.
+
+A refused arm is NOT RUN with the failsafe flags that are set (those always set in the simulator
+are kept apart in `result.json`).
+
 ## Order of a run
 
 1. Load and check the file (errors name the file and the key, before anything moves).
-2. Connect: Gazebo's pose feed, the Nav2 action server, the localizer status, PX4's status (and
-   the subscribers of what the runner publishes). Anything missing after 20 s: NOT RUN. Then the
+2. Connect: Gazebo's pose feed, the Nav2 action server, the localizer status, PX4's status and
+   failsafe flags (and the subscribers of what the runner publishes). Anything missing after 20 s: NOT RUN. Then the
    stack's speed and acceleration parameters are read and recorded; a limit taken from one that
    cannot be read: NOT RUN.
 3. Preconditions: roll and pitch at most 5 deg; no NavigateToPose goal of someone else running;
@@ -78,7 +111,8 @@ rover is upright.
 5. Boxes with `added: init` are added.
 6. The localizer's position must be `confirmed` (up to 30 s), unless the first act is a
    `set_position`.
-7. Arm: PX4 must report armed within 10 s, else NOT RUN with PX4's answer.
+7. Arm: PX4 must report armed within 10 s, else NOT RUN with PX4's answer and the failsafe flags
+   that are set.
 8. The acts, in order. An act's goal does not outlive the act: a goal still running when the act
    ends is cancelled.
 9. The end (above).

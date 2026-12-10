@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from conftest import COURSE_DIR, PACKAGE, SCENARIO_DIR
+from conftest import COURSE_DIR, PACKAGE, REPO, SCENARIO_DIR
 from driving_scenarios import cli
 from driving_scenarios.scenario import load_scenario
 
@@ -112,3 +112,85 @@ def test_say_survives_output_that_went_away():
     _, err = p.communicate(timeout=60)
     assert p.returncode == 0, err
     assert b'done' in err
+
+
+# -- run_scenario.sh --all after a scenario PX4 could not run ---------------------------------
+
+def run_px4_policy(calls: str, **env) -> str:
+    """The PX4 failure policy block of run_scenario.sh, with the session commands stubbed."""
+    text = open(os.path.join(REPO, 'scripts', 'run_scenario.sh')).read()
+    block = text[text.index('# ── PX4 failure policy'):text.index('# ── end of the PX4 failure policy')]
+    script = (block + 'log() { echo "LOG $*"; }\n'
+              'stop_session() { echo STOP; return "${STOP_RC:-0}"; }\n'
+              'start_session() { echo START; return "${START_RC:-0}"; }\n'
+              'START_FAILED=false\n' + calls +
+              '\necho "STATE failures=${PX4_FAILURES} stop=${PX4_STOP} start_failed=${START_FAILED}"\n')
+    return subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True,
+                          env=dict(os.environ, **env)).stdout
+
+
+def test_first_px4_failure_restarts_the_session_and_a_second_stops_the_run():
+    out = run_px4_policy('after_px4_failure health stop_for_box true\n'
+                         'after_px4_failure arming stop_for_box_abort true')
+    assert out.splitlines() == [
+        'LOG PX4 failure (health) in stop_for_box: restarting the session', 'STOP', 'START',
+        'LOG PX4 failure: session restarted',
+        'LOG a second PX4 failure (arming, stop_for_box_abort) in this run: no further scenario; '
+        'the session stays up for a look',
+        'STATE failures=2 stop=true start_failed=false']
+
+
+def test_px4_failure_in_the_last_scenario_leaves_the_session_as_it_is():
+    out = run_px4_policy('after_px4_failure drive stop_on_cancel false')
+    assert 'STOP' not in out.split() and 'START' not in out.split()
+    assert 'no scenario follows' in out
+    assert out.splitlines()[-1] == 'STATE failures=1 stop=false start_failed=false'
+
+
+def test_a_restart_that_fails_starts_nothing_more():
+    out = run_px4_policy('after_px4_failure health stop_for_box true', START_RC='1')
+    assert 'LOG PX4 failure: the session could not be restarted' in out
+    assert out.splitlines()[-1] == 'STATE failures=1 stop=false start_failed=true'
+
+
+# -- run_scenario.sh: the thread backtrace as the container's root ---------------------------
+
+def run_root_backtrace(tmp_path, result, gdb_output='Thread 1 (Thread 0x7f (LWP 4242) "px4"):\n#0 poll ()\n',
+                       pid='4242') -> str:
+    """root_backtrace of run_scenario.sh on a result folder, with gdb and the PID lookup stubbed."""
+    import json
+    (tmp_path / 'result.json').write_text(json.dumps(result))
+    text = open(os.path.join(REPO, 'scripts', 'run_scenario.sh')).read()
+    block = text[text.index('# ── PX4 failure policy'):text.index('# ── end of the PX4 failure policy')]
+    script = (block + 'log() { echo "LOG $*"; }\nNAME=sim_session_77\n'
+              f'session_px4_pid() {{ echo {pid}; }}\n'
+              'root_gdb_bt() { echo "GDB $1" >&2; printf "%s" "${GDB_OUT}"; }\n'
+              f'root_backtrace {tmp_path}\n')
+    return subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True,
+                          env=dict(os.environ, GDB_OUT=gdb_output)).stdout
+
+
+REFUSED = {'px4_failure': {'kind': 'drive'},
+           'px4_evidence': {'backtrace': {'file': 'px4_threads_bt.txt', 'pid': 4242,
+                                          'error': 'ptrace not permitted as the container user'}}}
+
+
+def test_a_refused_backtrace_is_taken_as_the_container_root(tmp_path):
+    out = run_root_backtrace(tmp_path, REFUSED)
+    assert "thread backtrace taken as the container's root" in out
+    text = (tmp_path / 'px4_threads_bt_root.txt').read_text()
+    assert 'GDB 4242' in text and 'Thread 1' in text
+
+
+def test_no_root_backtrace_when_the_runner_has_one_or_px4_was_not_the_reason(tmp_path):
+    ok = {'px4_failure': {'kind': 'health'}, 'px4_evidence': {'backtrace': {'file': 'px4_threads_bt.txt', 'pid': 1}}}
+    for result in (ok, {'verdict': 'PASS'}, {'px4_failure': {'kind': 'arming'}}):
+        assert run_root_backtrace(tmp_path, result) == ''
+        assert not (tmp_path / 'px4_threads_bt_root.txt').exists()
+
+
+def test_a_root_backtrace_that_fails_is_said(tmp_path):
+    out = run_root_backtrace(tmp_path, REFUSED, gdb_output='ptrace: Operation not permitted.\n')
+    assert 'failed too' in out
+    assert run_root_backtrace(tmp_path, dict(REFUSED, px4_evidence={'error': 'boom'}), pid='') \
+        == 'LOG PX4 evidence: no px4 process of session sim_session_77: no thread backtrace\n'

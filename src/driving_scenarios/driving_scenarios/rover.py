@@ -9,7 +9,8 @@ whichever rover listens there):
   (send_disarm_attempt; PX4 refuses a plain disarm while it thinks the rover is flying);
 - goal: nav2_msgs/action/NavigateToPose in frame course, stamp zero (the navigator then
   uses the newest transform; this node runs on sim time, but a zero stamp needs no clock);
-- the course position: /course_localizer/status (latched) and /course_localizer/initial_pose.
+- the course position: /course_localizer/status (latched) and /course_localizer/initial_pose;
+- PX4's health: vehicle_status and failsafe_flags; the commanded speed: /cmd_vel.
 
 One node, spun by its own thread; the methods are called from the runner's thread.
 """
@@ -40,6 +41,22 @@ class Px4State:
     pre_flight_checks_pass: bool
     count: int                    # vehicle_status messages so far
     topic: str
+    failsafe: bool = False        # PX4 took a failsafe action (hold, return, land, disarm, ...)
+    failure_detector_status: int = 0
+
+
+@dataclass
+class FailsafeState:
+    flags: Dict[str, Any]         # px4_msgs/FailsafeFlags: every bool field, and battery_warning
+    count: int                    # failsafe_flags messages so far
+
+
+@dataclass
+class CommandState:
+    linear_x: float               # the newest /cmd_vel (TwistStamped), m/s
+    angular_z: float
+    wall_t: float                 # monotonic wall time it arrived
+    count: int
 
 
 @dataclass
@@ -82,7 +99,7 @@ class RosRover:
         from action_msgs.msg import GoalStatusArray
         from geometry_msgs.msg import PoseWithCovarianceStamped, TwistStamped
         from nav2_msgs.action import NavigateToPose
-        from px4_msgs.msg import VehicleCommand, VehicleCommandAck, VehicleStatus
+        from px4_msgs.msg import FailsafeFlags, VehicleCommand, VehicleCommandAck, VehicleStatus
         from rclpy.action import ActionClient
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.parameter import Parameter
@@ -122,6 +139,17 @@ class RosRover:
             n.create_subscription(VehicleStatus, t, self._status_cb(t), qos_profile_sensor_data)
         for t in versioned('/fmu/out/vehicle_command_ack', VehicleCommandAck):
             n.create_subscription(VehicleCommandAck, t, self._on_ack, qos_profile_sensor_data)
+        self._flag_names = [k for k, typ in FailsafeFlags.get_fields_and_field_types().items()
+                            if typ == 'boolean'] + ['battery_warning']
+        self._flags: Optional[FailsafeState] = None
+        self._flags_count = 0
+        for t in versioned('/fmu/out/failsafe_flags', FailsafeFlags):
+            n.create_subscription(FailsafeFlags, t, self._on_flags, qos_profile_sensor_data)
+        # What the drive mode gets: collision_monitor's output (it also carries this runner's
+        # own zero velocity at the end).
+        self._cmd: Optional[CommandState] = None
+        self._cmd_count = 0
+        n.create_subscription(TwistStamped, '/cmd_vel', self._on_cmd, qos_profile_sensor_data)
 
         self._loc: Optional[LocalizerState] = None
         self._loc_count = 0
@@ -174,8 +202,21 @@ class RosRover:
             with self._lock:
                 self._px4_count += 1
                 self._px4 = Px4State(m.arming_state, m.nav_state, bool(m.pre_flight_checks_pass),
-                                     self._px4_count, topic)
+                                     self._px4_count, topic, bool(m.failsafe), int(m.failure_detector_status))
         return cb
+
+    def _on_flags(self, m):
+        flags = {k: getattr(m, k) for k in self._flag_names}
+        flags = {k: (int(v) if k == 'battery_warning' else bool(v)) for k, v in flags.items()}
+        with self._lock:
+            self._flags_count += 1
+            self._flags = FailsafeState(flags, self._flags_count)
+
+    def _on_cmd(self, m):
+        with self._lock:
+            self._cmd_count += 1
+            self._cmd = CommandState(float(m.twist.linear.x), float(m.twist.angular.z), time.monotonic(),
+                                     self._cmd_count)
 
     def _on_ack(self, m):
         if m.command == ARM_DISARM:
@@ -201,6 +242,14 @@ class RosRover:
         with self._lock:
             return self._px4
 
+    def px4_flags(self) -> Optional[FailsafeState]:
+        with self._lock:
+            return self._flags
+
+    def command(self) -> Optional[CommandState]:
+        with self._lock:
+            return self._cmd
+
     def localizer(self) -> Optional[LocalizerState]:
         with self._lock:
             return self._loc
@@ -222,6 +271,8 @@ class RosRover:
             out.append('localizer status (/course_localizer/status)')
         if self.px4() is None:
             out.append('PX4 vehicle status (/fmu/out/vehicle_status*)')
+        if self.px4_flags() is None:
+            out.append('PX4 failsafe flags (/fmu/out/failsafe_flags)')
         if sum(p.get_subscription_count() for p in self._cmd_pubs) == 0:
             out.append('a PX4 subscriber of /fmu/in/vehicle_command')
         if need_initial_pose and self._pose_pub.get_subscription_count() == 0:
