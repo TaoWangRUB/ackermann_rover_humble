@@ -1,6 +1,9 @@
-# Lane borrowing on a straight: a box blocks the outer lane on the top straight, past junction
-# J2's no-borrow zone; the rover passes it through the oncoming lane and is back in its lane
-# before the last metre to its goal on the west half circle. Taken from CARLA leaderboard
+# Lane borrowing on a straight: the rover takes the cross road and turns left at J2 onto the top
+# straight; a box blocks the outer lane there, past J2's no-borrow zone; the rover passes it
+# through the oncoming lane and is back in its lane before the last metre to its goal on the west
+# half circle. Route (the course's route graph, as ComputeRoute: the shortest way; seen in the
+# simulator on 2026-12-10): loop/F0 -> J1/through_left -> cross/F0 -> J2/side_left -> loop/F4,
+# 14.1 m. Taken from CARLA leaderboard
 # scenario 12a (obstacle in the lane avoided through the opposite-direction lane; here without
 # traffic); this file is not that scenario.
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of
@@ -9,9 +12,10 @@
 format: 1
 name: pass_box_on_straight
 description: >
-  A 0.20 x 0.20 x 0.30 m box stands on the loop's outer lane on the top straight, past junction
-  J2. With lane borrowing on, the rover passes it through the oncoming lane and is back in its
-  own lane before the last metre to its goal on the west half circle.
+  The rover drives through the cross road and turns left at junction J2 onto the top straight,
+  where a 0.20 x 0.20 x 0.30 m box stands on the loop's outer lane. With lane borrowing on, the
+  rover passes it through the oncoming lane and is back in its own lane before the last metre to
+  its goal on the west half circle.
 course: hall
 session:
   lane_controller: frenet
@@ -37,8 +41,8 @@ story:
     # (no_borrow_before_path_end_m 1.0 m; 1.1 m of lane per road metre on the r 2.2 half
     # circle) starts at road s 18.52, 2.72 road m after the box.
     action: {acquire_position: {lane: {road: loop, lane: forward, s: 19.4248}}}
-    # Safety stop (sim s): 20.2 m of lane at the controller's lowest driving speed (FollowLane
-    # min_speed_mps 0.30 m/s) is 67 s, plus the confirmation and the slower pass; the same
+    # Safety stop (sim s): the 14.1 m route at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 47 s, plus the confirmation and the slower pass; the same
     # 180 s as pass_box_on_arc.
     timeout_s: 180
     expect:
@@ -56,7 +60,10 @@ story:
       # The outline's corners against the own lane's centre (left of the lane positive):
       corner_offset:
         - lane: {road: loop, lane: forward}
-          from_s: 0.2      # the start place
+          # From where the J2 connector joins the outer lane (road s 13.683, J2's split) on: before
+          # it the rover is on the loop's first straight, J1's turn and the cross road, which this
+          # lane's stretch would read as offsets (the run of 2026-12-10 read J1's turn as 1.2 m).
+          from_s: 13.70
           to_s: 19.4248    # the goal
           # Geometry: the inner face of the oncoming lane's outer edge line, 0.40 (lane centre
           # to lane centre) + 0.20 - 0.01 (half the 0.02 m line) = 0.59 m: the pass stays on the

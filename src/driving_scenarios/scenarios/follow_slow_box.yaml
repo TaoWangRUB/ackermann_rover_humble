@@ -1,17 +1,24 @@
 # Following a slow road user: a box (a slow car) moves along the outer lane ahead of the rover,
-# through J1, round the east half circle and through J2, and turns into parallel bay P1. The
-# rover must stay behind it without contact (stop and go is allowed: the lane controller has no
-# distance keeping) and then drive past the parked box to its goal. Taken from Euro NCAP CCRm
-# (car-to-car rear, moving target); this file is not that test.
+# round the east half circle and through J2, and turns into parallel bay P1. The rover must stay
+# behind it without contact (stop and go is allowed: the lane controller has no distance
+# keeping) and then drive past the parked box to its goal. Taken from Euro NCAP CCRm (car-to-car
+# rear, moving target); this file is not that test.
 #
+# Route: both start on the east half circle (the rover at place check_one_b, road s 6.64), so
+# rover and car share one route: from there the only route to goal_bays is the outer lane (route
+# graph, as ComputeRoute: loop/F2 -> loop/F3 -> loop/F4, 8.7 m), the car's path follows that lane
+# and leaves it only for its last 0.74 m into the bay. (From the start place the rover's route
+# takes the cross road while a car on the loop goes round the half circle: they parted at J1 in
+# the simulator on 2026-12-10.)
 # Scale (the lead's choice): the hall course is about 1:9 of a road (lane 0.40 m against
 # 3.5 m) with times kept equal, so speeds are divided by 9: the rover's 2.0 m/s stands for about
 # 65 km/h, the box's 0.5 m/s for a car at 18 km/h. Heights are not scaled (the box reaches above
 # the depth scan's plane, 0.221 m).
-# Designed numbers (scen_geometry.py of step 8): the box starts with its rear 2.0 m ahead of the
-# rover's front and moves 12.24 m (24.5 s at 0.5 m/s) to the bay's centre. Unhindered, the rover
-# (from rest, 3.0 m/s^2) would reach the designed stop gap (0.133 m) 1.6 s after the start, at
-# 2.0 m/s, with the box's centre at road s 3.39 (in J1); from then on it follows the box.
+# Designed numbers (scen_v2.py of step 8): the box starts with its rear 2.0 m of lane ahead of
+# the rover's front (its centre at road s 8.81) and moves 5.63 m (11.3 s at 0.5 m/s) to the bay's
+# centre. A kinematic model of the lane controller's stop profile (no latencies) has the rover
+# catch up about 2 s after the start and follow at 0.5 m/s with base_link 0.90 m behind the car's
+# rear (front gap 0.66 m) until the car turns into the bay.
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of
 # the stack, or the lead's own rule).
 format: 1
@@ -19,8 +26,8 @@ name: follow_slow_box
 description: >
   A 0.30 x 0.20 x 0.30 m box, a slow car, drives along the loop's outer lane 2 m ahead of the
   rover at 0.5 m/s, round the east half circle and through junction J2, and parks in bay P1. The
-  rover must stay behind it without touching it, stopping and going as needed, and then drive
-  past it to the bays.
+  rover, starting behind it on the half circle, must stay behind it without touching it,
+  stopping and going as needed, and then drive past it to the bays.
 course: hall
 session:
   lane_controller: frenet
@@ -30,13 +37,15 @@ session:
 entities:
   - id: car
     box: {length_m: 0.30, width_m: 0.20, height_m: 0.30}
-    # Course (0.09, -2.20), road s 2.587: the rover's front at s 0.437 (the start place s 0.2 +
-    # 0.237), plus 2.0 m to the box's rear, plus half its length 0.15.
-    position: {lane: {road: loop, lane: forward, s: 2.587, offset: 0.0}}
+    # Course (4.58, 0.72), road s 8.81 on the half circle: the rover's front 0.237 m of lane
+    # ahead of base_link at road s 6.64, plus 2.0 m to the box's rear, plus half its length
+    # 0.15: 2.387 m of lane, 1.1 m of lane per road metre on the r 2.2 half circle.
+    position: {lane: {road: loop, lane: forward, s: 8.81, offset: 0.0}}
     yaw_deg: 0.0
     added: init
 init:
-  position: {place: start}
+  # Course (4.11, -1.50) on the east half circle, heading 47 deg (outer lane, road s 6.64).
+  position: {place: check_one_b}
 story:
   - act: follow_the_car
     # goal_bays: course (-1.22, 2.20), road s 15.0, past bay P1.
@@ -55,8 +64,8 @@ story:
                    {course: {x: -0.075, y: 2.56, yaw_deg: 180.0}},
                    {course: {x: -0.275, y: 2.56, yaw_deg: 180.0}}]
             speed_mps: 0.5
-    # Safety stop (sim s): 15.4 m at the controller's lowest driving speed (FollowLane
-    # min_speed_mps 0.30 m/s) is 51 s; the car ahead holds the rover to its 0.5 m/s for 24.5 s,
+    # Safety stop (sim s): the 8.7 m route at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 29 s; the car ahead holds the rover to its 0.5 m/s for 11.3 s,
     # less than that; 180 s as stop_for_box leave room for the stops behind it.
     timeout_s: 180
     expect:
@@ -73,7 +82,7 @@ story:
       # The rover stays in its lane behind the car: the outline's corners between the lines.
       corner_offset:
         lane: {road: loop, lane: forward}
-        from_s: 0.2        # the start place
+        from_s: 6.64       # the init place check_one_b
         to_s: 15.0         # the goal
         left_max_m: 0.19   # geometry: the centre line's inner face (0.20 - 0.01)
         right_max_m: 0.19  # geometry: the inner face of the lane's right edge line (0.20 - 0.01)

@@ -55,6 +55,8 @@ LANE_BORROW_SCENARIOS = ('both_lanes_blocked', 'no_pass_in_junction', 'no_pass_n
                          'pass_box_at_lane_edge', 'pass_box_on_arc', 'pass_box_on_right_curve', 'pass_box_on_straight')
 # The rover must not pass: following, braking ahead, crossing walkers.
 NO_BORROW_SCENARIOS = ('box_ahead_brakes', 'crossing_box_behind_parked', 'crossing_box_nearside', 'follow_slow_box')
+ON_THE_HALF_CIRCLE = ('box_ahead_brakes', 'box_appears_after_curve', 'crossing_box_behind_parked',
+                      'crossing_box_nearside', 'follow_slow_box')
 # The regression set at the real rover's 0.30 m/s; every other scenario drives at the simulator's speed.
 ROVER_SPEED_SCENARIOS = ('drive_and_stop', 'goal_refused_unconfirmed', 'lane_keep_lap', 'stop_for_box',
                          'stop_for_box_abort', 'stop_on_cancel')
@@ -80,7 +82,9 @@ def test_package_scenario_loads(path):
     # set; the lane-borrow scenarios and every new one drive at the simulator's speed (2.0 m/s,
     # the general case).
     assert sc.session.speed_profile == ('rover' if sc.name in ROVER_SPEED_SCENARIOS else 'sim')
-    assert sc.init.position.place == 'start'
+    # These need the rover to come round the east half circle at speed: they start on it, where
+    # the outer lane is the only route to their goals (test_routes.py).
+    assert sc.init.position.place == ('check_one_b' if sc.name in ON_THE_HALF_CIRCLE else 'start')
     # The lane-borrow scenarios need a session with lane borrowing, the following and crossing
     # ones a session without; the others any.
     assert sc.session.lane_borrow == ('true' if sc.name in LANE_BORROW_SCENARIOS else

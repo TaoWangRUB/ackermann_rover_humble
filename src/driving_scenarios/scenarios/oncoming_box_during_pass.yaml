@@ -7,6 +7,8 @@
 # stays sane; min_clearance_m sees the true clearance. Taken from CARLA leaderboard scenario 12a
 # with opposite-direction traffic present; this file is not that scenario.
 #
+# Route (the course's route graph, as ComputeRoute; seen in the simulator on 2026-12-10): loop/F0
+# -> loop/F1 (straight through J1) -> loop/F2 round the east half circle, 11.8 m; box1 at 8.22 m.
 # Scale (the lead's choice): the hall course is about 1:9 of a road (lane 0.40 m against
 # 3.5 m) with times kept equal, so speeds are divided by 9: 0.5 m/s stands for a car at 18 km/h.
 # Timing, from pass_box_on_arc's run of 2026-12-10 20:37:39 (result folder

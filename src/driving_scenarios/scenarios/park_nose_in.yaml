@@ -2,25 +2,28 @@
 # (automated valet parking: the vehicle parks in a given bay), not checked in detail; this file
 # is not that test.
 #
-# A KNOWN GAP: how the stack drives a goal in a bay today (found in ackermann_nav2_bringup,
-# 2026-12-10). A session with a course drives every NavigateToPose goal with the lane tree
-# (navigate_to_pose_on_lanes_reversible.xml; route_graph set, reversible_drive:=true); there is
-# no free-space tree for it. The route server's graph holds the lanes and junction connectors
-# only, no bays (course_map route_graph.py). ComputeRoute ends at the lane node nearest the goal;
-# EndPathAtGoal cuts the path at the goal's projection on the lane, as the goal lies within
-# max_goal_offset_m 0.5 m of it (park_A2's base_link is 0.39 m from the outer lane's centre). So
-# FollowLane drives along the lane and stops beside the bay, heading along the lane, 0.39 m and
-# 90 deg from the goal; lane_goal_checker (0.10 m, 0.35 rad) never holds, the progress checker
-# (0.5 m in 10 s) ends each try, the recovery waits 5 s or backs up 0.30 m (taking turns), and after
-# 6 retries the goal is aborted. FAIL is expected today (goal, stop_error).
+# A KNOWN GAP, worse than it looks: Nav2 reports the goal as reached while the rover stands on
+# the lane beside the bay. Seen in the simulator on 2026-12-10 (park_nose_in_20261210_235654):
+# goal succeeded, no recovery, the rover stood on the outer lane at (-1.77, 2.20) heading along
+# it, 0.39 m and 90 deg from the target. How (ackermann_nav2_bringup): a session with a course
+# drives every NavigateToPose goal with the lane tree (navigate_to_pose_on_lanes_reversible.xml);
+# there is no free-space tree for it. The route graph holds the lanes and junction connectors
+# only, no bays. Route (the route graph, as ComputeRoute; as in the run): loop/F0 ->
+# J1/through_left -> cross/F0 -> J2/side_left -> loop/F4, 10.0 m, to the lane node nearest the goal.
+# EndPathAtGoal then ends the path on the lane at the goal's projection ("extended by 0.213 m:
+# route end (-1.607, 2.200) -> path end (-1.820, 2.200), goal 0.389 m from it"; within its
+# max_goal_offset_m 0.5 m). The controller's goal checker (lane_goal_checker, 0.10 m, 0.35 rad)
+# judges the rover against that path end, not the goal (my reading of Nav2's controller
+# server), so the goal succeeds there. Expected today: goal PASS (wrongly), stop_error FAIL
+# (along 0.39 m, heading 90 deg).
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of
 # the stack, or the lead's own rule).
 format: 1
 name: park_nose_in
 description: >
   Drive from the start into perpendicular bay A2, nose in. Today the stack drives goals along
-  the lanes only and stops on the lane beside the bay, so this scenario is expected to FAIL
-  until parking is built.
+  the lanes only: the rover stops on the lane beside the bay and Nav2 reports the goal as
+  reached, so this scenario is expected to FAIL on the stop error until parking is built.
 course: hall
 session:
   lane_controller: frenet
@@ -34,9 +37,10 @@ story:
     # park_A2: base_link at course (-1.82, 2.59), heading +y into the bay (bay A2: x -2.010 to
     # -1.630, y 2.40 to 2.95; the footprint centred in it).
     action: {acquire_position: {place: park_A2}}
-    # Safety stop (sim s): the 16.0 m of lane to the bay at the controller's lowest driving
-    # speed (FollowLane min_speed_mps 0.30 m/s) is 53 s, plus 7 tries of 10 s (progress checker)
-    # and their recoveries (5 s wait or a 0.30 m back-up at 0.15 m/s): about 160 s; 300 s.
+    # Safety stop (sim s): the 10.0 m route at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 33 s; a stack that does not report the goal as reached beside
+    # the bay retries 6 times (10 s of the progress checker each, and a 5 s wait or a 0.30 m
+    # back-up at 0.15 m/s): about 140 s; 300 s.
     timeout_s: 300
     expect:
       goal: succeeded

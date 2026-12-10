@@ -336,19 +336,26 @@ scenario catalogue; the files are not those tests. Speeds of other road users ar
 65 km/h, a walker's 0.15 m/s for 5 km/h, a slow car's 0.5 m/s for 18 km/h). Each file's header
 has its geometry and designed numbers.
 
-| file | what happens | taken from | lane_borrow | expected today |
-|---|---|---|---|---|
-| `pass_box_on_straight` | pass a box on the top straight, past J2 | CARLA 12a (obstacle in lane, through the opposite-direction lane; here without traffic) | true | PASS |
-| `pass_box_on_right_curve` | through the cross road onto the inner lane, pass a box in the right curve | CARLA 12a (as above, on a curve) | true | PASS |
-| `pass_box_at_lane_edge` | pass a box half over the edge line, moving out only as far as needed | CARLA 14a (hazard at the lane edge; CARLA's moves, this one stands) | true | PASS |
-| `box_appears_after_curve` | a box appears 1.8 m ahead just after the east half circle, inside J2; stop | CARLA 17 (obstacle avoidance without prior action) | any | PASS |
-| `low_object_in_lane` | a light box 0.08 m high in the lane | the idea of ISO 3691-4's test piece lying on the floor (sizes not checked) | any | FAIL (known gap: below the scan) |
-| `follow_slow_box` | follow a box at 0.5 m/s that parks in bay P1 | Euro NCAP CCRm | false | PASS |
-| `box_ahead_brakes` | a box ahead at 1.5 m/s brakes at 3.0 m/s^2 | Euro NCAP CCRb, CARLA 16 (leading vehicle brakes) | false | PASS |
-| `oncoming_box_during_pass` | `pass_box_on_arc` with a box coming in the oncoming lane | CARLA 12a with opposite-direction traffic | true | FAIL (known gap: no oncoming traffic model) |
-| `crossing_box_nearside` | a walker crosses from the bays' side | Euro NCAP CPNA | false | PASS (the collision monitor brakes first, see its header) |
-| `crossing_box_behind_parked` | a walker steps out from behind a van in bay P1 | Euro NCAP CPNCO, CARLA 18 (pedestrian behind a parked vehicle) | false | PASS (as above) |
-| `park_nose_in`, `park_parallel` | a goal in bay A2 (nose in) and in bay P1 (parallel) | ISO 23374-1 (automated valet parking; not checked in detail) | any | FAIL (known gap: goals drive along the lanes only) |
+| file | init | route (route graph, as ComputeRoute) | what happens | taken from | lane_borrow | expected today |
+|---|---|---|---|---|---|---|
+| `pass_box_on_straight` | start | J1 left, cross road, J2 left, top straight | pass a box on the top straight past J2 | CARLA 12a (obstacle in lane, through the opposite-direction lane; here without traffic) | true | PASS |
+| `pass_box_on_right_curve` | start | J1 left, cross road, J2 right, inner lane | pass a box in the right curve of the east half circle | CARLA 12a (as above, on a curve) | true | PASS |
+| `pass_box_at_lane_edge` | start | outer lane round the east half circle | pass a box half over the edge line, moving out only as far as needed | CARLA 14a (hazard at the lane edge; CARLA's moves, this one stands) | true | PASS |
+| `box_appears_after_curve` | check_one_b | outer lane | a box appears 1.8 m ahead just after the east half circle, inside J2; stop | CARLA 17 (obstacle avoidance without prior action) | any | PASS |
+| `low_object_in_lane` | start | outer lane | a light box 0.08 m high in the lane | the idea of ISO 3691-4's test piece lying on the floor (sizes not checked) | any | FAIL (known gap: below the scan) |
+| `follow_slow_box` | check_one_b | outer lane, shared with the car | follow a box at 0.5 m/s that parks in bay P1 | Euro NCAP CCRm | false | PASS |
+| `box_ahead_brakes` | check_one_b | outer lane, shared with the car | a box ahead at 1.5 m/s brakes at 3.0 m/s^2 while the rover closes at 2.0 m/s | Euro NCAP CCRb, CARLA 16 (leading vehicle brakes) | false | PASS |
+| `oncoming_box_during_pass` | start | outer lane round the east half circle | `pass_box_on_arc` with a box coming in the oncoming lane | CARLA 12a with opposite-direction traffic | true | FAIL (known gap: no oncoming traffic model) |
+| `crossing_box_nearside` | check_one_b | outer lane | a walker crosses from the bays' side | Euro NCAP CPNA | false | PASS (the collision monitor brakes first, see its header) |
+| `crossing_box_behind_parked` | check_one_b | outer lane | a walker steps out from behind a van in bay P1 | Euro NCAP CPNCO, CARLA 18 (pedestrian behind a parked vehicle) | false | PASS (as above) |
+| `park_nose_in`, `park_parallel` | start | J1 left, cross road, J2 left, top straight | a goal in bay A2 (nose in) and in bay P1 (parallel) | ISO 23374-1 (automated valet parking; not checked in detail) | any | FAIL (known gap: Nav2 reports the goal reached on the lane beside the bay) |
+
+From the start place the shortest route to the top straight west of J2 is the cross road, not the
+east half circle; scenarios that need the rover to come round the half circle at speed start on
+it (place `check_one_b`). `test/test_routes.py` checks every file against the route graph: every
+`traveled_distance` condition within the route, an event that sets a box going or adds it firing
+before the rover meets that box, and the cars of `follow_slow_box` and `box_ahead_brakes` ahead of
+the rover on its route.
 
 CARLA numbers are those of the CARLA leaderboard's scenario list (leaderboard.carla.org/scenarios),
 Euro NCAP names those of its 2026 crash avoidance tests.

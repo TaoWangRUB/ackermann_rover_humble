@@ -4,6 +4,8 @@
 # min_height (0.15 m), so the stack cannot see it: the rover drives into it. FAIL is expected
 # today (min_clearance_m); the scenario documents the gap and checks that the rover stays
 # upright (it pushes the light box, static: false, instead of climbing a fixed step).
+# Route (the course's route graph, as ComputeRoute; seen in the simulator on 2026-12-10): loop/F0
+# -> loop/F1 (straight through J1) -> loop/F2, 4.4 m; the object at 1.96 m of it.
 # Taken from the idea of ISO 3691-4's test piece lying on the floor (driverless industrial
 # trucks); its sizes were not checked and none are used here; this file is not that test.
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of

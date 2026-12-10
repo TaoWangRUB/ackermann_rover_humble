@@ -1,6 +1,8 @@
 # Lane borrowing past a box that stands half in the lane: its centre 0.15 m right of the
 # outer lane's centre, the rest over the edge line, at the place of pass_box_on_arc. The rover
-# passes it moving out only as far as needed. Taken from CARLA leaderboard scenario 14a (a hazard
+# passes it moving out only as far as needed. Route (the course's route graph, as ComputeRoute;
+# seen in the simulator on 2026-12-10): loop/F0 -> loop/F1 (straight through J1) -> loop/F2 round
+# the east half circle, 11.8 m. Taken from CARLA leaderboard scenario 14a (a hazard
 # at the lane edge passed next to the opposite-direction lane; CARLA's hazard moves, this box
 # stands); this file is not that scenario.
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of
@@ -53,15 +55,16 @@ story:
         - lane: {road: loop, lane: forward}
           from_s: 0.2      # the start place
           to_s: 11.5       # the goal
-          # "Only as far as needed" (lead's rule): base_link where the costmap circle (0.22 m)
-          # keeps pass_clearance_m 0.02 m from the box's inner face: -0.05 + 0.22 + 0.02 =
-          # 0.19 m left of the lane centre. The furthest left corner there: on a straight
-          # 0.19 + 0.087 = 0.277 m; on this half circle (oncoming lane inside) the rear left
-          # corner, 2.2 - hypot(2.2 - 0.19 - 0.087, 0.066) = 0.276 m. Plus one 0.05 m costmap
-          # cell: 0.327, rounded up 0.33. The design's own grid (first free 0.05 m offset, one
-          # cell wider when the box's cells fall so, plus lateral_sample_step_m 0.05) can give
-          # base_link 0.30 m, a corner at 0.39 m: a value between 0.33 and 0.39 is that grid.
-          left_max_m: 0.33
+          # "Only as far as needed", the design's grid in its worst case: base_link where the
+          # costmap circle (0.22 m) keeps pass_clearance_m 0.02 m from the box's inner face,
+          # -0.05 + 0.22 + 0.02 = 0.19 m left of the lane centre; the first free offset on the
+          # 0.05 m grid 0.20; one cell wider when the box's cells fall so, 0.25; plus one
+          # lateral_sample_step_m 0.05: base_link 0.30 m (the simulator's run of 2026-12-10 took
+          # end offset +0.30, corner 0.340). The furthest left corner then: on a straight
+          # 0.30 + 0.087 = 0.387 m; on this half circle (oncoming lane inside) the rear left
+          # corner, 2.2 - hypot(2.2 - 0.30 - 0.087, 0.066) = 0.386 m. Rounded up: 0.39. Wider
+          # means the pass moved out further than the box needs.
+          left_max_m: 0.39
           right_max_m: 0.19   # geometry: the inner face of the lane's right edge line (0.20 - 0.01)
         - lane: {road: loop, lane: forward}
           # The path's last metre (no_borrow_before_path_end_m 1.0 m): from road s 10.57, 1.0 m
