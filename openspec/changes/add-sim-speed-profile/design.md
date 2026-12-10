@@ -288,6 +288,56 @@ Found while measuring:
   into a steering angle, which changes the rover's drive mapping), or a steering-aware
   projection in front of the monitor.
 
+### S14. Control loop timing at 2 m/s (simulator, 2026-12-10, evening)
+
+Question (user): does the loop (Frenet planner and pure pursuit in one 10 Hz cycle) react fast
+enough at 2 m/s, and why did a lap deviate more while other work loaded the laptop? Measured by
+an agent with read-only probes; evidence in the session notes (`step8/timing`). Sim = simulated
+time.
+
+Rates as configured (V0): controller 10 Hz, smoother 20 Hz, local costmap 5 Hz, all paced on
+wall time; odometry transform 25 Hz sim (relay capped at 30 Hz on Gazebo's 50 Hz). At a
+real-time factor (RTF) of about 0.5 the controller therefore runs at 20 Hz sim (period 48-50 ms
+sim), at an RTF of 0.2 at 50 Hz sim.
+
+| Measured | Result |
+|---|---|
+| Planner time (`plan_time_us`, 65 re-plans in one lap) | median 121 us, 95 % 184 us, max 337 us; no "missed its desired rate"; controller_server 13 % of one core |
+| `/scan` interval while driving | median 66 ms sim, 95 % 198-264 ms, max 363-627 ms (the simulated camera drops 1 to 19 frames at a time) |
+| Chain controller -> `/cmd_vel` | 58-61 / 89-94 / 103-111 ms sim (median / 95 % / max), 1-2 % of the commands lost in the collision monitor (it waits for the transform at "now") |
+| Three quiet laps (V0) | 5.9 / 5.0, 5.7 / 4.7, 6.7 / 5.1 cm (max / 95 %), the maximum always in the junction turns at about 1 m/s |
+| Laps with 4 busy loops at nice 19 | RTF 0.22-0.26, 7.7-7.9 / 6.7-7.1 cm (fails the 5 cm limit at 95 %); the stack's own pose error unchanged (0.3-0.5 cm across), so localisation is not the cause; 16 busy loops: PX4 SITL no longer ran |
+| V1: the rover's rates in sim time (controller 10 Hz, smoother 20 Hz, costmap 5 Hz sim) | laps 3.6 / 2.8 and 4.5 / 3.5 cm |
+| V2: controller 20 Hz, smoother 20 Hz, costmap 10 Hz sim | laps 4.2 / 3.8 and 5.3 / 4.8 cm |
+| Reaction: a box appears 1.4 or 2.0 m ahead at 2.0 m/s, lane pass off, 3 runs per variant and distance (18 runs) | no hit; the collision monitor acted first in 15 of 18 (first lower `/cmd_vel` 0.07-0.22 s median after the box exists, speed drops 0.15-0.27 s); clearance 0.14-0.19 m, once 0.003 m (V0, 1.44 m: no camera frame for 0.31 s after the box appeared). The camera's frame gaps are the longest stage |
+| Odometry transform at 100 Hz (relay uncapped, Gazebo odometry 100 Hz) | the monitor passes every command, chain 11 / 26-32 / 31-45 ms sim; but at V2's rates and the same RTF the lap got worse: 7.9 / 6.8 against 5.3 / 4.8 cm (one pair) |
+
+Mechanism (measured over 13 laps): the lap's 95 % deviation follows the steering reversals per
+metre of the controller's own output (r = +0.86) and the controller period in sim time
+(r = -0.80). The steering travel per metre is the same in every lap (0.32-0.44 per metre); it is
+cut into more back and forth: 0.22-0.33 reversals per cycle in every variant, already in
+`cmd_vel_nav`, evenly over the five cycles after a re-plan (so not the re-plan). More cycles per
+metre of simulated driving give more dither per metre. Load lowers the RTF and so raises the
+wall-paced controller's cycles per metre; that is the lap under load. Reading, not proven: the
+100 Hz transform removes about 35-40 ms of delay that `latency_s` (0.10 s) was chosen with, so
+the prediction over-compensates. The velocity smoother limits per configured period (Jazzy
+headers: no time step in `applyConstraints`), so in sim time its limits are the configured ones
+divided by the RTF.
+
+Decisions (lead):
+
+- The rates stay as they are: controller 10 Hz, smoother 20 Hz, local costmap 5 Hz, relay 30 Hz.
+  Raising the controller to 20 Hz would make the simulator's loop about 40 Hz sim and the lap
+  worse by the pattern above, and reaction gains nothing from it: the monitor reacts on `/scan`
+  before the planner (0.12 ms per plan) and the costmap. Splitting the tracker from the planner
+  buys nothing for the same reason.
+- The faster odometry transform is not kept (laps worse with the present `latency_s`); the
+  monitor's wait stays.
+- Open, the real fix: make the pure pursuit's steering independent of the cycle rate (stop the
+  per-cycle dither), then measure V0, V2 and the fast transform again. On the rover the loops
+  run on real time, so load there does not raise the cycles per metre; it lengthens cycles and
+  drops camera frames instead.
+
 ## Risks / Trade-offs
 
 - Tracking at 2.0 m/s depends on `latency_s` matching the drive's steering response within about

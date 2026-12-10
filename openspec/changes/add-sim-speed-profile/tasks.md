@@ -43,7 +43,8 @@ Worktree `.worktrees/step7`, branch `wip/step7-sim-speed` (uncommitted, for revi
 
 - [x] 2.1 Throttle steps 0.30 to 2.31 m/s on a straight, true speed from Gazebo: one scale factor
   or a table; speed dead time and lag, up and down (braking response for `speed_latency_s`).
-- [ ] 2.2 Control period on both clocks during a lane drive; the plugin's estimate against it.
+- [x] 2.2 Control period on both clocks during a lane drive; the plugin's estimate against it
+  (S14: 100 ms wall = 48-50 ms sim at a real-time factor of 0.5; the plugin's estimate 48/51/100 ms).
 - [x] 2.3 Plant latency (speed and steering) at 1 and 2 m/s; the model's plant updated.
 - [ ] 2.4 Lane camera frame rate and acceptance at 2 m/s; course position confirmed throughout.
 - [ ] 2.5 Collision monitor state on the lanes and before an obstacle at 2 m/s.
@@ -57,3 +58,8 @@ Worktree `.worktrees/step7`, branch `wip/step7-sim-speed` (uncommitted, for revi
   carries the profile's `max_velocity`; launch test.
 - [ ] 2.11 Collision monitor and the steering command (S13): the user decides the way out before
   laps at 2.0 m/s (2.5 measured on the lanes, not before an obstacle; 2.4, 2.7, 2.8 open).
+- [x] 2.12 Control loop timing at 2 m/s (S14): planner time, intervals per stage, laps quiet and
+  under load, the rover's and the proposed rates in sim time, reaction to a box that appears 1.4
+  and 2.0 m ahead (18 runs, no hit). Rates unchanged (lead).
+- [ ] 2.13 Pure pursuit's steering independent of the cycle rate (S14: the lap's deviation follows
+  the steering reversals per metre); then V0, V2 and the 100 Hz odometry transform again.
