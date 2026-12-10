@@ -7,8 +7,10 @@ with an offset, the offset is applied. The pose is turned into the course frame 
 the course's sim.world_pose. Roll and pitch are the model's.
 
 GazeboWorld spawns and removes the scenario's boxes through the world's create and remove
-services, each request in a process of its own (see _request). Both need the session's
-Gazebo partition (GZ_PARTITION, GZ_IP) in the environment before the first gz node is made.
+services, each request in a process of its own (see _request), and moves them through the
+world's set_pose service from one long-lived helper process (see move). All need the
+session's Gazebo partition (GZ_PARTITION, GZ_IP) in the environment before the first gz node
+is made.
 
 Without this feed the runner does not run, which also keeps it off a real rover.
 """
@@ -130,12 +132,72 @@ print('ANSWER', ('true' if rep.data else 'false') if ok else 'none', flush=True)
 """
 
 
+# The pose helper of GazeboWorld.move: one set_pose request per line "name x y yaw" (world
+# frame) on stdin, one line "ANSWER true|false|none" per request on stdout.
+_POSE_CHILD = r"""
+import math, sys
+from gz.transport13 import Node
+from gz.msgs10.boolean_pb2 import Boolean
+from gz.msgs10.pose_pb2 import Pose
+service, timeout_ms = sys.argv[1], int(sys.argv[2])
+node = Node()
+for line in sys.stdin:
+    name, x, y, yaw = line.split()
+    req = Pose()
+    req.name = name
+    req.position.x, req.position.y = float(x), float(y)
+    req.orientation.z, req.orientation.w = math.sin(float(yaw) / 2.0), math.cos(float(yaw) / 2.0)
+    ok, rep = node.request(service, req, Pose, Boolean, timeout_ms)
+    print('ANSWER', ('true' if rep.data else 'false') if ok else 'none', flush=True)
+"""
+
+
 class GazeboWorld:
-    """Spawns and removes the scenario's boxes (static models) in the running world."""
+    """Spawns, moves and removes the scenario's boxes in the running world."""
 
     def __init__(self, world: str, course_in_world: Tuple[float, float, float]):
         self.world = world
         self._wp = course_in_world
+        self._pose_proc: Optional[subprocess.Popen] = None
+        self.pose_answers: Dict[str, int] = {'sent': 0, 'true': 0, 'false': 0, 'none': 0}
+
+    def move(self, model_name: str, x: float, y: float, yaw: float) -> None:
+        """Set a box's pose (course frame) without waiting for the answer. The requests go to one
+        helper process started on first use (a process per request, as _request does, starts a
+        Python interpreter and a gz node each time: too slow for a pose every 0.05 s); measured in an isolated gz-sim 8.11: about 1 ms per request, the pose
+        feed shows the new pose about 0.017 s of sim time later (one pose message)."""
+        if self._pose_proc is None:
+            self._pose_proc = subprocess.Popen(
+                [sys.executable, '-u', '-c', _POSE_CHILD, f'/world/{self.world}/set_pose', '1000'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            threading.Thread(target=self._read_answers, args=(self._pose_proc,), daemon=True).start()
+        if self._pose_proc.poll() is not None:
+            raise WorldError(f'the pose helper for /world/{self.world}/set_pose has ended '
+                             f'(exit code {self._pose_proc.returncode})')
+        wx, wy, wyaw = compose(self._wp, (x, y, yaw))
+        try:
+            self._pose_proc.stdin.write(f'{model_name} {wx:.4f} {wy:.4f} {wyaw:.6f}\n')
+            self._pose_proc.stdin.flush()
+        except (BrokenPipeError, OSError) as e:
+            raise WorldError(f'the pose helper for /world/{self.world}/set_pose does not take requests: {e}')
+        self.pose_answers['sent'] += 1
+
+    def _read_answers(self, proc):
+        for line in proc.stdout:
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == 'ANSWER' and parts[1] in self.pose_answers:
+                self.pose_answers[parts[1]] += 1
+
+    def close(self) -> None:
+        """End the pose helper (if one was started)."""
+        p, self._pose_proc = self._pose_proc, None
+        if p is None:
+            return
+        try:
+            p.stdin.close()
+            p.wait(timeout=5.0)
+        except Exception:   # noqa: BLE001 - closing must not fail the result
+            p.kill()
 
     @staticmethod
     def _request(kind: str, service: str, req, timeout_ms: int) -> Optional[bool]:

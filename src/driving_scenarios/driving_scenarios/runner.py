@@ -30,6 +30,11 @@ keeps PX4 from driving, or a disarm by PX4 itself), and a drive that does not re
 to drive at 0.1 m/s or more, the rover still for 2 s of sim time); result.json then has
 px4_failure, which run_scenario.sh --all reads.
 
+A box moved by move_entity goes along its path in sim time, one pose every MOVE_PERIOD_S; it
+halts while its next pose would bring it within MOVE_HALT_M of the rover's outline and goes
+on once it would not (result.json "moves" says when): a model pushed into the rover by pose
+commands could throw the rover over. The verdicts see the true clearance from the pose feed.
+
 Sim time comes from Gazebo's pose feed; durations and timeouts are sim seconds. The rover,
 the pose feed, the world (boxes) and the lane model are objects with small interfaces
 (rover.RosRover, truth.GazeboTruth, truth.GazeboWorld, course_map's LaneModel), so tests
@@ -55,6 +60,8 @@ from .triggers import STAND_STILL_SPEED_MPS, EventState, Snapshot, StandStillClo
 VERDICT_CODES = {'PASS': 0, 'FAIL': 1, 'ABORTED': 2, 'NOT RUN': 3}
 
 SAMPLE_PERIOD_S = 0.05        # 20 Hz of sim time
+MOVE_PERIOD_S = 0.05          # a moving box gets a new pose this often (sim s)
+MOVE_HALT_M = 0.02            # a moving box halts when its next pose is this near the rover's outline
 UPRIGHT_DEG = 5.0             # roll and pitch before and after a run
 TILT_ABORT_DEG = 15.0         # roll or pitch that stops a run
 LANE_ABORT_M = 0.30           # base_link this far from every lane centre stops a drive
@@ -187,6 +194,8 @@ class Runner:
         self.poll_s = poll_s
         self._print = log
         self.boxes = {e.id: (e.length_m, e.width_m) for e in scenario.entities}
+        self.box_at = {e.id: (e.pose.x, e.pose.y, e.pose.yaw) for e in scenario.entities}   # last commanded pose
+        self._moves: Dict[str, Dict[str, Any]] = {}   # entity -> its running move_entity
 
         self.samples: List[Sample] = []
         self.clearances: List[Optional[float]] = []
@@ -278,7 +287,11 @@ class Runner:
                 self._stop('the Nav2 action server navigate_to_pose disappeared')
             if self._armed_ok:
                 self._check_px4_health(px4)
-        if st.sim_t >= self._next_sample_t:
+        if self._moves:
+            self._step_moves(st)
+        # One sample per pose message: a tick that sees the same message again takes none (it
+        # would repeat the time stamp with speed 0).
+        if st.sim_t >= self._next_sample_t and (not self.samples or st.sim_t > self.samples[-1].t):
             self._take_sample(st, check)
         return st
 
@@ -313,7 +326,9 @@ class Runner:
         self.samples.append(smp)
         c = judges.clearance(smp, self.boxes) if ents else None
         self.clearances.append(None if c is None else c[0])
-        self._next_sample_t = (math.floor(st.sim_t / SAMPLE_PERIOD_S) + 1) * SAMPLE_PERIOD_S
+        # The next multiple of the period after this sample; the 1e-6 keeps a time stamp that is a
+        # multiple (138.35 / 0.05 = 2766.9999999999995) from being given as its own next time.
+        self._next_sample_t = (math.floor(st.sim_t / SAMPLE_PERIOD_S + 1e-6) + 1) * SAMPLE_PERIOD_S
         if check and self._guards and self._armed_ok:
             cmd = self.rover.command()
             reason = self._drive.update(st.sim_t, speed, cmd.linear_x if cmd else None,
@@ -780,6 +795,8 @@ class Runner:
             self._add_box(self.sc.entity(a.entity), before_story=False)
         elif a.kind == 'delete_entity':
             self._remove_box(self.sc.entity(a.entity), check=True)
+        elif a.kind == 'move_entity':
+            self._start_move(a)
         elif a.kind not in ('wait', 'acquire_position'):
             raise ValueError(f'unknown action {a.kind}')
 
@@ -803,8 +820,94 @@ class Runner:
         self.log(f'{e.id}: {e.length_m:g} x {e.width_m:g} x {e.height_m:g} m box at {e.position.label} '
                  f'{e.pose.text()}')
 
+    # -- moving boxes (move_entity) -------------------------------------------
+
+    def _start_move(self, a: Action):
+        e = self.sc.entity(a.entity)
+        if e.id not in self.added:
+            self._stop(f'move_entity {e.id}: the box is not in the world (add it first)')
+        pts = list(a.move.points)
+        here = self.box_at[e.id]
+        if math.hypot(pts[0][0] - here[0], pts[0][1] - here[1]) > 1e-3:
+            # Not where the file left it (a move before this one halted or was replaced): from here.
+            pts.insert(0, (here[0], here[1], math.atan2(pts[0][1] - here[1], pts[0][0] - here[0])))
+        cum = [0.0]
+        for p, q in zip(pts, pts[1:]):
+            cum.append(cum[-1] + math.hypot(q[0] - p[0], q[1] - p[1]))
+        rec = {'entity': e.id, 'act': self._act_label, 'start_t': self._now, 'end_t': None,
+               'length_m': cum[-1], 'speed_mps': a.move.speed_mps, 'stop_decel_mps2': a.move.stop_decel_mps2,
+               'to': list(pts[-1][:2]), 'halts': []}
+        self.result.setdefault('moves', []).append(rec)
+        self._moves[e.id] = {'rec': rec, 'pts': pts, 'cum': cum, 'v': a.move.speed_mps,
+                             'a': a.move.stop_decel_mps2, 'tau': 0.0, 'last_t': self._now,
+                             'yaw': here[2] if e.keep_yaw else None, 'halt': None}
+        self.log(f'  {e.id} moves {cum[-1]:.2f} m at {a.move.speed_mps:g} m/s to {a.move.labels[-1]}')
+
+    @staticmethod
+    def move_distance(tau: float, length: float, v: float, decel: Optional[float]) -> Tuple[float, bool]:
+        """(path covered, done) after tau seconds of moving: speed v from the start, without decel
+        to the end at once, with decel braking so that it stands at the end."""
+        if not decel:
+            d = v * tau
+            return min(d, length), d >= length - 1e-9
+        cruise = max(0.0, length - v * v / (2.0 * decel))
+        t1 = cruise / v
+        if tau <= t1:
+            return v * tau, False
+        tb = min(tau - t1, v / decel)
+        d = cruise + v * tb - 0.5 * decel * tb * tb
+        return min(d, length), tb >= v / decel - 1e-9 or d >= length - 1e-9
+
+    @staticmethod
+    def move_pose(m: Dict[str, Any], d: float) -> Tuple[float, float, float]:
+        pts, cum = m['pts'], m['cum']
+        i = 0
+        while i < len(cum) - 2 and cum[i + 1] < d:
+            i += 1
+        seg = cum[i + 1] - cum[i]
+        f = 0.0 if seg <= 0.0 else min(1.0, max(0.0, (d - cum[i]) / seg))
+        (x0, y0, h), (x1, y1, _) = pts[i], pts[i + 1]
+        return x0 + f * (x1 - x0), y0 + f * (y1 - y0), h if m['yaw'] is None else m['yaw']
+
+    def _step_moves(self, st):
+        """Every MOVE_PERIOD_S of sim time: the next pose of each moving box, unless that pose
+        would come within MOVE_HALT_M of the rover's outline (then it halts there)."""
+        rover = None
+        for eid, m in list(self._moves.items()):
+            dt = st.sim_t - m['last_t']
+            if dt < MOVE_PERIOD_S - 1e-6:
+                continue
+            m['last_t'] = st.sim_t
+            d, done = self.move_distance(m['tau'] + dt, m['cum'][-1], m['v'], m['a'])
+            x, y, yaw = self.move_pose(m, d)
+            rover = rover or judges.rover_outline(st.x, st.y, st.yaw)
+            gap = judges.polygon_distance(rover, judges.box_outline(x, y, yaw, *self.boxes[eid]))
+            if gap <= MOVE_HALT_M:
+                if m['halt'] is None:
+                    m['halt'] = {'t': st.sim_t, 'until': None, 'clearance_m': gap}
+                    m['rec']['halts'].append(m['halt'])
+                    self.log(f'  {eid} halts: its next pose is {gap:.3f} m from the rover '
+                             f'(halts at {MOVE_HALT_M:g} m)')
+                continue
+            if m['halt'] is not None:
+                m['halt']['until'] = st.sim_t
+                m['halt'] = None
+                self.log(f'  {eid} goes on')
+            m['tau'] += dt
+            try:
+                self.world.move(ENTITY_PREFIX + eid, x, y, yaw)
+            except Exception as ex:   # noqa: BLE001
+                self._moves.pop(eid, None)
+                self._stop(f'could not move {eid}: {ex}')
+            self.box_at[eid] = (x, y, yaw)
+            if done:
+                m['rec']['end_t'] = st.sim_t
+                del self._moves[eid]
+                self.log(f'  {eid} stands at the end of its path')
+
     def _remove_box(self, e: Entity, check: bool) -> Optional[str]:
         """Remove a box; returns a problem text (or stops the run when check)."""
+        self._moves.pop(e.id, None)
         problem = None
         try:
             self.world.remove(e.model_name)
@@ -857,6 +960,7 @@ class Runner:
         upright check. Returns what could not be done."""
         self._act_label = 'end'
         self._lane_guard = False
+        self._moves.clear()          # the boxes stand where they are
         end: Dict[str, Any] = {}
         self.result['end'] = end
         problems: List[str] = []
@@ -891,6 +995,14 @@ class Runner:
             except Exception as ex:   # noqa: BLE001
                 problems.append(f'could not remove {e.id}: {ex!r}')
         end['boxes_left'] = sorted(self.added)
+        if self.result.get('moves'):
+            end['pose_requests'] = dict(getattr(self.world, 'pose_answers', {}))
+        close = getattr(self.world, 'close', None)
+        if close is not None:
+            try:
+                close()
+            except Exception as ex:   # noqa: BLE001
+                problems.append(f'could not end the pose helper: {ex!r}')
         st = self.truth.latest()
         if st is None or self._mono() - st.wall_t > FEED_SILENT_WALL_S:
             problems.append('no pose from Gazebo for the upright check')

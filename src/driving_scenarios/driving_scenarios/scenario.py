@@ -3,7 +3,7 @@
 One scenario = one YAML file. It uses OpenSCENARIO's names where a concept matches
 (Init, Story, Act, Event, StartTrigger, StopTrigger, ConditionGroup, AcquirePositionAction,
 StandStillCondition, TraveledDistanceCondition, LanePosition, WorldPosition, AddEntityAction,
-DeleteEntityAction, BoundingBox); it is not OpenSCENARIO XML. The mapping is in the
+DeleteEntityAction, FollowTrajectoryAction, BoundingBox); it is not OpenSCENARIO XML. The mapping is in the
 package README.
 
 Every error names the file and the key and is raised before anything moves. Positions are
@@ -32,9 +32,11 @@ SPEED_PROFILES = ('any', 'rover', 'sim')
 # --lane-borrow); false: it keeps to its lane (the default of every session)
 LANE_BORROW = ('any', 'true', 'false')
 
-ACTIONS = ('acquire_position', 'wait', 'cancel_goal', 'set_position', 'add_entity', 'delete_entity')
+ACTIONS = ('acquire_position', 'wait', 'cancel_goal', 'set_position', 'add_entity', 'delete_entity', 'move_entity')
+# An act's action is what the rover does (move_entity moves a box, so it is an event's).
+ACT_ACTIONS = ('acquire_position', 'wait', 'cancel_goal', 'set_position', 'add_entity', 'delete_entity')
 # An event changes something while its act runs; it does not drive or wait itself.
-EVENT_ACTIONS = ('cancel_goal', 'set_position', 'add_entity', 'delete_entity')
+EVENT_ACTIONS = ('cancel_goal', 'set_position', 'add_entity', 'delete_entity', 'move_entity')
 CONDITIONS = ('stand_still', 'traveled_distance', 'elapsed', 'goal', 'position_state')
 
 TOP_KEYS = ('format', 'name', 'description', 'course', 'session', 'init', 'story', 'expect', 'entities')
@@ -42,7 +44,8 @@ ACT_KEYS = ('act', 'action', 'timeout_s', 'expect', 'events', 'stop_trigger')
 EVENT_KEYS = ('event', 'start_trigger', 'action')
 INIT_KEYS = ('position', 'tolerance', 'otherwise', 'timeout_s')
 TOLERANCE_KEYS = ('along_m', 'across_m', 'yaw_deg')
-ENTITY_KEYS = ('id', 'box', 'position', 'yaw_deg', 'added')
+ENTITY_KEYS = ('id', 'box', 'position', 'yaw_deg', 'added', 'keep_yaw', 'static', 'mass_kg')
+MOVE_KEYS = ('entity', 'path', 'speed_mps', 'stop_decel_mps2')
 BOX_KEYS = ('length_m', 'width_m', 'height_m')
 
 # Verdict keys (expect). Act only: they need the act's goal or target.
@@ -91,6 +94,7 @@ class Position:
     pose: Pose
     label: str                    # plain words for reports
     place: Optional[str] = None   # the place's name (kind 'place')
+    lane: Optional[Tuple[str, str, float, float]] = None   # kind 'lane': road, lane, s, offset
 
 
 @dataclass(frozen=True)
@@ -144,7 +148,8 @@ class Action:
     error: Tuple[float, float, float] = (0.0, 0.0, 0.0)   # set_position: along m, across m, yaw rad
     sigma_xy_m: Optional[float] = None          # set_position; None = the localizer's default
     sigma_yaw_deg: Optional[float] = None
-    entity: Optional[str] = None                # add_entity, delete_entity
+    entity: Optional[str] = None                # add_entity, delete_entity, move_entity
+    move: Optional['Move'] = None               # move_entity
 
     def text(self) -> str:
         if self.kind == 'acquire_position':
@@ -159,7 +164,27 @@ class Action:
             return t
         if self.kind in ('add_entity', 'delete_entity'):
             return f'{self.kind} {self.entity}'
+        if self.kind == 'move_entity':
+            m = self.move
+            return (f'move_entity {self.entity} {m.length_m:.2f} m at {m.speed_mps:g} m/s to '
+                    f'{m.labels[-1]}' + (f', braking at {m.stop_decel_mps2:g} m/s^2' if m.stop_decel_mps2 else ''))
         return self.kind
+
+
+@dataclass
+class Move:
+    """move_entity (OpenSCENARIO FollowTrajectoryAction with a polyline and a SpeedAction): the
+    box's path as a polyline from the position it starts at (course frame: x, y and the
+    heading of motion), its speed and, optionally, the deceleration it brakes at to stand at the
+    last point."""
+    points: Tuple[Tuple[float, float, float], ...] = field(repr=False)
+    labels: Tuple[str, ...]                     # the path's positions in plain words
+    speed_mps: float
+    stop_decel_mps2: Optional[float] = None
+
+    @property
+    def length_m(self) -> float:
+        return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(self.points, self.points[1:]))
 
 
 @dataclass
@@ -191,6 +216,9 @@ class Entity:
     yaw_deg: float
     pose: Pose                    # centre of the footprint and heading, course frame
     added: str                    # 'init' (before the story) or 'never' (only by add_entity)
+    keep_yaw: bool = False        # move_entity: keep the heading (a walker) instead of turning with the path
+    static: bool = True           # False: a light box the rover can push (mass_kg)
+    mass_kg: Optional[float] = None
 
     @property
     def model_name(self) -> str:
@@ -368,6 +396,12 @@ def _text(ctx, key, value, choices=None):
     return value
 
 
+def _flag(ctx, key, value):
+    if not isinstance(value, bool):
+        ctx.fail(key, f'expected true or false, got {value!r}')
+    return value
+
+
 def _ident(ctx, key, value):
     _text(ctx, key, value)
     if not value.replace('_', 'a').isalnum() or not value[0].isalpha():
@@ -433,7 +467,8 @@ def load_scenario(path: str, course_dir: Optional[str] = None) -> Scenario:
 
     resolver = _Resolver(ctx, course, layout)
     entities = _entities(ctx, data.get('entities', []), resolver)
-    entity_ids = [e.id for e in entities]
+    # Where each box is as the file goes on (its position, then the end of each move_entity).
+    entity_ids = {e.id: e.position for e in entities}
     init = _init(ctx, data['init'], resolver)
 
     story_data = data['story']
@@ -554,7 +589,23 @@ class _Resolver:
         except (CourseError, StopIteration) as e:
             ctx.fail(key, f'not on a lane of course {self.course.name}: {e}')
         label = f'lane {road}/{lane} s {s:g}' + (f' offset {offset:+.2f}' if offset else '')
-        return Position('lane', Pose(*rp.pose), label)
+        return Position('lane', Pose(*rp.pose), label, lane=(road, lane, s, offset))
+
+    def leg(self, key, a: Position, b: Position) -> List[Tuple[float, float]]:
+        """The points of one leg of a move_entity path after a: along the lane when a and b are
+        lane positions of the same lane (every STRETCH_STEP_M of road station, the offset going
+        over evenly), else straight to b."""
+        if a.lane is None or b.lane is None or a.lane[:2] != b.lane[:2]:
+            return [(b.pose.x, b.pose.y)]
+        road, lane, s0, o0 = a.lane
+        _, _, s1, o1 = b.lane
+        n = max(1, int(math.ceil(abs(s1 - s0) / STRETCH_STEP_M - 1e-9)))
+        out = []
+        for i in range(1, n + 1):
+            f = i / n
+            p = self._lane(key, {'road': road, 'lane': lane, 's': s0 + (s1 - s0) * f, 'offset': o0 + (o1 - o0) * f})
+            out.append((p.pose.x, p.pose.y))
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +681,8 @@ def _action(ctx, key, value, resolver, entity_ids, allowed) -> Action:
         if eid not in entity_ids:
             ctx.fail(k, f'unknown entity {eid!r} (entities: {", ".join(entity_ids) or "none"})')
         return Action(kind, entity=eid)
+    if kind == 'move_entity':
+        return _move(ctx, k, v, resolver, entity_ids)
     # set_position
     _mapping(ctx, k, v, ('position', 'error', 'sigma_xy_m', 'sigma_yaw_deg'), required=('position',))
     pos = resolver.position(f'{k}.position', v['position'])
@@ -644,6 +697,38 @@ def _action(ctx, key, value, resolver, entity_ids, allowed) -> Action:
     return Action(kind, position=pos, error=err, sigma_xy_m=sxy, sigma_yaw_deg=syaw)
 
 
+def _move(ctx, k, v, resolver, entity_at) -> Action:
+    """move_entity: {entity, path: [<position>, ...], speed_mps, stop_decel_mps2 (optional)}. The
+    path starts where the box is: its file position, or the end of its move before this one in
+    the file (entity_at, updated here)."""
+    _mapping(ctx, k, v, MOVE_KEYS, required=('entity', 'path', 'speed_mps'))
+    eid = _text(ctx, f'{k}.entity', v['entity'])
+    if eid not in entity_at:
+        ctx.fail(f'{k}.entity', f'unknown entity {eid!r} (entities: {", ".join(entity_at) or "none"})')
+    if not isinstance(v['path'], list) or not v['path']:
+        ctx.fail(f'{k}.path', 'expected a list of positions (at least one)')
+    speed = _number(ctx, f'{k}.speed_mps', v['speed_mps'], positive=True)
+    decel = _number(ctx, f'{k}.stop_decel_mps2', v['stop_decel_mps2'], positive=True) \
+        if 'stop_decel_mps2' in v else None
+    here = entity_at[eid]
+    xy = [(here.pose.x, here.pose.y)]
+    labels = []
+    for i, pv in enumerate(v['path']):
+        pos = resolver.position(f'{k}.path[{i}]', pv)
+        xy += resolver.leg(f'{k}.path[{i}]', here, pos)
+        labels.append(pos.label)
+        here = pos
+    xy = [p for i, p in enumerate(xy) if i == 0 or math.hypot(p[0] - xy[i - 1][0], p[1] - xy[i - 1][1]) > 1e-9]
+    if len(xy) < 2:
+        ctx.fail(f'{k}.path', f'the path does not leave where {eid} is ({entity_at[eid].label})')
+    entity_at[eid] = here
+    # Heading of motion at each point: along the leg that starts there (the last: the leg before).
+    heads = [math.atan2(b[1] - a[1], b[0] - a[0]) for a, b in zip(xy, xy[1:])]
+    heads.append(heads[-1])
+    move = Move(tuple((x, y, h) for (x, y), h in zip(xy, heads)), tuple(labels), speed, decel)
+    return Action('move_entity', entity=eid, move=move)
+
+
 def _act(ctx, key, value, resolver, entity_ids, event_names) -> Act:
     if not isinstance(value, dict):
         ctx.fail(key, f'expected an act (a mapping with act, action, ...), got {value!r}')
@@ -651,7 +736,7 @@ def _act(ctx, key, value, resolver, entity_ids, event_names) -> Act:
         key = f'{key} (act {_ident(ctx, f"{key}.act", value["act"])})'
     _mapping(ctx, key, value, ACT_KEYS, required=('act', 'action'))
     name = value['act']
-    action = _action(ctx, f'{key}.action', value['action'], resolver, entity_ids, ACTIONS)
+    action = _action(ctx, f'{key}.action', value['action'], resolver, entity_ids, ACT_ACTIONS)
     has_goal = action.kind == 'acquire_position'
 
     events = []
@@ -807,10 +892,19 @@ def _entities(ctx, value, resolver) -> List[Entity]:
         pos = resolver.position(f'{key}.position', e['position'])
         yaw_deg = _number(ctx, f'{key}.yaw_deg', e.get('yaw_deg', 0.0))
         added = _text(ctx, f'{key}.added', e.get('added', 'init'), ('init', 'never'))
+        keep_yaw = _flag(ctx, f'{key}.keep_yaw', e.get('keep_yaw', False))
+        static = _flag(ctx, f'{key}.static', e.get('static', True))
+        mass = None
+        if not static:
+            if 'mass_kg' not in e:
+                ctx.fail(f'{key}.mass_kg', 'missing: a box with static: false needs its mass')
+            mass = _number(ctx, f'{key}.mass_kg', e['mass_kg'], positive=True)
+        elif 'mass_kg' in e:
+            ctx.fail(f'{key}.mass_kg', 'only for a box with static: false (a static box does not move)')
         # yaw_deg turns the box against the position's heading (a lane position: the lane's).
         yaw = pos.pose.yaw + math.radians(yaw_deg)
         pose = Pose(pos.pose.x, pos.pose.y, math.atan2(math.sin(yaw), math.cos(yaw)))
-        out.append(Entity(eid, size[0], size[1], size[2], pos, yaw_deg, pose, added))
+        out.append(Entity(eid, size[0], size[1], size[2], pos, yaw_deg, pose, added, keep_yaw, static, mass))
     return out
 
 

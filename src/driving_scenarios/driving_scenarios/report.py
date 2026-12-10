@@ -126,6 +126,12 @@ def table(result: Dict[str, Any]) -> str:
             out.append(' ' * (sum(widths[:4]) + 8) + f'({note})')
     if result.get('stack_parameters'):
         out.append(f'stack: {stack_text(flat_params(result["stack_parameters"]))}')
+    for m in result.get('moves', []):
+        if m.get('halts'):
+            first = m['halts'][0]
+            out.append(f'{m["entity"]} halted {len(m["halts"])} time{"s" if len(m["halts"]) > 1 else ""} so as not '
+                       f'to drive into the rover (first at {first["t"]:.1f} s, its next pose '
+                       f'{first["clearance_m"]:.3f} m from the rover)')
     rtf = story.get('real_time_factor')
     if rtf is not None:
         out.append(f'real-time factor of the story: {rtf:.2f} (sim s per wall s)')

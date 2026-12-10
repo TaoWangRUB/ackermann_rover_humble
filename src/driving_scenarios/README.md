@@ -143,6 +143,15 @@ entities:                       # optional: boxes on the course
     position: {lane: {road: loop, lane: forward, s: 3.5, offset: 0.0}}   # centre of the footprint
     yaw_deg: 0.0                # against the position's heading (a lane's direction), default 0
     added: init                 # init (default): before the story; never: only by add_entity
+  - id: walker                  # a box that moves (move_entity below)
+    box: {length_m: 0.10, width_m: 0.10, height_m: 0.30}
+    position: {course: {x: 0.0, y: 2.6, yaw_deg: 0.0}}
+    keep_yaw: true              # move_entity keeps its heading (default false: it turns with its path)
+  - id: crate                   # a light box the rover can push
+    box: {length_m: 0.30, width_m: 0.30, height_m: 0.08}
+    position: {lane: {road: loop, lane: forward, s: 2.5}}
+    static: false               # default true: a static box does not move when the rover touches it
+    mass_kg: 0.5                # with static: false only, and then required
 init:
   position: {place: start}      # where base_link must stand when the story starts
   tolerance: {along_m: 0.20, across_m: 0.06, yaw_deg: 10}     # the defaults
@@ -164,6 +173,10 @@ story:                          # the acts, in order
       - event: operator_cancels
         start_trigger: [[{traveled_distance: 2.0}]]
         action: cancel_goal
+      - event: walker_crosses   # a box moves along a path (events only)
+        start_trigger: [[{elapsed: 1.0}]]
+        action: {move_entity: {entity: walker, path: [{course: {x: 0.0, y: 1.4, yaw_deg: 0.0}}],
+                               speed_mps: 0.15, stop_decel_mps2: 3.0}}   # stop_decel optional
     stop_trigger: [[{goal: done}, {stand_still: 1.0}]]       # optional; this is the default
     timeout_s: 180
     expect: {goal: canceled}
@@ -213,12 +226,37 @@ Actions:
 | `{set_position: {position, error: {along_m, across_m, yaw_deg}, sigma_xy_m, sigma_yaw_deg}}` | none | publishes `/course_localizer/initial_pose` (error and sigmas optional; the error is along and across the position's heading) |
 | `{add_entity: ID}` | `AddEntityAction` | adds the box to Gazebo (static model with collision and visual) |
 | `{delete_entity: ID}` | `DeleteEntityAction` | removes it from Gazebo |
+| `{move_entity: {entity, path, speed_mps, stop_decel_mps2}}` | `FollowTrajectoryAction` (a `Polyline` trajectory) with a `SpeedAction` (step shape: the speed from the start) | moves the box from where it is through the path's positions at the speed, in sim time (below) |
 
-Events take `cancel_goal`, `set_position`, `add_entity` and `delete_entity`. There is no teleport:
-moving the model would break odometry and SLAM, which stay real; `init` checks where the rover is,
-or drives it there.
+Events take `cancel_goal`, `set_position`, `add_entity`, `delete_entity` and `move_entity`; an act's
+action is what the rover does, so `move_entity` is an event's only. There is no teleport of the
+rover: moving its model would break odometry and SLAM, which stay real; `init` checks where the
+rover is, or drives it there.
 
-Entities: OpenSCENARIO `Entities` / `MiscObject` (category obstacle), sizes as a `BoundingBox`.
+`move_entity`: the box goes from where it is (its file position, or where an earlier move left
+it) through the path's positions, at `speed_mps` from the start. A leg between two lane positions
+of the same lane follows the lane (the offset goes over evenly); any other leg is straight in the
+course frame. The box's heading follows its direction of motion, unless the entity has
+`keep_yaw: true` (a walker). Without `stop_decel_mps2` it stops at the last position at once; with
+it, it brakes at that rate so that it stands at the last position. It stays where it stopped; the
+move goes on across acts until it ends, the box is removed, or the run ends. The runner sends a new
+pose every 0.05 s of sim time through the world's `set_pose` service (`/world/<world>/set_pose`,
+from one helper process, as gz.transport's Python request holds the GIL; measured in an isolated
+gz-sim 8.11: about 1 ms a request, the pose feed shows the new pose 0.017 s of sim time later). A
+static box moved this way takes its collision along. `result.json` has a `moves` list (start, end,
+length, halts) and, at the end, the counts of the `set_pose` answers.
+
+Safety stop of a moving box: it never drives into the rover. Before each new pose the runner
+measures the clearance between the box's footprint there and the rover's outline (as
+`min_clearance_m` does); at 0.02 m or less the box halts where it is, and it goes on once its next
+pose would be farther. A static model pushed into the rover by pose commands could throw the rover
+over and spoil the session; in this Gazebo a box moved into a resting body also passes through it
+without pushing it. The verdicts still see the true clearance (a box halted at 0.03 m fails a
+0.05 m limit). The log and the result's table say when a box halted, and where.
+
+Entities: OpenSCENARIO `Entities` / `MiscObject` (category obstacle), sizes as a `BoundingBox`;
+other road users (a car, a walker) are boxes too, moved by `move_entity`. `static: false` with
+`mass_kg` makes a light box (a solid box's inertia) the rover can push instead of a fixed step.
 The runner adds them through the world's create service (`/world/<world>/create`, an SDF model
 named `scenario_<id>`) and removes them through `/world/<world>/remove`, in the session's Gazebo
 partition, and checks that the model appeared in or left the pose feed. The box stands on the
@@ -291,5 +329,11 @@ oncoming lane", "back in the own lane"); the runner does not count those lines.
 
 ## What this package does not cover
 
-Parking, other road users, moving obstacles (boxes are static), stop lines other than through
+Other road users as anything but boxes (a box moved along a path), stop lines other than through
 goals, and real rovers.
+
+Heights are not scaled with the course. The hall course is about 1:9 of a road (lane 0.40 m
+against 3.5 m), and the scenarios divide the speeds of other road users by 9 (times kept equal), but
+a box stands for a person or a car only if it reaches above the depth camera's scan plane (0.221 m
+above the floor, where `/scan` is taken). A person scaled 1:9 (0.20 m) would be below that plane
+and invisible to the rover; the walkers are 0.30 m high for that reason.

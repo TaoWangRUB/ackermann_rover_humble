@@ -69,6 +69,7 @@ class FakeWorld:
         self.sim = sim
         self.spawned = []
         self.removed = []
+        self.moves = []            # (sim t, model, x, y, yaw) of each pose request
         self.fail_spawn = False
 
     def spawn(self, entity):
@@ -76,6 +77,12 @@ class FakeWorld:
             raise RuntimeError('create refused')
         self.spawned.append(entity.model_name)
         self.sim.boxes[entity.model_name] = (entity.pose.x, entity.pose.y, entity.pose.yaw)
+
+    def move(self, name, x, y, yaw):
+        self.moves.append((self.sim.t, name, x, y, yaw))
+        if name not in self.sim.boxes:
+            raise RuntimeError(f'no model {name}')
+        self.sim.boxes[name] = (x, y, yaw)
 
     def remove(self, name):
         self.removed.append(name)
