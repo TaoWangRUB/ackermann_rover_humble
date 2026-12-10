@@ -20,13 +20,45 @@
 // point more than half a cycle's travel ahead, and every re-plan put the stop
 // point at its new position: it crept into the obstacle, more so at short
 // control periods.
+//
+// Lane borrowing (params.borrow.enabled): each path gets a lane corridor
+// (lane_corridor.hpp) and the planner samples end offsets across it, so a
+// blocked lane is passed through the oncoming lane where that is allowed. A
+// borrow starts when a plan ends outside the own lane and ends when the plan
+// ends inside it again and the body is back in the own lane.
+//
+// A single plan that sees an obstacle never moves the rover out of its lane:
+// end offsets outside the own lane are offered only after every plan for
+// borrow.confirm_s has found the own lane blocked (no own-lane candidate free
+// of contact, so the plan is the obstacle stop) with the first contact within
+// borrow.confirm_station_tolerance_m of the same station. One plan with the
+// own lane free starts the count again. Until then the rover approaches and
+// brakes for the stop as without borrowing, at no more than
+// borrow.max_speed_mps. A borrow that has started goes on as long as it is
+// needed; the return needs no confirmation.
+//
+// During a borrow the held trajectory stays the plan until a valid one replaces
+// it: when a re-plan finds no valid candidate in the corridor, the held
+// trajectory is kept if it is still free of contact and inside the corridor
+// over the checked length, else the rover stops on it before its first pose
+// in contact or out of the corridor (obstacle_stop_margin_m before it, at no
+// more than borrow.max_speed_mps). It is re-checked every cycle as always.
+// Without this the plan on the own end offsets took over (from the held
+// state, at the full target speed) and could leave the road.
+//
+// With lane borrowing the planner also keeps a clearance where it can: the
+// caller's band check (the footprint grown by borrow.pass_clearance_m) ranks
+// the candidates free of contact, inside the own lane as well. The held
+// trajectory's check and the obstacle stop use the plain footprint.
 #ifndef FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_HPP_
 #define FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_HPP_
 
+#include <limits>
 #include <string>
 #include <vector>
 
 #include "frenet_pursuit_controller/frenet_planner.hpp"
+#include "frenet_pursuit_controller/lane_corridor.hpp"
 #include "frenet_pursuit_controller/pure_pursuit.hpp"
 #include "frenet_pursuit_controller/reference_line.hpp"
 
@@ -47,6 +79,8 @@ struct FrenetPursuitParams
   ReferenceLineParams reference;
   PlannerParams planner;
   PurePursuitParams pursuit;
+  /// Passing a blocked lane through the oncoming lane; off by default.
+  LaneBorrowParams borrow;
   /// Control period: 1 / controller_frequency until the plugin has measured it.
   double control_period_s{0.1};
   int replan_every_n_cycles{5};
@@ -115,6 +149,24 @@ struct StepResult
   double cycle_time_us{0.0};   ///< wall time of this step
   double plan_time_us{0.0};    ///< of which re-planning
   PlanStats plan_stats;
+  double d_end{0.0};           ///< end offset of the held trajectory
+  /// With a lane corridor, on re-plan cycles: base_link's offset range at the rover for the
+  /// body parallel to the reference (NaN otherwise).
+  double corridor_min{std::numeric_limits<double>::quiet_NaN()};
+  double corridor_max{std::numeric_limits<double>::quiet_NaN()};
+  bool borrowing{false};       ///< between a borrow start and the return to the own lane
+  bool borrow_started{false};  ///< this cycle's plan leaves the own lane
+  bool back_in_lane{false};    ///< this cycle the rover is back in its own lane after a borrow
+  /// During a borrow this cycle's re-plan found no valid candidate: the held trajectory was
+  /// kept (free and inside the corridor), or the rover stops on it (held_stop).
+  bool held_kept{false};
+  bool held_stop{false};
+  /// Re-plan cycles while not borrowing: the own lane is blocked, for how long every plan has
+  /// found it blocked at the same station, and whether this plan was then made with the
+  /// oncoming lane allowed.
+  bool own_lane_blocked{false};
+  double blocked_for_s{0.0};
+  bool borrow_confirmed{false};
 };
 
 class FrenetPursuit
@@ -127,8 +179,9 @@ public:
 
   /// New path (points in the path frame). Returns an empty string on success,
   /// else the reason it is refused (reversal, too short). An identical path is
-  /// accepted without a re-plan.
-  std::string setPath(const std::vector<Point2> & points);
+  /// accepted without a re-plan. borrow_on_path false: the oncoming lane is not
+  /// used on this path (the no-borrow zones are not known in its frame).
+  std::string setPath(const std::vector<Point2> & points, bool borrow_on_path = true);
   bool hasPath() const {return ref_.valid();}
 
   /// Absolute speed limit in m/s; 0 or less: none.
@@ -138,8 +191,14 @@ public:
   void setControlPeriod(double period_s);
   double speedLimit() const {return speed_limit_;}
 
-  /// One control cycle: pose in the path frame, measured speed and yaw rate.
-  StepResult step(const Pose2 & pose, double v, double yaw_rate, const CollisionFn & collides);
+  /// One control cycle: pose in the path frame, measured speed and yaw rate. t_s: the time of
+  /// this cycle in seconds (for the borrow confirmation); NaN: counted in control periods.
+  /// in_band: the footprint grown by borrow.pass_clearance_m touches an obstacle (used only
+  /// with lane borrowing; empty: no band).
+  StepResult step(
+    const Pose2 & pose, double v, double yaw_rate, const CollisionFn & collides,
+    double t_s = std::numeric_limits<double>::quiet_NaN(),
+    const CollisionFn & in_band = CollisionFn());
 
   /// Forget path, trajectory and stop state.
   void reset();
@@ -147,6 +206,8 @@ public:
   const ReferenceLine & reference() const {return ref_;}
   const Trajectory & trajectory() const {return held_;}
   bool hasTrajectory() const {return held_.valid;}
+  const LaneCorridor & corridor() const {return corridor_;}
+  bool borrowing() const {return borrowing_;}
 
   /// The held trajectory as poses from s_from on, every step metres, up to
   /// the horizon (at least min_length) and at most max_points.
@@ -161,6 +222,15 @@ private:
   FrenetPlanner planner_;
   ReferenceLine ref_;
   std::vector<Point2> path_points_;
+  LaneCorridor corridor_;
+  bool borrow_on_path_{true};
+  bool borrowing_{false};
+  // Borrow confirmation: every plan since blocked_since_s_ found the own lane blocked, the
+  // first of them at blocked_station_.
+  bool blocked_{false};
+  double blocked_since_s_{0.0};
+  double blocked_station_{0.0};
+  double clock_s_{0.0};   // cycle time when the caller gives none
   Trajectory held_;
   bool new_path_{false};
   bool speed_limit_changed_{false};

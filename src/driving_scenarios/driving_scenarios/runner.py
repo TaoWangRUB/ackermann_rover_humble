@@ -97,6 +97,10 @@ STACK_PARAMETERS = (
     'controller_server/FollowLane.latency_s',
     'controller_server/FollowLane.speed_latency_s',
     'controller_server/FollowLane.obstacle_stop_margin_m',
+    'controller_server/FollowLane.collision_check_length_m',
+    'controller_server/FollowLane.lane_borrow',
+    'controller_server/FollowLane.borrow_max_speed_mps',
+    'controller_server/FollowLane.pass_clearance_m',
     'controller_server/FollowPath.vx_max',
     'controller_server/FollowPath.vx_min',
     'velocity_smoother/smoothing_frequency',
@@ -135,12 +139,29 @@ def session_misfits(sc: Scenario, session: Dict[str, str], environ: Dict[str, st
     sp = session.get('SPEED_PROFILE', '')
     if sc.session.speed_profile != 'any' and sp != sc.session.speed_profile:
         out.append(f'speed profile: the scenario needs {sc.session.speed_profile}, the session runs {sp or "?"}')
+    lb = session.get('LANE_BORROW', '')
+    if sc.session.lane_borrow != 'any' and lb != sc.session.lane_borrow:
+        out.append(f'lane borrow: the scenario needs {sc.session.lane_borrow}, the session runs {lb or "?"}')
     for env_key, key, what in (('ROS_DOMAIN_ID', 'DOMAIN', 'ROS domain'),
                                ('GZ_PARTITION', 'GZ_PARTITION', 'Gazebo partition')):
         if environ.get(env_key, '') != session.get(key, ''):
             out.append(f'{what}: the runner has {environ.get(env_key, "") or "none"}, '
                        f'the session {session.get(key, "") or "none"}')
     return out
+
+
+def lane_borrow_misfit(sc: Scenario, params: Dict[str, Any]) -> Optional[str]:
+    """The lane controller's own lane_borrow parameter against the scenario's need (session.env
+    says what the session was started with; this is what the running stack does). A stack
+    without the parameter (built before lane borrowing) keeps to its lane: it fits false."""
+    if sc.session.lane_borrow == 'any':
+        return None
+    v = params.get('controller_server/FollowLane.lane_borrow')
+    want = sc.session.lane_borrow == 'true'
+    if (v is True) == want:
+        return None
+    return (f'the lane controller does not do what the scenario needs: controller_server/FollowLane.lane_borrow '
+            f'is {"not read" if v is None else v}, the scenario needs lane_borrow {sc.session.lane_borrow}')
 
 
 def _wrap(a: float) -> float:
@@ -483,6 +504,9 @@ class Runner:
         misfit = session_misfits(self.sc, self.session, self.environ)
         if misfit:
             raise NotRun('the session does not fit the scenario: ' + '; '.join(misfit))
+        stack_misfit = lane_borrow_misfit(self.sc, self.params)
+        if stack_misfit:
+            raise NotRun(stack_misfit)
         for name in sorted(n for n in st.names if n.startswith(ENTITY_PREFIX)):
             self.log(f'removing {name}, left in Gazebo by an earlier run')
             try:

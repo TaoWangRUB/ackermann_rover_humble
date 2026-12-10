@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from course_map.geometry import ROVER_FRONT_M, ROVER_HALF_WIDTH_M, ROVER_REAR_M
 from course_map.lane_deviation import percentile, stop_error as _stop_error, summarise
 
-from .scenario import ParamRef, Pose, Trigger, trigger_text
+from .scenario import STRETCH_REACH_M, LaneStretch, ParamRef, Pose, Trigger, trigger_text
 from .triggers import STAND_STILL_SPEED_MPS, Snapshot, StandStillClock, trigger_true
 
 # Lane deviation counts samples faster than this, as scripts/lane_deviation.py of course_map
@@ -356,6 +356,64 @@ def clearance_by_recovery(samples: Sequence[Sample], boxes) -> List[Dict[str, An
 
 
 # ---------------------------------------------------------------------------
+# The rover's outline against a named lane (corner_offset)
+# ---------------------------------------------------------------------------
+
+def _project(pts, x, y) -> Tuple[float, float, float, bool]:
+    """Nearest point of a polyline [(x, y, s)] to (x, y): (distance, signed offset left of
+    the polyline's direction, s there, whether the point lies past one of the polyline's ends).
+    The offset is taken across the nearest segment's line, so a point just past an end still
+    gets its sideways offset."""
+    best = None
+    last = len(pts) - 2
+    for i, ((ax, ay, as_), (bx, by, bs)) in enumerate(zip(pts, pts[1:])):
+        ex, ey = bx - ax, by - ay
+        L2 = ex * ex + ey * ey
+        u = 0.0 if L2 == 0.0 else ((x - ax) * ex + (y - ay) * ey) / L2
+        uc = min(1.0, max(0.0, u))
+        d = math.hypot(x - ax - uc * ex, y - ay - uc * ey)
+        if best is None or d < best[0]:
+            off = 0.0 if L2 == 0.0 else (ex * (y - ay) - ey * (x - ax)) / math.sqrt(L2)
+            past = (i == 0 and u < 0.0) or (i == last and u > 1.0)
+            best = (d, off, as_ + uc * (bs - as_), past)
+    return best
+
+
+def corner_offsets(samples: Sequence[Sample], stretch: LaneStretch) -> Dict[str, Any]:
+    """How far the corners of the rover's outline got from a named lane's centre, over the
+    samples whose base_link is on the stretch (its nearest point on the lane's centre line lies
+    between from_s and to_s, and it is within STRETCH_REACH_M of it). Offsets are across the
+    lane, left of its travel direction positive: 'left_m' is the largest offset of any corner
+    to the left, 'right_m' the largest to the right (as a positive number). Also reported: the
+    path driven while a corner was beyond the inner face of the line on the lane's left (on a
+    two-lane road the centre line) and the road stations of the first and last such sample."""
+    pts = stretch.points
+    out: Dict[str, Any] = {'n': 0, 'far': 0, 'left_m': None, 'right_m': None,
+                           'beyond_left_line_m': 0.0, 'beyond_left_line_from_s': None,
+                           'beyond_left_line_to_s': None}
+    for s in samples:
+        p = _project(pts, s.x, s.y)
+        if p[3]:
+            continue          # base_link before or after the stretch
+        if p[0] > STRETCH_REACH_M:
+            out['far'] += 1
+            continue
+        out['n'] += 1
+        offs = [_project(pts, cx, cy)[1] for cx, cy in rover_outline(s.x, s.y, s.yaw)]
+        left, right = max(offs), -min(offs)
+        if out['left_m'] is None or left > out['left_m']:
+            out.update(left_m=left, left_t=s.t, left_s=p[2])
+        if out['right_m'] is None or right > out['right_m']:
+            out.update(right_m=right, right_t=s.t, right_s=p[2])
+        if left > stretch.left_line_face_m:
+            out['beyond_left_line_m'] += s.step
+            if out['beyond_left_line_from_s'] is None:
+                out['beyond_left_line_from_s'] = p[2]
+            out['beyond_left_line_to_s'] = p[2]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Verdicts
 # ---------------------------------------------------------------------------
 
@@ -504,6 +562,34 @@ def _v_forward_after_stop(spec, inp: JudgeInput):
                     {'stop_t': f['stop_t'], 'stop_x': f['stop_x'], 'stop_y': f['stop_y']})]
 
 
+def _v_corner_offset(stretches, inp: JudgeInput):
+    """The rover's outline corners against a named lane's centre, per stretch: the largest
+    offset to the left and to the right, each against its limit."""
+    out = []
+    for st in stretches:
+        c = corner_offsets(inp.samples, st)
+        extra = {k: c[k] for k in ('n', 'beyond_left_line_m', 'beyond_left_line_from_s', 'beyond_left_line_to_s')}
+        extra['left_line_face_m'] = st.left_line_face_m
+        beyond = ''
+        if c['beyond_left_line_m'] > 0.0 or c['beyond_left_line_from_s'] is not None:
+            beyond = (f'; beyond the left line\'s face ({st.left_line_face_m:.3f} m) for '
+                      f'{c["beyond_left_line_m"]:.2f} m of path, road s {c["beyond_left_line_from_s"]:.2f} to '
+                      f'{c["beyond_left_line_to_s"]:.2f}')
+        for side, limit in (('left', st.left_max_m), ('right', st.right_max_m)):
+            if limit is None:
+                continue
+            key = f'corner_offset {st.label} {side}'
+            if not c['n']:
+                why = 'no sample on the stretch' + (f' ({c["far"]} farther than {STRETCH_REACH_M:g} m from the lane)'
+                                                    if c['far'] else '')
+                out.append(Verdict(key, None, f'<= {limit:g}', False, why, extra))
+                continue
+            v = c[f'{side}_m']
+            note = f'at sim {c[side + "_t"]:.1f} s, road s {c[side + "_s"]:.2f}; {c["n"]} samples' + beyond
+            out.append(Verdict(key, v, f'<= {limit:g}', v <= limit + 1e-12, note, extra))
+    return out
+
+
 VERDICTS: Dict[str, Callable[[Any, JudgeInput], List[Verdict]]] = {
     'goal': _v_goal,
     'error_code': _v_error_code,
@@ -520,6 +606,7 @@ VERDICTS: Dict[str, Callable[[Any, JudgeInput], List[Verdict]]] = {
     'min_clearance_m': _v_clearance,
     'clearance_at': _v_clearance_at,
     'forward_after_stop': _v_forward_after_stop,
+    'corner_offset': _v_corner_offset,
 }
 
 

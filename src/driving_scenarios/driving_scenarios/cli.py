@@ -142,7 +142,8 @@ def describe(sc: Scenario) -> List[str]:
     lines = {'SCENARIO_NAME': sc.name, 'SCENARIO_COURSE': sc.course, 'SCENARIO_INIT_PLACE': init_place,
              'SCENARIO_START_PLACE': start, 'SCENARIO_LANE_CONTROLLER': sc.session.lane_controller,
              'SCENARIO_COURSE_MARKERS': sc.session.course_markers,
-             'SCENARIO_SPEED_PROFILE': sc.session.speed_profile}
+             'SCENARIO_SPEED_PROFILE': sc.session.speed_profile,
+             'SCENARIO_LANE_BORROW': sc.session.lane_borrow}
     return [f'{k}={shlex.quote(v)}' for k, v in lines.items()]
 
 

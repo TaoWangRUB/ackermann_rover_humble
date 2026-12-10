@@ -1,0 +1,166 @@
+## ADDED Requirements
+
+### Requirement: Lane borrowing is off by default
+The lane controller `FollowLane` SHALL pass a blocked lane through the oncoming lane only when its parameter `lane_borrow` is true; the package default SHALL be false. With `lane_borrow` false the planner SHALL sample only `lateral_end_offsets_m`, SHALL check no planning clearance and SHALL behave exactly as without this change.
+
+#### Scenario: Package defaults
+- **WHEN** the plugin is configured with no parameters set
+- **THEN** `lane_borrow` SHALL be false and every earlier closed-loop and plugin test SHALL give the same lane, stop and curvature numbers as before
+
+### Requirement: End offsets sampled across a lane corridor
+With `lane_borrow` true and the lane geometry known, every plan SHALL sample end offsets k * `lateral_sample_step_m` (0.05 m) for every k whose offset keeps the body outline, parallel to the reference at the rover's station, inside the corridor, each with every horizon from `horizon_min_s` to `horizon_max_s`. The corridor SHALL bound every corner of the body outline (front `outline_front_m`, rear `outline_rear_m`, half width `outline_half_width_m` from base_link) by the inner faces of the painted lines less `line_margin_m`: on the own lane's outer side its edge line, on the oncoming side the centre line, or where borrowing is allowed the oncoming lane's edge line. The corners SHALL be checked at every checked pose of a candidate.
+
+#### Scenario: Hall lanes on a straight
+- **WHEN** the lanes are 0.40 m wide with 0.02 m lines and the oncoming lane is on the left
+- **THEN** base_link's offsets SHALL lie between -0.083 m and +0.083 m in the own lane and up to +0.483 m with borrowing, and a plan SHALL have 11 end offsets times 13 horizons
+
+#### Scenario: Corner model on the half circles
+- **WHEN** the corners of the body are placed along the hall lap's reference line
+- **THEN** their offsets SHALL be within 0.1 mm of the exact projection on the half circles
+
+### Requirement: Only as far as needed
+Candidates SHALL be walked in this order: the smallest |end offset| first, at equal |end offset| the one away from the oncoming lane, then the lowest cost. A candidate SHALL be valid when it is within the curvature and lateral acceleration limits (with its own curvature), free of contact with the costmap's footprint over `collision_check_length_m`, and inside the corridor. The first valid candidate that keeps the planning clearance at every checked pose SHALL be chosen; if every valid candidate has a pose inside the clearance, the valid candidate with the fewest such poses SHALL be chosen, the first in walk order among equals. A candidate from inside the own lane to an end offset inside it SHALL keep the body inside the own lane. Where none of the candidates to one end offset is within the limits and they keep the rover in its lane (no move-out, not the way back during a borrow), the least violating of them SHALL count as within the limits, as the plan without borrowing takes it. Every candidate SHALL have the lateral length of the plan without borrowing (the distance the speed profile covers in its horizon, at most the horizon times `lateral_length_speed_mps` when that is set, at least `min_lateral_length_m`). If no candidate is valid, the plan SHALL be the one without borrowing, including its stop `obstacle_stop_margin_m` before the first contact, with the road check of the requirement "A borrow never leaves the road"; during a borrow the held trajectory rule of that requirement SHALL apply instead.
+
+#### Scenario: Free lane
+- **WHEN** nothing blocks the lane and the rover follows the hall's routes with borrowing on, at the rover's speed or with the simulator's speed file (2.0 m/s)
+- **THEN** every plan SHALL end on the lane centre and the lane deviation SHALL equal the deviation without borrowing within 1 mm
+
+#### Scenario: Offset held by the cost alone
+- **WHEN** the rover is 0.05 m beside the lane centre with no obstacle
+- **THEN** the plan SHALL return to the lane centre, although with the cost alone holding 0.05 m is cheaper
+
+#### Scenario: Box in the own lane
+- **WHEN** a 0.20 x 0.20 m box is centred in the own lane on a half circle of the hall and the oncoming lane is free
+- **THEN** the rover SHALL pass it with base_link at most one grid step beyond the first offset at which the footprint grown by the planning clearance clears the box, its footprint SHALL never enter a lethal cell, its body SHALL never cross the oncoming lane's edge line, and it SHALL return to within 0.02 m of the lane centre and reach the goal
+
+#### Scenario: Box beside the lane, room in the own lane
+- **WHEN** a box stands beside the own lane so that an offset inside the own lane clears it with the planning clearance
+- **THEN** the rover SHALL pass it with an offset inside its own lane, without a borrow, and never cross the centre line
+
+#### Scenario: Box beside the lane, no room in the own lane
+- **WHEN** every offset inside the own lane touches a box that stands beside it
+- **THEN** the rover SHALL move into the oncoming lane only after the confirmation time and pass the box with its footprint outside every lethal cell
+
+#### Scenario: Box in the own lane at the simulator's speed
+- **WHEN** the controller has the simulator's speed file (2.0 m/s, checked length 2.2 m) and a box in the own lane on a straight or a half circle is in the costmap from the start
+- **THEN** the rover SHALL pass it as at the rover's speed: no lethal cell entered, the body on the road, back in its lane and at the goal
+
+#### Scenario: Both lanes blocked
+- **WHEN** boxes block both lanes
+- **THEN** the rover SHALL stop before them without touching them, where it stops without borrowing (within one control cycle's travel at the lowest speed plus 1 cm, plus one check step with the simulator's speed file), and never move out of its lane
+
+#### Scenario: Footprint already in contact
+- **WHEN** the costmap's footprint at the rover's pose already touches a lethal cell in its lane
+- **THEN** the rover SHALL not move and SHALL not move out of its lane
+
+### Requirement: Planning clearance
+With `lane_borrow` true, every candidate pose SHALL also be checked with the costmap's footprint grown by `pass_clearance_m` (default 0.02 m): for a circular footprint the radius plus the clearance, for a polygon the footprint padded by it. The clearance SHALL rank the candidates that are free of contact; it SHALL not count when deciding whether the own lane is blocked, and the re-check of the held trajectory and the obstacle stop SHALL use the plain footprint. During a borrow (borrowing allowed and the body outside the own lane), a candidate that ends in the own lane (the way back) SHALL be valid only if it keeps the clearance at every checked pose; a way back inside the clearance SHALL be refused and not ranked, so that the held trajectory rule of the requirement "A borrow never leaves the road" applies when nothing valid remains. A negative `pass_clearance_m` SHALL be refused at configure.
+
+#### Scenario: Clearance ranks the candidates
+- **WHEN** the lane centre is free of contact but inside the clearance of a box beside it, and an offset of 0.05 m keeps the clearance
+- **THEN** the plan SHALL end 0.05 m from the lane centre, and without the clearance it SHALL end on the lane centre
+
+#### Scenario: Way back inside the clearance
+- **WHEN** during a borrow a way back into the own lane is free of contact but has a pose inside the clearance
+- **THEN** it SHALL not be taken; a way back to another end offset that keeps the clearance SHALL be taken where one exists, otherwise a candidate that stays outside the own lane; with the rover in its own lane and no borrow, the candidate with the fewest poses inside the clearance SHALL still be taken
+
+#### Scenario: Second box in the oncoming lane during a borrow
+- **WHEN** a second box appears in the oncoming lane 0.8 m beyond the box being passed, where a way back between them fits only inside the clearance until the rover has slowed down
+- **THEN** the rover SHALL not go back inside the clearance, SHALL touch neither box with the costmap's footprint or its body, and SHALL keep its body on the road
+
+#### Scenario: Default covers the tracking error
+- **WHEN** the passes are driven in the closed loop at control periods 0.025, 0.037, 0.05 and 0.1 s
+- **THEN** the largest lateral tracking error during a pass plus 1.4 mm, rounded up to a full centimetre and at least 0.02 m, SHALL not exceed the default `pass_clearance_m`
+
+### Requirement: No borrowing near junctions and the goal
+The oncoming lane SHALL not be used on the stations of a path that lie in a no-borrow zone (polygons in `no_borrow_zones`, frame `no_borrow_zones_frame`), widened by `borrow_zone_margin_m` along the path at both ends, nor on the last `no_borrow_before_path_end_m` of the path. A candidate that moves out of the own lane SHALL be inside the corridor from its start to the end of the checked length plus its own lateral length, with its end offset held beyond its lateral length, or to the path end if that is nearer. A path in another frame than the zones SHALL be driven without borrowing, with a warning. Without zones or without lane geometry the controller SHALL warn at configure and not borrow.
+
+#### Scenario: Box in a junction zone
+- **WHEN** a box blocks the own lane inside junction J1's zone of the hall
+- **THEN** the rover SHALL stop before it and keep its body inside its own lane
+
+#### Scenario: Box shortly before a zone
+- **WHEN** a 0.2 m box in the own lane ends 0.8 m before a junction zone
+- **THEN** the rover SHALL stop before it inside its own lane without moving out
+
+#### Scenario: Box near the goal
+- **WHEN** a box blocks the own lane within the last 1.0 m before the path end
+- **THEN** the rover SHALL stop before it without borrowing
+
+#### Scenario: Zones in another frame
+- **WHEN** the path is in `course` and the zones are given in `map`
+- **THEN** the rover SHALL stop before a box in its lane and stay in its lane
+
+### Requirement: A borrow needs a confirmed block
+A borrow SHALL start only after the own lane has been blocked in every plan for at least `borrow_confirm_s` (1.0 s on the node clock) with the first contact within `borrow_confirm_station_tolerance_m` (0.15 m) of the same path station; blocked means no candidate inside the own lane is free of contact. A plan with the own lane free, or a first contact that moved by more than the tolerance, SHALL restart the count. Until then the rover SHALL brake for the stop point as without borrowing, slowed as the requirement on speed says. A started borrow SHALL go on as long as it is needed; returning to the own lane SHALL need no confirmation.
+
+#### Scenario: Short-lived obstacle
+- **WHEN** a lethal cell blocks the own lane for less than `borrow_confirm_s`
+- **THEN** base_link SHALL never leave the own lane's corridor
+
+#### Scenario: Obstacle jumping between stations
+- **WHEN** the first contact jumps between stations more than the tolerance apart
+- **THEN** no borrow SHALL start
+
+#### Scenario: Confirmation time in the plugin
+- **WHEN** a box blocks the lane ahead of a rover standing still
+- **THEN** the plugin SHALL command no turn before 0.95 s and SHALL start the move-out after the confirmation time
+
+### Requirement: Slow outside the own lane and while it is blocked
+Every trajectory that leaves the own lane, and the way back during a borrow, SHALL have a speed profile capped at `borrow_max_speed_mps` (0.30 m/s) that brakes down to it from the start speed within the maximum deceleration, and the body SHALL be outside the own lane only where the speed is down to that cap. The lateral acceleration check SHALL use the candidate's own curvature. From the first plan that finds the own lane blocked, and for as long as the block lasts, the plan's speed profile SHALL be capped at the smaller of the target speed and `borrow_max_speed_mps`, braking down to it from the start speed at the maximum deceleration.
+
+#### Scenario: Blocked lane at the simulator's speed
+- **WHEN** a plan starts at 2.0 m/s (deceleration 3.0 m/s^2) and a box blocks the own lane 2.0 m ahead
+- **THEN** the planned speed SHALL be at most 1.0 m/s 0.5 m ahead and at most 0.30 m/s 1.0 m ahead, never above the braking curve, and the stop point SHALL be the one without borrowing
+
+### Requirement: A borrow never leaves the road
+With `lane_borrow` true no trajectory that is executed SHALL take the body further out of the corridor with borrowing allowed (the road) than it is at the plan's start. (a) A candidate that moves out of the own lane (starts in it, ends outside it) SHALL be valid only if its curvature stays within `borrow_move_out_curvature_share` (default 0.8, in (0, 1]) of the curvature limit; a box that leaves less room SHALL be stopped for in the own lane. (b) During a borrow, when the plan finds no valid candidate, the held trajectory SHALL stay the plan if it is free of contact and inside the road at every checked pose over `collision_check_length_m`; otherwise the rover SHALL stop on it `obstacle_stop_margin_m` before the first pose that is not, at most at `borrow_max_speed_mps`. (c) Whenever the plan without borrowing is used with lane borrowing enabled, a pose further out of the road than at the start SHALL count as a collision; if every candidate has one, the rover SHALL stop before it as before an obstacle, and that stop SHALL not count as a blocked own lane.
+
+#### Scenario: Boxes that appear late
+- **WHEN** a box appears in the own lane on a straight at any distance from 0.5 m to 2.0 m (rover settings) or 2.5 m (simulator's speed file) before its face, at control periods 0.025, 0.037, 0.05 and 0.1 s
+- **THEN** no body corner SHALL cross the road's lines, and the rover SHALL touch the box only where it also touches it without borrowing
+
+#### Scenario: Room for a move-out
+- **WHEN** the rover stands at its obstacle stop before a box in its lane
+- **THEN** no move-out SHALL be planned from there
+
+#### Scenario: Both lanes blocked during a borrow
+- **WHEN** a second box appears in the oncoming lane 0.3 m beyond a box the rover is moving out around
+- **THEN** the rover SHALL stop on its held trajectory before the second box without touching either box and with its body on the road
+
+#### Scenario: Rover at the road's edge heading out
+- **WHEN** the rover's body is already beyond the corridor at the own lane's edge line and every candidate of the plan without borrowing goes further out
+- **THEN** the plan SHALL stop where the rover stands, marked as a stop for the road's edge and not as a blocked lane
+
+### Requirement: Lane geometry and zones from the course
+With a route graph whose course has a lane map and the launch argument `lane_borrow` true, `nav2_bringup.launch.py` SHALL pass `FollowLane` the lane width, the line width, the side of the oncoming lane and the no-borrow zones in the course frame: per junction the through road between its split stations, the side road from the junction to its mouth line, and every connector. Without a lane map the launch SHALL pass none of these. The lane overlay SHALL keep `lane_borrow` false; a launch argument `lane_borrow` of `nav2_bringup.launch.py` (default false), which `robot_bringup.launch.py` SHALL declare and pass through, SHALL set it. With the argument false the controller SHALL get the same parameter sources as without this change (the parameter file and the lane overlay).
+
+#### Scenario: Hall course
+- **WHEN** the stack starts with the hall's route graph
+- **THEN** `FollowLane` SHALL get lane width 0.40 m, line width 0.02 m, oncoming side left and 12 zones that cover both junctions, their mouths and connectors
+
+#### Scenario: No lane map
+- **WHEN** the route graph has no lane map beside it
+- **THEN** `FollowLane` SHALL get no lane geometry and no zones, and the launch SHALL say that it does not pass blocked lanes
+
+#### Scenario: Switched on at launch
+- **WHEN** the stack starts with a course that has lanes and `lane_borrow:=true`
+- **THEN** `FollowLane` SHALL get `lane_borrow` true with the lane geometry, and without the argument it SHALL get only the parameter file and the overlay (`lane_borrow` false), the launch log saying which
+
+### Requirement: Planning time with lateral samples
+With 143 candidates the longest control cycle (the confirming one, which plans twice, or a plan that counts the planning clearance of every valid candidate) SHALL fit the control cycle's budget of 100 ms of wall time, in the library and in the plugin with a real costmap. With a free lane a plan SHALL make no more collision checks than without borrowing.
+
+#### Scenario: Both lanes blocked
+- **WHEN** a wall blocks both lanes at the distance that costs the most and the borrow is confirmed
+- **THEN** the cycle, the own lane's plan included, SHALL take less than 100 ms of CPU time
+
+#### Scenario: Full clearance count
+- **WHEN** every valid candidate has a pose inside the planning clearance
+- **THEN** the plan SHALL take less than 100 ms of CPU time
+
+### Requirement: Borrowing visible in the log
+The plan debug line SHALL include the chosen end offset, the corridor at the rover and, when no candidate kept the planning clearance, the chosen one's poses inside it; one INFO line SHALL report a borrow start (end offset, station) and one the return to the own lane, each throttled.
+
+#### Scenario: Pass
+- **WHEN** the rover passes a box through the oncoming lane
+- **THEN** the log SHALL show one line when the borrow starts and one when the rover is back in its lane

@@ -193,6 +193,68 @@ inline std::vector<Point2> routePath(const std::vector<Piece> & r, double densit
   return path;
 }
 
+/// Polygon of the band of half width h around a segment (left side forward, right side back).
+inline std::vector<Point2> band(const Segment & g, double h, double step = 0.05)
+{
+  const int n = std::max(1, static_cast<int>(std::ceil(g.length / step)));
+  std::vector<Point2> left;
+  std::vector<Point2> right;
+  for (int k = 0; k <= n; ++k) {
+    double x = 0.0;
+    double y = 0.0;
+    double th = 0.0;
+    segmentAt(g, g.length * k / n, x, y, th);
+    left.push_back({x - h * std::sin(th), y + h * std::cos(th)});
+    right.push_back({x + h * std::sin(th), y - h * std::cos(th)});
+  }
+  left.insert(left.end(), right.rbegin(), right.rend());
+  return left;
+}
+
+/// The no-borrow zones of the hall's junctions J1 and J2, as nav2_bringup.launch.py makes them
+/// from the lane map: the through road between the lane splits (both lanes), the side road from
+/// the junction to its mouth line (both lanes) and every connector (its lane). Lane width w 0.40,
+/// corner radius r 0.50: splits at +-(w + r) along the through road, mouth line w + r up the side
+/// road, connectors of radius r + w/2 (right turns) and r + 3w/2 (left turns), from
+/// course_map/geometry.py (_connectors). Junction frames: J1 at (1.0, -2.0) with local +x along
+/// course +x, J2 at (1.0, 2.0) with local +x along course -x; local +y points up the side road.
+inline std::vector<std::vector<Point2>> noBorrowZones()
+{
+  const double w = 0.40;
+  const double m = w + 0.50;
+  const double rr = 0.50 + w / 2.0;
+  const double rl = 0.50 + 1.5 * w;
+  const double q = M_PI / 2.0;
+  struct Frame
+  {
+    double x, y, yaw;
+  };
+  const Frame frames[2] = {{1.0, -2.0, 0.0}, {1.0, 2.0, M_PI}};
+  std::vector<std::vector<Point2>> zones;
+  for (const Frame & f : frames) {
+    const double c = std::cos(f.yaw);
+    const double s = std::sin(f.yaw);
+    const auto to_course = [&](std::vector<Point2> local) {
+        for (auto & p : local) {
+          p = {f.x + c * p.x - s * p.y, f.y + s * p.x + c * p.y};
+        }
+        return local;
+      };
+    zones.push_back(to_course({{-m, -w}, {m, -w}, {m, w}, {-m, w}}));
+    zones.push_back(to_course({{-w, 0.0}, {w, 0.0}, {w, m}, {-w, m}}));
+    const Segment connectors[4] = {
+      {true, -w / 2.0, m, -q, rr * q, -1.0 / rr},        // side_right
+      {true, -w / 2.0, m, -q, rl * q, 1.0 / rl},         // side_left
+      {true, m, w / 2.0, M_PI, rr * q, -1.0 / rr},       // through_right
+      {true, -m, -w / 2.0, 0.0, rl * q, 1.0 / rl},       // through_left
+    };
+    for (const Segment & g : connectors) {
+      zones.push_back(to_course(band(g, w / 2.0)));
+    }
+  }
+  return zones;
+}
+
 }  // namespace hall
 
 #endif  // FRENET_PURSUIT_CONTROLLER__TEST__HALL_ROUTES_HPP_

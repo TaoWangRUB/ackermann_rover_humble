@@ -1,0 +1,67 @@
+# Lane borrowing on, but the box stands inside junction J1's zone, where the oncoming lane
+# may not be borrowed: the rover stops before it in its own lane and drives on once it is gone.
+# Limits: where each comes from is said beside it.
+format: 1
+name: no_pass_in_junction
+description: >
+  The stop_for_box box (0.20 x 0.20 x 0.30 m) stands on the loop's outer lane inside
+  junction J1's zone, with the goal beyond the junction on the east half circle. With lane
+  borrowing on, the rover must not pass it: it stops before the box in its own lane; once
+  it has stood for 3 s the box is taken away, and it drives on to its goal.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: true      # FollowLane.lane_borrow (start_sim_session.sh --lane-borrow)
+entities:
+  - id: box1
+    box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
+    # Course (1.00, -2.20), as stop_for_box: J1's no-borrow zone is road s 2.3 to 4.7 (J1's
+    # split 2.6 to 4.4 widened by borrow_zone_margin_m 0.30), the box at 3.4 to 3.6.
+    position: {lane: {road: loop, lane: forward, s: 3.5, offset: 0.0}}
+    yaw_deg: 0.0
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: past_the_junction
+    # Course (4.11, -1.50), the outer lane on the east half circle (road s 6.64): straight
+    # through J1, never the cross road.
+    action: {acquire_position: {place: check_one_b}}
+    events:
+      # As stop_for_box: the stop before the box comes after 2.7 to 2.9 m of path.
+      - event: box_taken_away
+        start_trigger: [[{traveled_distance: 2.0}, {stand_still: 3.0}]]
+        action: {delete_entity: box1}
+    # Safety stop (sim s): 6.6 m at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 22 s, plus the stop and the wait; as stop_for_box.
+    timeout_s: 180
+    expect:
+      # The designed stop leaves 0.133 m (the simulator profile's obstacle_stop_margin_m 0.15 m
+      # before the 0.22 m circle's contact, the circle 0.017 m short of the front); the floor
+      # is stop_for_box's 0.05 m (lead's own rule).
+      min_clearance_m: 0.05
+      clearance_at:
+        event: box_taken_away
+        max_m: 0.185       # lead's own rule: the designed 0.133 m plus one 0.05 m cell
+      forward_after_stop:
+        stop: [[{traveled_distance: 2.0}, {stand_still: 1.0}]]   # the first stop, as stop_for_box
+        # Stack, as stop_for_box: one step of the controller's collision check (0.05 m).
+        max_m: 0.05
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+      backward_m: 0.02     # lead's own rule: a forward drive does not reverse
+      # Never out of the own lane, from the start to the goal.
+      corner_offset:
+        lane: {road: loop, lane: forward}
+        from_s: 0.2        # the start place
+        to_s: 6.64         # the goal (check_one_b)
+        left_max_m: 0.19   # geometry: the centre line's inner face (0.20 - 0.01)
+        right_max_m: 0.19  # geometry: the right edge line's inner face
+expect:
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

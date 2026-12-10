@@ -163,6 +163,13 @@ ARGUMENTS = [
                     'or mppi (as nav2_controller).'
     ),
     DeclareLaunchArgument(
+        'lane_borrow',
+        default_value='false',
+        choices=['true', 'false'],
+        description='FollowLane passes a box that blocks its lane through the oncoming lane '
+                    '(lane_controller:=frenet with a course that has lanes); off by default.'
+    ),
+    DeclareLaunchArgument(
         'nav2_params_file',
         default_value=TextSubstitution(
             text=os.path.join(
@@ -996,6 +1003,7 @@ def generate_launch_description() -> LaunchDescription:
             'use_sim_time': use_sim_time,
             'lane_controller': LaunchConfiguration('lane_controller'),
             'speed_params': LaunchConfiguration('nav2_speed_params'),
+            'lane_borrow': LaunchConfiguration('lane_borrow'),
         }.items()
     )
 

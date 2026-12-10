@@ -18,6 +18,7 @@ STACK_SUMMARY = (
     ('accel', 'controller_server/FollowLane.max_accel_mps2'),
     ('decel', 'controller_server/FollowLane.max_decel_mps2'),
     ('lateral', 'controller_server/FollowLane.max_lateral_accel_mps2'),
+    ('lane_borrow', 'controller_server/FollowLane.lane_borrow'),
     ('| velocity_smoother max_velocity', 'velocity_smoother/max_velocity'),
     ('max_accel', 'velocity_smoother/max_accel'),
     ('max_decel', 'velocity_smoother/max_decel'),

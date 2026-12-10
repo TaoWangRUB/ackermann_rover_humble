@@ -28,6 +28,9 @@ LANE_CONTROLLERS = ('any', 'frenet', 'mppi')
 COURSE_MARKERS = ('any', 'on', 'off')
 # rover: lane goals at the real rover's 0.30 m/s; sim: the simulator's profile (up to 2.0 m/s)
 SPEED_PROFILES = ('any', 'rover', 'sim')
+# true: FollowLane may pass a blocked lane through the oncoming lane (start_sim_session.sh
+# --lane-borrow); false: it keeps to its lane (the default of every session)
+LANE_BORROW = ('any', 'true', 'false')
 
 ACTIONS = ('acquire_position', 'wait', 'cancel_goal', 'set_position', 'add_entity', 'delete_entity')
 # An event changes something while its act runs; it does not drive or wait itself.
@@ -45,7 +48,7 @@ BOX_KEYS = ('length_m', 'width_m', 'height_m')
 # Verdict keys (expect). Act only: they need the act's goal or target.
 EXPECT_KEYS = ('goal', 'error_code', 'reason_contains', 'stop_error', 'lane_deviation', 'backward_m',
                'moved_m', 'stop_distance', 'position_state', 'estimate_error', 'duration_s', 'tilt_deg',
-               'min_clearance_m', 'clearance_at', 'forward_after_stop')
+               'min_clearance_m', 'clearance_at', 'forward_after_stop', 'corner_offset')
 ACT_ONLY_EXPECT = ('goal', 'error_code', 'reason_contains', 'stop_error')
 
 # init defaults: where base_link must stand before the story (along and across the place's
@@ -57,6 +60,14 @@ INIT_TOLERANCE = {'along_m': 0.20, 'across_m': 0.06, 'yaw_deg': 10.0}
 INIT_TIMEOUT_S = 300.0
 
 ENTITY_PREFIX = 'scenario_'
+
+# corner_offset: the named lane's centre line is sampled this often along the road (m of road
+# station); on the hall's 2.0 m half circles the chord leaves the arc by under 0.2 mm.
+STRETCH_STEP_M = 0.05
+# corner_offset counts a sample only while base_link is this near the named lane's centre:
+# farther than the runner's lane guard lets base_link go on a two-lane road (0.30 m beyond the
+# oncoming lane's centre, 0.70 m from the own lane's), nearer than any other road of the hall.
+STRETCH_REACH_M = 1.0
 
 
 class ScenarioError(ValueError):
@@ -201,6 +212,26 @@ class SessionNeeds:
     lane_controller: str = 'any'
     course_markers: str = 'any'
     speed_profile: str = 'any'
+    lane_borrow: str = 'any'
+
+
+@dataclass(frozen=True)
+class LaneStretch:
+    """A stretch of one lane, for corner_offset: the lane's centre line from road station
+    from_s to to_s as a polyline (x, y, road s) in the course frame, in the lane's travel
+    direction, and the limits on how far the rover's outline corners get from it."""
+    road: str
+    lane: str                     # forward or backward
+    from_s: float
+    to_s: float
+    left_max_m: Optional[float]   # largest corner offset left of the lane centre (towards its left line)
+    right_max_m: Optional[float]  # ... right of it, as a positive number
+    left_line_face_m: float       # inner face of the line on the lane's left, from the lane centre
+    points: Tuple[Tuple[float, float, float], ...] = field(repr=False, default=())
+
+    @property
+    def label(self) -> str:
+        return f'{self.road}/{self.lane} s {self.from_s:g}..{self.to_s:g}'
 
 
 @dataclass
@@ -379,7 +410,8 @@ def load_scenario(path: str, course_dir: Optional[str] = None) -> Scenario:
 
     session = SessionNeeds()
     if 'session' in data:
-        s = _mapping(ctx, 'session', data['session'], ('lane_controller', 'course_markers', 'speed_profile'))
+        s = _mapping(ctx, 'session', data['session'],
+                     ('lane_controller', 'course_markers', 'speed_profile', 'lane_borrow'))
         if 'lane_controller' in s:
             session.lane_controller = _text(ctx, 'session.lane_controller', s['lane_controller'],
                                             LANE_CONTROLLERS)
@@ -390,6 +422,14 @@ def load_scenario(path: str, course_dir: Optional[str] = None) -> Scenario:
             session.course_markers = _text(ctx, 'session.course_markers', v, COURSE_MARKERS)
         if 'speed_profile' in s:
             session.speed_profile = _text(ctx, 'session.speed_profile', s['speed_profile'], SPEED_PROFILES)
+        if 'lane_borrow' in s:
+            v = s['lane_borrow']
+            # YAML reads a bare true/false (and on/off) as a bool.
+            v = {True: 'true', False: 'false'}.get(v, v) if isinstance(v, bool) else v
+            session.lane_borrow = _text(ctx, 'session.lane_borrow', v, LANE_BORROW)
+            if session.lane_borrow == 'true' and session.lane_controller == 'mppi':
+                ctx.fail('session.lane_borrow', 'lane borrowing is a mode of the frenet lane controller '
+                                                '(lane_controller frenet or any)')
 
     resolver = _Resolver(ctx, course, layout)
     entities = _entities(ctx, data.get('entities', []), resolver)
@@ -412,7 +452,7 @@ def load_scenario(path: str, course_dir: Optional[str] = None) -> Scenario:
 
     story_expect = {}
     if 'expect' in data:
-        story_expect = _expect(ctx, 'expect', data['expect'], act=None)
+        story_expect = _expect(ctx, 'expect', data['expect'], act=None, resolver=resolver)
         _check_expect_refs(ctx, 'expect', story_expect, list(event_names), entities)
 
     return Scenario(path=os.path.abspath(path), name=name, description=description, course=course_name,
@@ -454,6 +494,41 @@ class _Resolver:
             yaw = math.atan2(math.sin(math.radians(yd)), math.cos(math.radians(yd)))
             return Position('course', Pose(x, y, yaw), f'course ({x:.2f}, {y:.2f}, {yd:.1f} deg)')
         ctx.fail(f'{key}.{kind}', 'unknown position kind (place, lane or course)')
+
+    def stretch(self, key, v) -> LaneStretch:
+        """corner_offset: {lane: {road, lane}, from_s, to_s, left_max_m, right_max_m} (one or
+        both limits). The lane's centre line between the two road stations is sampled with
+        the function that resolves lane positions, so it is the same line."""
+        ctx = self.ctx
+        _mapping(ctx, key, v, ('lane', 'from_s', 'to_s', 'left_max_m', 'right_max_m'),
+                 required=('lane', 'from_s', 'to_s'))
+        _mapping(ctx, f'{key}.lane', v['lane'], ('road', 'lane'), required=('road', 'lane'))
+        road = _text(ctx, f'{key}.lane.road', v['lane']['road'])
+        roads = [r.id for r in self.course.roads]
+        if road not in roads:
+            ctx.fail(f'{key}.lane.road', f'unknown road {road!r} (roads: {", ".join(roads)})')
+        lane = _text(ctx, f'{key}.lane.lane', v['lane']['lane'], ('forward', 'backward'))
+        a = _number(ctx, f'{key}.from_s', v['from_s'])
+        b = _number(ctx, f'{key}.to_s', v['to_s'])
+        lo, hi = self.layout.lane_ranges[road]
+        if not lo - 1e-9 <= a < b <= hi + 1e-9:
+            ctx.fail(key, f'from_s {a:g} and to_s {b:g} must lie on the lanes of road {road} '
+                          f'({lo:.3f} to {hi:.3f}) with from_s before to_s')
+        if 'left_max_m' not in v and 'right_max_m' not in v:
+            ctx.fail(key, 'give left_max_m, right_max_m or both')
+        left = _number(ctx, f'{key}.left_max_m', v['left_max_m'], minimum=0.0) if 'left_max_m' in v else None
+        right = _number(ctx, f'{key}.right_max_m', v['right_max_m'], minimum=0.0) if 'right_max_m' in v else None
+        st = self.course.style
+        n = max(1, int(math.ceil((b - a) / STRETCH_STEP_M - 1e-9)))
+        ss = [a + (b - a) * i / n for i in range(n + 1)]
+        if lane == 'backward':
+            ss.reverse()      # in the lane's travel direction
+        pts = []
+        for s in ss:
+            pose = self._lane(key, {'road': road, 'lane': lane, 's': s}).pose
+            pts.append((pose.x, pose.y, s))
+        face = st.lane_width_m / 2.0 - st.line_width_m / 2.0
+        return LaneStretch(road, lane, a, b, left, right, face, tuple(pts))
 
     def _lane(self, key, v) -> Position:
         """LanePosition: road, lane (forward/backward), s along the road's centre line, offset
@@ -606,7 +681,7 @@ def _act(ctx, key, value, resolver, entity_ids, event_names) -> Act:
     elif given:
         ctx.fail(f'{key}.timeout_s', 'missing: an act with its own stop_trigger needs timeout_s (sim seconds)')
 
-    expect = _expect(ctx, f'{key}.expect', value.get('expect', {}), act=action)
+    expect = _expect(ctx, f'{key}.expect', value.get('expect', {}), act=action, resolver=resolver)
     return Act(name, action, stop, given, timeout, events, expect)
 
 
@@ -621,7 +696,7 @@ def _limits(ctx, key, value, keys, required=()):
     return {k: _number(ctx, f'{key}.{k}', v, minimum=0.0) for k, v in value.items()}
 
 
-def _expect(ctx, key, value, act: Optional[Action]) -> Dict[str, Any]:
+def _expect(ctx, key, value, act: Optional[Action], resolver=None) -> Dict[str, Any]:
     if value is None:
         value = {}
     _mapping(ctx, key, value, EXPECT_KEYS)
@@ -669,6 +744,13 @@ def _expect(ctx, key, value, act: Optional[Action]) -> Dict[str, Any]:
             out[k] = _text(ctx, kk, v, POSITION_STATES)
         elif k == 'min_clearance_m':
             out[k] = _number(ctx, kk, v)
+        elif k == 'corner_offset':
+            # One stretch, or a list of stretches (each judged on its own).
+            items = v if isinstance(v, list) else [v]
+            if not items:
+                ctx.fail(kk, 'expected a stretch or a list of stretches')
+            out[k] = [resolver.stretch(f'{kk}[{i}]' if isinstance(v, list) else kk, item)
+                      for i, item in enumerate(items)]
         elif k == 'duration_s':
             out[k] = _number(ctx, kk, v, positive=True)
         else:   # backward_m, moved_m, tilt_deg

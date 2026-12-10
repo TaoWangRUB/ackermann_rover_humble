@@ -7,6 +7,12 @@
 // nav_msgs/Path (default topic `optimal_trajectory`, where the Control
 // Center's ego view reads the controller's trajectory) and the look-ahead
 // point as a visualization marker.
+//
+// With lane_borrow the planner may pass a blocked lane through the oncoming
+// lane (see lane_corridor.hpp). The lane geometry and the junction zones where
+// that is not allowed come as parameters from the launch file, the zones as
+// polygons in the course frame; a path in another frame is driven without
+// leaving its lane.
 #ifndef FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 #define FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 
@@ -67,7 +73,8 @@ public:
 private:
   void loadParameters(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node);
   void publishTrajectory(const StepResult & result, const rclcpp::Time & stamp);
-  bool collides(double x, double y, double yaw);
+  /// The footprint at (x, y, yaw) in the path frame touches a lethal cell of the costmap.
+  bool touches(double x, double y, double yaw, const std::vector<geometry_msgs::msg::Point> & fp);
 
   rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
   std::string plugin_name_;
@@ -84,6 +91,12 @@ private:
   ControlPeriodEstimator period_estimator_;
   std::string path_frame_;
   bool collision_check_{true};
+  // Frame of the no-borrow zones; a path in another frame is driven without borrowing.
+  std::string zones_frame_;
+  // The zones were given (a frame) and could be read.
+  bool zones_usable_{false};
+  // The last path frame a mismatch was reported for (one warning per frame).
+  std::string mismatch_reported_frame_;
 
   // Collision check context of the current cycle: path frame -> costmap frame.
   nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *> collision_checker_;
@@ -93,6 +106,8 @@ private:
   double tf_y_{0.0};
   double tf_yaw_{0.0};
   std::vector<geometry_msgs::msg::Point> footprint_;
+  // The footprint grown by pass_clearance_m (lane borrowing only).
+  std::vector<geometry_msgs::msg::Point> band_footprint_;
 
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>> trajectory_pub_;
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::Marker>>

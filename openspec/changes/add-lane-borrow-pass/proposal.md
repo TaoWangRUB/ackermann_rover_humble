@@ -1,0 +1,107 @@
+## Why
+
+The lane controller `FollowLane` (`add-frenet-pursuit-controller`) samples
+one end offset, the lane centre, so a box in its lane makes it stop and wait;
+after the progress checker and the recoveries the goal fails. Every road of
+the hall course has one lane per direction, so the only way past a parked
+box is the oncoming lane.
+
+The user asked for it in these words: "no i actually want to have a lane
+change scenario as well, so basically samping laterally as well". Asked
+which lane change, the user chose "Oncoming-lane pass first": "No course
+change. The Frenet planner samples end offsets across its own lane and the
+oncoming lane. When a box blocks the lane it moves out, passes and returns.
+It refuses near junctions and the goal, and stops if both lanes are blocked.
+A two-lane road can come later." Asked how far to move out, the user chose
+"Only as far as needed": "End offsets sampled every 5 cm across both lanes.
+The cost prefers the smallest offset that clears the box with a margin, so
+the rover may straddle the centre line. This is how a driver passes a parked
+car, and it spends the least time in the oncoming lane."
+
+## What Changes
+
+- **Lane corridor** (new, ROS-free): where the rover's body outline may be,
+  from the lane geometry: inside the own lane's lines, and where borrowing
+  is allowed up to the oncoming lane's edge line, 2 cm inside the lines'
+  inner faces. No borrowing in junction zones (polygons from the course,
+  widened along the lane by 0.30 m) and on the last 1.0 m of a path.
+- **Lateral sampling**: end offsets every 0.05 m across the corridor at the
+  rover times the 13 horizons (143 candidates on the hall), chosen "only as
+  far as needed": the smallest end offset that is within the limits, free
+  of contact, inside the corridor and keeps a planning clearance
+  (`pass_clearance_m`, 0.02 m beyond the costmap's footprint), at equal
+  offset the side away from the oncoming lane, then the lowest cost. If no
+  valid candidate keeps the clearance, the one with the fewest poses inside
+  it, except for the way back into the own lane during a borrow, which must
+  keep the clearance (else the held trajectory stays, or the rover stops on
+  it). Nothing valid: the plan of the controller without borrowing, obstacle
+  stop included. A move-out is taken only where the lane map leaves room to
+  come back before a junction zone or the path end.
+- **Confirmation before a borrow**: the oncoming lane is used only after the
+  own lane has been blocked in every plan for 1.0 s, with the first contact
+  at the same station within 0.15 m. Until then the rover brakes for the
+  stop point as before.
+- **Speed outside the own lane**: every trajectory that leaves the own lane
+  is driven at 0.30 m/s at most and brakes down to it from the start speed.
+  From the first plan that finds the own lane blocked, the rover also slows
+  to 0.30 m/s while it waits for the confirmation.
+- **Never off the road**: a move-out is taken only if its curvature stays
+  within 80 % of the limit (`borrow_move_out_curvature_share`), so steering
+  authority is left to correct the tracking error; a box that leaves less
+  room is stopped for in the lane. During a borrow the held trajectory stays
+  the plan until a valid one replaces it (or the rover stops on it before
+  its first pose in contact or out of the corridor). The plan without
+  borrowing, when it is the fallback with a corridor, stops before a pose
+  that would take the body further out of the corridor than it is.
+- **Parameters** of `FollowLane` (18 new, `config/follow_lane.yaml`);
+  package default `lane_borrow: false`, so the controller behaves exactly as
+  before unless it is switched on.
+- **Launch**: a launch argument `lane_borrow` (default false) switches it
+  on; `robot_bringup.launch.py` passes the same argument through. With it
+  true and a course that has lanes, `nav2_bringup.launch.py` reads the lane
+  map beside the route graph and passes the lane width, the line width, the
+  oncoming side and the junction zones to `FollowLane`; with it false the
+  controller gets the same parameter sources as before. The lane overlay
+  `nav2_params_follow_lane.yaml` keeps `lane_borrow: false` until the pass is
+  verified in the simulator.
+- **Log**: the plan debug line gains the chosen end offset and the corridor
+  at the rover; one INFO line when a borrow starts and one when the rover is
+  back in its lane.
+- **Tests**: lane corridor unit tests, closed-loop passes and refusals on
+  the hall and a synthetic straight (timed, jumping and late obstacles, a
+  second box in the oncoming lane during a borrow) at
+  control periods 0.025, 0.037, 0.05 and 0.1 s, at the rover's settings and
+  at the simulator's speed profile as the plugin reads it from
+  `nav2_params_sim_speed.yaml`, the clearance and the early slow-down,
+  planning time with 143 candidates and both footprints, plugin tests with a
+  real costmap, launch tests.
+
+## Capabilities
+
+### New Capabilities
+- none.
+
+### Modified Capabilities
+- `navigation`: the lane controller passes a blocked lane through the
+  oncoming lane.
+
+## Impact
+
+- Code: `src/frenet_pursuit_controller` (new `lane_corridor.{hpp,cpp}`;
+  planner, hold and re-plan cycle, speed profile, plugin, parameter file,
+  tests), `src/ackermann_nav2_bringup` (`launch/nav2_bringup.launch.py`,
+  `config/nav2_params_follow_lane.yaml`: `lane_borrow: false` with its
+  comment, `test/test_nav2_bringup_launch.py`), `src/robot_bringup`
+  (`launch/robot_bringup.launch.py`: the `lane_borrow` argument). No new
+  dependency.
+- Without a course with lanes, or with `lane_borrow: false`, nothing changes:
+  every earlier test passes with the same numbers.
+- Builds on `add-sim-speed-profile` (obstacle hold, stop approach, lateral
+  length speed, measured control period); the interactions are in design.md.
+  Its test helpers that read the parameter files through the plugin moved
+  to a shared test header (`test/sim_speed_params.hpp`), unchanged.
+- Not part of this change: oncoming or moving traffic, reversing, a
+  rectangle footprint for the costmaps and the collision monitor, two-lane
+  roads, the simulator runs (the four scenario files and the runner's
+  additions for them are written, in `add-driving-scenarios` D10; they run
+  after the merge).

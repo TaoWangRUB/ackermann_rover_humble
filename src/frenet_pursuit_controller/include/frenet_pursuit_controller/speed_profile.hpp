@@ -37,6 +37,10 @@ public:
     const ReferenceLine & ref, double s_start, double v_start, double v_target,
     double s_stop, const SpeedProfileParams & params);
 
+  /// Lowers the profile to at most v_cap (at least v_min), reached by braking at decel_max
+  /// from the speed at the start; it never raises a speed, so the stop stays where it is.
+  void capFromStart(double v_cap, double decel_max);
+
   bool valid() const {return !v_.empty();}
   double sStart() const {return s_start_;}
   /// Where the profile stops (path end or obstacle); +inf-like if it does not stop on the grid.
@@ -52,6 +56,9 @@ public:
   double sAtTime(double t) const;
 
 private:
+  /// The time table t_ from v_.
+  void computeTimes();
+
   std::vector<double> v_;
   std::vector<double> t_;
   double s_start_{0.0};

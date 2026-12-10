@@ -6,14 +6,18 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav2_core/controller.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
+#include "nav2_costmap_2d/footprint_collision_checker.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "pluginlib/class_loader.hpp"
 #include "rclcpp/parameter_map.hpp"
@@ -30,6 +34,8 @@ using ControlError = nav2_core::NoValidControl;
 using PathError = nav2_core::PlannerException;
 using ControlError = nav2_core::PlannerException;
 #endif
+
+#include "obstacles.hpp"
 
 namespace
 {
@@ -90,6 +96,9 @@ protected:
     if (override_latency_) {
       node_->declare_parameter("FollowLane.latency_s", 0.2);
     }
+    for (const auto & p : given_) {
+      node_->declare_parameter(p.get_name(), p.get_parameter_value());
+    }
     costmap_ = std::make_shared<nav2_costmap_2d::Costmap2DROS>("frenet_test_costmap");
     costmap_->set_parameter(rclcpp::Parameter("global_frame", "odom"));
     costmap_->set_parameter(rclcpp::Parameter("robot_base_frame", "base_link"));
@@ -133,6 +142,8 @@ protected:
   }
 
   bool override_latency_{true};
+  // Parameters given before the plugin is configured.
+  std::vector<rclcpp::Parameter> given_;
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
@@ -145,6 +156,118 @@ class PluginDefaultsTest : public PluginTest
 {
 protected:
   PluginDefaultsTest() {override_latency_ = false;}
+};
+
+// Lane borrowing as the launch file sets it for a course: the lane geometry and the zones' frame
+// (no zones here). zones_frame: "course" is the path's frame.
+std::vector<rclcpp::Parameter> borrowParams(const std::string & zones_frame)
+{
+  return {
+    rclcpp::Parameter("FollowLane.lane_borrow", true),
+    rclcpp::Parameter("FollowLane.lane_width_m", 0.40),
+    rclcpp::Parameter("FollowLane.line_width_m", 0.02),
+    rclcpp::Parameter("FollowLane.oncoming_lane_side", std::string("left")),
+    rclcpp::Parameter("FollowLane.no_borrow_zones", std::string("[]")),
+    rclcpp::Parameter("FollowLane.no_borrow_zones_frame", zones_frame),
+  };
+}
+
+// The node clock is the wall clock here: the confirmation time is shortened to none (a borrow
+// may start on the second plan that finds the lane blocked at the same station), except where a
+// test waits for it.
+class PluginBorrowTest : public PluginTest
+{
+protected:
+  PluginBorrowTest()
+  {
+    given_ = borrowParams("course");
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_confirm_s", 0.0));
+  }
+};
+
+class PluginBorrowConfirmTest : public PluginTest
+{
+protected:
+  PluginBorrowConfirmTest() {given_ = borrowParams("course");}
+};
+
+class PluginBorrowOtherFrameTest : public PluginTest
+{
+protected:
+  PluginBorrowOtherFrameTest()
+  {
+    given_ = borrowParams("map");
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_confirm_s", 0.0));
+  }
+};
+
+// Every cycle re-plans (worst case for the time per cycle).
+class PluginBorrowTimeTest : public PluginTest
+{
+protected:
+  PluginBorrowTimeTest()
+  {
+    given_ = borrowParams("course");
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_confirm_s", 0.0));
+    given_.push_back(rclcpp::Parameter("FollowLane.replan_every_n_cycles", 1));
+  }
+};
+
+/// Sets the cells under a course-frame rectangle (x0..x1, y0..y1) to value; returns them.
+std::vector<std::pair<unsigned int, unsigned int>> markCourseRect(
+  nav2_costmap_2d::Costmap2D * cm, double x0, double x1, double y0, double y1,
+  unsigned char value)
+{
+  std::vector<std::pair<unsigned int, unsigned int>> cells;
+  for (double cx = x0; cx <= x1 + 1e-9; cx += 0.01) {
+    for (double cy = y0; cy <= y1 + 1e-9; cy += 0.01) {
+      double ox = 0.0;
+      double oy = 0.0;
+      courseToOdom(cx, cy, ox, oy);
+      unsigned int mx = 0;
+      unsigned int my = 0;
+      if (cm->worldToMap(ox, oy, mx, my)) {
+        cm->setCost(mx, my, value);
+        cells.push_back({mx, my});
+      }
+    }
+  }
+  return cells;
+}
+
+/// The costmap's footprint grown as the plugin grows it for the band: a circle's radius by c.
+std::vector<geometry_msgs::msg::Point> grownFootprint(
+  nav2_costmap_2d::Costmap2DROS & costmap, double c)
+{
+  auto fp = costmap.getRobotFootprint();
+  for (auto & q : fp) {
+    const double r = std::hypot(q.x, q.y);
+    if (r > 1e-9) {
+      q.x *= (r + c) / r;
+      q.y *= (r + c) / r;
+    }
+  }
+  return fp;
+}
+
+double threadCpuUs()
+{
+  timespec ts{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return 1e6 * static_cast<double>(ts.tv_sec) + 1e-3 * static_cast<double>(ts.tv_nsec);
+}
+
+struct Drive
+{
+  double max_y{-1e9};
+  double x_at_max_y{0.0};
+  double back_at_x{-1.0};   // first x after the box where |y| <= 0.02 m again
+  double end_x{0.0};
+  double end_v{0.0};
+  double min_body_clearance{1e9};
+  int lethal_footprints{0};
+  int band_footprints{0};   // true poses where the band (footprint + pass_clearance_m) touches
+  int stops{0};
 };
 
 }  // namespace
@@ -271,4 +394,269 @@ TEST_F(PluginTest, TimePerCycle)
   stats(plan);
   std::printf("[plugin time] tracking cycles (held trajectory, costmap check + publish): ");
   stats(track);
+}
+
+namespace
+{
+
+/// Drives the plugin's commands as a unicycle (no lag) along the 8 m straight path past a
+/// 0.20 m box on the lane centre at course x 3.0 .. 3.2, from course x 0.2, 0.1 s per cycle.
+Drive driveByTheBox(
+  nav2_core::Controller & ctrl, nav2_costmap_2d::Costmap2DROS & costmap, double clearance)
+{
+  auto * cm = costmap.getCostmap();
+  markCourseRect(cm, 3.0, 3.2, -0.1, 0.1, nav2_costmap_2d::LETHAL_OBSTACLE);
+  nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *> checker(cm);
+  const auto footprint = costmap.getRobotFootprint();
+  const auto band = grownFootprint(costmap, clearance);
+  const obstacles::Rect box = obstacles::box(3.1, 0.0, 0.0, 0.2, 0.2);
+  Drive out;
+  double x = 0.2;
+  double y = 0.0;
+  double yaw = 0.0;
+  geometry_msgs::msg::Twist v;
+  for (int i = 0; i < 400 && x < 6.5; ++i) {
+    const auto cmd = ctrl.computeVelocityCommands(odomPose(x, y, yaw), v, nullptr);
+    v = cmd.twist;
+    if (v.linear.x <= 0.0) {
+      ++out.stops;
+      if (out.stops > 30) {
+        break;   // stands
+      }
+    }
+    for (int k = 0; k < 10; ++k) {
+      x += 0.01 * v.linear.x * std::cos(yaw);
+      y += 0.01 * v.linear.x * std::sin(yaw);
+      yaw += 0.01 * v.angular.z;
+      double ox = 0.0;
+      double oy = 0.0;
+      courseToOdom(x, y, ox, oy);
+      if (checker.footprintCostAtPose(ox, oy, yaw + kYaw, footprint) >=
+        static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE))
+      {
+        ++out.lethal_footprints;
+      }
+      if (checker.footprintCostAtPose(ox, oy, yaw + kYaw, band) >=
+        static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE))
+      {
+        ++out.band_footprints;
+      }
+      out.min_body_clearance = std::min(out.min_body_clearance,
+        obstacles::distance(obstacles::body({x, y, yaw}), box));
+      if (y > out.max_y) {
+        out.max_y = y;
+        out.x_at_max_y = x;
+      }
+      if (out.back_at_x < 0.0 && x > 3.2 && out.max_y > 0.1 && std::fabs(y) <= 0.02) {
+        out.back_at_x = x;
+      }
+    }
+  }
+  out.end_x = x;
+  out.end_v = v.linear.x;
+  return out;
+}
+
+}  // namespace
+
+TEST_F(PluginTest, LaneBorrowIsOffByDefault)
+{
+  EXPECT_FALSE(node_->get_parameter("FollowLane.lane_borrow").as_bool());
+  EXPECT_DOUBLE_EQ(node_->get_parameter("FollowLane.lane_width_m").as_double(), 0.0);
+  EXPECT_EQ(node_->get_parameter("FollowLane.no_borrow_zones").as_string(), "");
+}
+
+// The box blocks the lane: the rover moves into the oncoming lane only as far as the costmap
+// footprint needs, passes and returns (real costmap, TF, pluginlib).
+TEST_F(PluginBorrowTest, PassesABoxThroughTheOncomingLane)
+{
+  ctrl_->setPlan(straightPath(8.0));
+  const double c = node_->get_parameter("FollowLane.pass_clearance_m").as_double();
+  const Drive d = driveByTheBox(*ctrl_, *costmap_, c);
+  std::printf("[plugin borrow] y max %.3f m at x %.2f, back within 2 cm at x %.2f, end x %.2f, "
+    "body clearance %.3f m, lethal footprints %d, band (%.2f m) footprints %d, stopped cycles "
+    "%d\n", d.max_y, d.x_at_max_y, d.back_at_x, d.end_x, d.min_body_clearance,
+    d.lethal_footprints, c, d.band_footprints, d.stops);
+  EXPECT_GT(d.end_x, 6.0);
+  EXPECT_GT(d.max_y, 0.25);
+  EXPECT_LE(d.max_y, 0.483);
+  EXPECT_GT(d.back_at_x, 3.2);
+  EXPECT_GT(d.min_body_clearance, 0.05);
+  EXPECT_EQ(d.lethal_footprints, 0);
+}
+
+// The zones are in another frame than the path: no borrowing on this path, the rover stops
+// before the box in its own lane.
+TEST_F(PluginBorrowOtherFrameTest, StopsInItsLaneWhenTheZonesAreInAnotherFrame)
+{
+  ctrl_->setPlan(straightPath(8.0));
+  const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0);
+  std::printf("[plugin other frame] y max %.3f m, end x %.2f, end v %.2f, body clearance %.3f m\n",
+    d.max_y, d.end_x, d.end_v, d.min_body_clearance);
+  EXPECT_LE(d.max_y, 0.083);
+  EXPECT_DOUBLE_EQ(d.end_v, 0.0);
+  EXPECT_LT(d.end_x + 0.237, 3.0);
+  EXPECT_GT(d.min_body_clearance, 0.0);
+}
+
+// The confirmation on the node clock: with the rover standing before a box that blocks its lane
+// (its face 1.8 m ahead), the plans keep to the lane for borrow_confirm_s (1.0 s), then one
+// moves out.
+TEST_F(PluginBorrowConfirmTest, BorrowsOnlyAfterTheLaneWasBlockedForTheConfirmationTime)
+{
+  ctrl_->setPlan(straightPath(8.0));
+  markCourseRect(costmap_->getCostmap(), 2.0, 2.2, -0.1, 0.1, nav2_costmap_2d::LETHAL_OBSTACLE);
+  const auto t0 = std::chrono::steady_clock::now();
+  double first_left = -1.0;
+  double max_w_before = 0.0;
+  while (true) {
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (t > 1.8) {
+      break;
+    }
+    const auto cmd = ctrl_->computeVelocityCommands(odomPose(0.2, 0.0, 0.0),
+        geometry_msgs::msg::Twist(), nullptr);
+    if (cmd.twist.angular.z > 0.01 && first_left < 0.0) {
+      first_left = t;
+    }
+    if (t < 0.95) {
+      max_w_before = std::max(max_w_before, std::fabs(cmd.twist.angular.z));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  std::printf("[plugin confirm] largest |angular| before 0.95 s %.3f rad/s; first left turn at "
+    "%.2f s\n", max_w_before, first_left);
+  EXPECT_LT(max_w_before, 0.005);
+  EXPECT_GE(first_left, 1.0);
+  EXPECT_LT(first_left, 1.7);
+}
+
+// Planning time in the plugin: a re-plan every cycle with both lanes blocked by a wall one cell
+// deep, at the distance that costs the most, after the borrow was confirmed (the own lane, then all
+// 143 candidates, then the obstacle stop): thread CPU time and wall time per cycle, with TF, the
+// costmap footprint checks and the trajectory publisher.
+TEST_F(PluginBorrowTimeTest, PlanningTimeWithBothLanesBlocked)
+{
+  ctrl_->setPlan(straightPath(8.0));
+  auto * cm = costmap_->getCostmap();
+  geometry_msgs::msg::Twist v;
+  v.linear.x = 0.30;
+  const auto pose = odomPose(0.5, 0.0, 0.0);
+  auto measure = [&](double ahead, int n, std::vector<double> * cpu, std::vector<double> * wall) {
+      const auto cells = markCourseRect(cm, 0.5 + ahead, 0.5 + ahead + 0.04, -0.8, 1.2,
+          nav2_costmap_2d::LETHAL_OBSTACLE);
+      for (int i = 0; i < n + 2; ++i) {
+        const double c0 = threadCpuUs();
+        const auto w0 = std::chrono::steady_clock::now();
+        (void)ctrl_->computeVelocityCommands(pose, v, nullptr);
+        const double w = std::chrono::duration<double, std::micro>(
+          std::chrono::steady_clock::now() - w0).count();
+        if (i >= 2) {   // after the confirmation
+          cpu->push_back(threadCpuUs() - c0);
+          wall->push_back(w);
+        }
+      }
+      for (const auto & c : cells) {
+        cm->setCost(c.first, c.second, nav2_costmap_2d::FREE_SPACE);
+      }
+    };
+  double worst_ahead = 0.0;
+  double worst_mean = -1.0;
+  for (double ahead = 0.30; ahead <= 2.30 + 1e-9; ahead += 0.05) {
+    std::vector<double> cpu, wall;
+    measure(ahead, 10, &cpu, &wall);
+    double sum = 0.0;
+    for (double c : cpu) {
+      sum += c;
+    }
+    if (sum / cpu.size() > worst_mean) {
+      worst_mean = sum / cpu.size();
+      worst_ahead = ahead;
+    }
+  }
+  std::vector<double> cpu, wall;
+  measure(worst_ahead, 200, &cpu, &wall);
+  auto stats = [](std::vector<double> a) {
+      std::sort(a.begin(), a.end());
+      double sum = 0.0;
+      for (double x : a) {
+        sum += x;
+      }
+      return std::vector<double>{sum / a.size(), a[static_cast<std::size_t>(0.95 * a.size())],
+        a.back()};
+    };
+  const auto c = stats(cpu);
+  const auto w = stats(wall);
+  std::printf("[plugin time] both lanes blocked, wall %.2f m ahead, re-plan every cycle: CPU mean "
+    "%.0f us, p95 %.0f us, max %.0f us; wall mean %.0f us, p95 %.0f us, max %.0f us\n",
+    worst_ahead, c[0], c[1], c[2], w[0], w[1], w[2]);
+  EXPECT_LT(c[2], 10000.0);
+}
+
+// The full band count in the plugin: a borrow goes on past a box in the own lane 1.0 m ahead,
+// and a cell beside the rover touches the band but not the footprint (searched on the costmap's
+// grid), so every candidate free of contact has a pose in the band and the band poses of all of
+// them are counted, every cycle (re-plan every cycle, the rover held in place). Thread CPU time
+// per cycle; reported, not held to a limit.
+TEST_F(PluginBorrowTimeTest, PlanningTimeWithTheFullBandCount)
+{
+  ctrl_->setPlan(straightPath(8.0));
+  auto * cm = costmap_->getCostmap();
+  nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *> checker(cm);
+  const double c = node_->get_parameter("FollowLane.pass_clearance_m").as_double();
+  const auto footprint = costmap_->getRobotFootprint();
+  const auto band = grownFootprint(*costmap_, c);
+  const double x0 = 0.5;
+  const auto lethal = static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE);
+  // At the rover and on the lane centre ahead of it, up to 0.2 m.
+  const auto cost = [&](double x, const std::vector<geometry_msgs::msg::Point> & fp) {
+      double ox = 0.0;
+      double oy = 0.0;
+      courseToOdom(x, 0.0, ox, oy);
+      return checker.footprintCostAtPose(ox, oy, kYaw, fp);
+    };
+  double cell_x = 0.0;
+  double cell_y = 0.0;
+  for (double dx = -0.10; dx <= 1e-9 && cell_y == 0.0; dx += 0.025) {
+    for (double y = -0.30; y <= -0.15; y += 0.005) {
+      const auto cells = markCourseRect(cm, x0 + dx, x0 + dx, y, y,
+          nav2_costmap_2d::LETHAL_OBSTACLE);
+      bool clear = cost(x0, band) >= lethal;
+      for (int k = 0; k <= 4 && clear; ++k) {
+        clear = cost(x0 + 0.05 * k, footprint) < lethal;
+      }
+      if (clear) {
+        cell_x = dx;
+        cell_y = y;
+        break;
+      }
+      for (const auto & q : cells) {
+        cm->setCost(q.first, q.second, nav2_costmap_2d::FREE_SPACE);
+      }
+    }
+  }
+  ASSERT_LT(cell_y, 0.0);
+  markCourseRect(cm, x0 + 1.0, x0 + 1.2, -0.1, 0.1, nav2_costmap_2d::LETHAL_OBSTACLE);
+  geometry_msgs::msg::Twist v;
+  v.linear.x = 0.30;
+  const auto pose = odomPose(x0, 0.0, 0.0);
+  std::vector<double> cpu;
+  double angular = 0.0;
+  for (int i = 0; i < 205; ++i) {
+    const double c0 = threadCpuUs();
+    const auto cmd = ctrl_->computeVelocityCommands(pose, v, nullptr);
+    if (i >= 5) {   // borrowing from the second cycle on
+      cpu.push_back(threadCpuUs() - c0);
+      angular = std::max(angular, cmd.twist.angular.z);
+    }
+  }
+  std::sort(cpu.begin(), cpu.end());
+  double sum = 0.0;
+  for (double x : cpu) {
+    sum += x;
+  }
+  std::printf("[plugin time] borrowing, cell %.3f m right of and %.3f m behind the rover in the "
+    "band only, re-plan every cycle: CPU mean %.0f us, p95 %.0f us, max %.0f us\n", -cell_y,
+    -cell_x, sum / cpu.size(), cpu[static_cast<std::size_t>(0.95 * cpu.size())], cpu.back());
+  EXPECT_GT(angular, 0.0);   // the plan leaves the lane to the left: the borrow goes on
 }

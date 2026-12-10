@@ -71,7 +71,27 @@ void SpeedProfile::build(
     v_[k] = std::min(back[k], std::sqrt(v_[k - 1] * v_[k - 1] + 2.0 * acc * step_));
     v_[k] = std::max(v_[k], v_min_);
   }
+  computeTimes();
+}
 
+void SpeedProfile::capFromStart(double v_cap, double decel_max)
+{
+  if (v_.empty()) {
+    return;
+  }
+  const double v0 = v_.front();
+  const double cap = std::max(v_cap, v_min_);
+  const double dec = std::max(1e-3, decel_max);
+  for (std::size_t k = 1; k < v_.size(); ++k) {
+    const double x = step_ * static_cast<double>(k);
+    const double braking = std::sqrt(std::max(0.0, v0 * v0 - 2.0 * dec * x));
+    v_[k] = std::min(v_[k], std::max(cap, braking));
+  }
+  computeTimes();
+}
+
+void SpeedProfile::computeTimes()
+{
   t_.resize(v_.size());
   t_[0] = 0.0;
   for (std::size_t k = 1; k < v_.size(); ++k) {

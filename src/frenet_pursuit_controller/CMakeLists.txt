@@ -31,6 +31,7 @@ add_library(${PROJECT_NAME}_core STATIC
   src/frenet.cpp
   src/speed_profile.cpp
   src/frenet_planner.cpp
+  src/lane_corridor.cpp
   src/pure_pursuit.cpp
   src/frenet_pursuit.cpp
   src/control_period.cpp
@@ -63,7 +64,7 @@ if(BUILD_TESTING)
 
   # Library tests (no ROS graph).
   foreach(t test_reference_line test_frenet_planner test_pure_pursuit test_closed_loop
-      test_control_period)
+      test_control_period test_lane_corridor)
     ament_add_gtest(${t} test/${t}.cpp TIMEOUT 300)
     if(TARGET ${t})
       target_link_libraries(${t} ${PROJECT_NAME}_core)
@@ -75,6 +76,21 @@ if(BUILD_TESTING)
   # by the plugin from the files a simulator session loads (ackermann_nav2_bringup's config,
   # beside this package in the source tree; skipped when that package is not there).
   set(NAV2_CONFIG_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../ackermann_nav2_bringup/config)
+
+  # Lane borrowing in the closed-loop model; its cases at the simulator's speed profile only
+  # with those files (then through the plugin's parameter code, as test_sim_speed).
+  ament_add_gtest(test_lane_borrow test/test_lane_borrow.cpp TIMEOUT 900)
+  if(TARGET test_lane_borrow)
+    target_include_directories(test_lane_borrow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+    if(EXISTS ${NAV2_CONFIG_DIR}/nav2_params_sim_speed.yaml)
+      target_link_libraries(test_lane_borrow ${PROJECT_NAME})
+      target_compile_definitions(test_lane_borrow PRIVATE NAV2_CONFIG_DIR="${NAV2_CONFIG_DIR}")
+      ament_target_dependencies(test_lane_borrow rclcpp rclcpp_lifecycle nav2_costmap_2d tf2_ros)
+    else()
+      target_link_libraries(test_lane_borrow ${PROJECT_NAME}_core)
+    endif()
+  endif()
+
   if(EXISTS ${NAV2_CONFIG_DIR}/nav2_params_sim_speed.yaml)
     ament_add_gtest(test_sim_speed test/test_sim_speed.cpp TIMEOUT 600)
     if(TARGET test_sim_speed)

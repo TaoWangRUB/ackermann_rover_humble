@@ -32,10 +32,12 @@ controller, Nav2 bringup, robot_bringup are used as they are).
 
 A file (`format: 1`) holds `name` (= file name), `description`, `course`, a
 `session` block (what the running session must have been started with:
-`lane_controller`, `course_markers`, `speed_profile`; checked, never changed;
+`lane_controller`, `course_markers`, `speed_profile`, `lane_borrow`; checked, never changed;
 `speed_profile` `rover` means lane goals at the real rover's 0.30 m/s, `sim` the
 simulator's own profile (up to 2.0 m/s, change add-sim-speed-profile), and a
-scenario's limits are set for the profile it names), optional
+scenario's limits are set for the profile it names; `lane_borrow` `true` means
+the Frenet lane controller may pass a blocked lane through the oncoming lane,
+`false` that it keeps to its lane, `any` either, see D10), optional
 `entities` (boxes), `init`, the `story` (acts in order) and optional story-wide
 `expect`. An act has one `action`, optional `events` (each fires once, while its
 act runs), an optional `stop_trigger`, `timeout_s` (sim seconds; required for
@@ -136,6 +138,7 @@ for a stop, the target's), from Gazebo's true pose.
 | `clearance_at: {event, max_m}` | clearance to the nearest box in the sample at which the event fired |
 | `min_clearance_m` | smallest distance between the rover's outline (rectangle from base_link: front 0.237 m, rear 0.066 m, half width 0.087 m; course_map's rover size) and any box footprint; 0 is touching, below 0 overlap; the report gives it per Nav2 recovery count too |
 | `forward_after_stop: {stop, max_m}` | how far base_link got ahead of the place of its first stop while a box was in the world, along the heading it stood with; the first stop is the first sample at which the trigger `stop` holds (counted as the act's events count); backing up is allowed |
+| `corner_offset: {lane: {road, lane}, from_s, to_s, left_max_m, right_max_m}` (or a list of them) | the corners of the rover's outline across a named lane's centre line (left of the lane's direction positive), over the samples whose base_link lies on the lane between road stations `from_s` and `to_s` (and within 1.0 m of it): the largest offset to the left and to the right; the report adds the path driven with a corner beyond the inner face of the line on the lane's left and where (D10) |
 | `position_state` | the localizer's state in every sample |
 | `estimate_error: {along_p95_m, across_p95_m}` | the stack's base_link (TF `course -> ackermann/base_link`) against the true one; always reported |
 | `duration_s`, `tilt_deg` | the act's (story's) sim seconds; largest roll or pitch |
@@ -265,7 +268,8 @@ the host (`${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/`) and in the container
 simulation's launch pid, domain, Gazebo partition and address, world, course
 argument, course name (file name), course file, start place, the lane map file
 of this launch, lane controller, speed profile (`SPEED_PROFILE=rover` for every
-session so far), lane markings, markers on or off, course start mode, pose file,
+session so far), lane borrowing (`LANE_BORROW=true` with `--lane-borrow`, else
+`false`), lane markings, markers on or off, course start mode, pose file,
 the test settings and the window setting. A reader tells a
 running session from an ended one by the launch pid and the session marker in
 its environment. `stop_sim_session.sh` removes the host's file first; the
@@ -277,14 +281,18 @@ how a failed wait is reported.
 ### D8. run_scenario.sh
 
 Per scenario: `--describe` in the container gives what the scenario needs
-(course, init place, start place, lane controller, markers, speed profile); the
+(course, init place, start place, lane controller, markers, speed profile, lane
+borrow); the
 session state comes from `session.env`. No session: start one with `--course C
 --start P --course-start place:P --course-markers off` (on when the scenario asks
 for markers) and the lane controller asked for; P is the init place, or the
 course's start place when the init names none; `--rover-speed` when the scenario's
 speed profile is `rover`, the start script's default (the simulator's profile) for
-`sim` and `any`. A ready session that does not fit (a session with the other
-speed profile among them), or a
+`sim` and `any`; `--lane-borrow` when the scenario's `lane_borrow` is `true`,
+the start script's default (no lane borrowing) for `false` and `any`. A ready
+session that does not fit (a session with the other speed profile or the other
+lane borrowing among them; a `session.env` without `LANE_BORROW`, written before
+the option existed, fits only `any`), or a
 session that is not ready (its start did not finish or failed, or its simulation
 ended while other parts run): say what is wrong, run nothing (NOT RUN);
 `--fresh` restarts it. A ready session that fits is used as it is. The runner
@@ -371,6 +379,57 @@ cancels and disarms):
   result folder, before any restart of the session (lead's decision of
   2026-12-10: the backtrace is the evidence that shows which PX4 thread stands
   still, and a stall seen once in about 270 arms must not pass without it).
+
+### D10. Lane-borrow scenarios (change `add-lane-borrow-pass`)
+
+The Frenet controller's lane borrowing (pass a box that blocks the lane through
+the oncoming lane, only as far as needed; never in junction zones or on a path's
+last metre; stop when both lanes are blocked) is off in every session unless
+asked for. Four scenarios check it in the simulator: `pass_box_on_arc`,
+`both_lanes_blocked`, `no_pass_in_junction` and `no_pass_near_goal`. What the
+runner gained for them, the smallest set a first simulator check needs:
+
+- Session: `start_sim_session.sh --lane-borrow` (only with a course that has
+  roads and `--lane-controller frenet`, else exit 2) adds `lane_borrow:=true` to
+  the launch line (robot_bringup passes it to Nav2's FollowLane), says "Lane
+  borrow: on/off" in its summary and writes `LANE_BORROW=true|false` to
+  `session.env`. The scenario key `session.lane_borrow: true|false|any`
+  (default any; `true` refused with `lane_controller: mppi`) is compared like
+  the other keys by the runner and `run_scenario.sh`, `--describe` prints
+  `SCENARIO_LANE_BORROW`, and `run_scenario.sh` starts a session with
+  `--lane-borrow` for `true`.
+- The running stack: the runner reads `controller_server/FollowLane.lane_borrow`
+  (with `collision_check_length_m`, `borrow_max_speed_mps` and
+  `pass_clearance_m`, recorded with the other stack parameters) and gives NOT RUN
+  when it does not match a `true` or `false` scenario: `true` needs the parameter
+  true; `false` takes false or a stack without the parameter (built before lane
+  borrowing, which keeps to its lane). `session.env` says what the session was
+  started with; this says what the stack does.
+- Verdict `corner_offset` (D3): the rover's outline corners against a named
+  lane, between two road stations. The named lane, not the lane the sample is
+  located on: during a pass base_link may be nearer the oncoming lane's centre,
+  and near junctions a connector could be taken. The lane's centre line is
+  sampled every 0.05 m of road station with the same function that resolves
+  lane positions (`course_map.geometry`), at load time, so the judge stays pure;
+  a corner's offset is taken across the nearest segment's line. Samples whose
+  base_link projects before `from_s` or after `to_s`, or lies more than 1.0 m
+  from the lane (farther than the lane guard lets base_link go on a two-lane
+  road, nearer than any other road of the hall), are not counted. The limits are
+  written in the scenario: 0.19 m is the inner face of the line beside a hall lane
+  (lane centre to line centre 0.20 m, line 0.02 m wide); a list of stretches
+  judges e.g. the whole route and the path's last metre separately.
+
+Left out (not needed for a first check at the rover's speed; each named in the
+lane-borrow design's list): a lane deviation that skips the pass (the lane
+deviation already locates base_link on the lane it heads along, which during a
+pass is the own lane, so it reads the pass's offset; the four scenarios judge
+`corner_offset` instead and leave `lane_deviation` to `lane_keep_lap`); the
+speed while across the centre line (at speed profile `rover` every lane speed is
+0.30 m/s, the same as `borrow_max_speed_mps`; needed for a pass at the
+simulator's profile); a count of borrow starts and backs from FollowLane's log
+lines on `/rosout` (the geometry says whether the rover moved out; the lines are
+in the session's `sim.log`); the simulator's speed profile for these scenarios
+(they declare `rover`).
 
 ## Limits of this change
 
@@ -498,6 +557,10 @@ In a fresh session (forward test 0.127 m, upright):
 - `stop_on_cancel` PASS: cancelled at 0.308 m/s, stopped within 0.030 m against the limit 0.124 m, nothing backward.
 
 ## Open points
+
+- D10: the four lane-borrow scenarios have not run in the simulator; their
+  limits are design values and geometry, the lead's own rules marked in the
+  files.
 
 - `latency_s` 0.34 of `stop_on_cancel` is an estimate; set it from the
   `latency_used_s` of runs.

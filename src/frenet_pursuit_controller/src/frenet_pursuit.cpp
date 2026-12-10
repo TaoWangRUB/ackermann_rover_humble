@@ -65,11 +65,14 @@ void FrenetPursuit::setParams(const FrenetPursuitParams & params)
 {
   params_ = params;
   planner_.setParams(params.planner);
+  if (ref_.valid()) {
+    corridor_.build(ref_, params_.borrow, borrow_on_path_);
+  }
 }
 
-std::string FrenetPursuit::setPath(const std::vector<Point2> & points)
+std::string FrenetPursuit::setPath(const std::vector<Point2> & points, bool borrow_on_path)
 {
-  if (ref_.valid() && samePoints(points, path_points_)) {
+  if (ref_.valid() && samePoints(points, path_points_) && borrow_on_path == borrow_on_path_) {
     return "";
   }
   ReferenceLine ref;
@@ -79,6 +82,9 @@ std::string FrenetPursuit::setPath(const std::vector<Point2> & points)
   }
   ref_ = std::move(ref);
   path_points_ = points;
+  borrow_on_path_ = borrow_on_path;
+  corridor_.build(ref_, params_.borrow, borrow_on_path_);
+  blocked_ = false;  // its station was on the old path
   held_ = Trajectory{};
   new_path_ = true;
   located_ = false;
@@ -108,6 +114,11 @@ void FrenetPursuit::reset()
 {
   ref_ = ReferenceLine{};
   path_points_.clear();
+  corridor_.clear();
+  borrow_on_path_ = true;
+  borrowing_ = false;
+  blocked_ = false;
+  clock_s_ = 0.0;
   held_ = Trajectory{};
   new_path_ = false;
   speed_limit_changed_ = false;
@@ -144,7 +155,8 @@ FrenetState FrenetPursuit::measuredState(const Pose2 & pose, double v, double ya
 }
 
 StepResult FrenetPursuit::step(
-  const Pose2 & pose, double v, double yaw_rate, const CollisionFn & collides)
+  const Pose2 & pose, double v, double yaw_rate, const CollisionFn & collides, double t_s,
+  const CollisionFn & in_band)
 {
   const auto t0 = Clock::now();
   StepResult r;
@@ -153,6 +165,8 @@ StepResult FrenetPursuit::step(
     return r;
   }
   const double dt = std::max(1e-3, params_.control_period_s);
+  clock_s_ = std::isnan(t_s) ? clock_s_ + dt : t_s;
+  const double now = clock_s_;
 
   // Where the vehicle is on the reference line.
   ReferenceLine::Projection proj;
@@ -232,7 +246,66 @@ StepResult FrenetPursuit::step(
       start = measuredState(pose, v, yaw_rate, proj.s);
     }
     PlanStats stats;
-    held_ = planner_.plan(ref_, start, targetSpeed(), ref_.length(), collides, &stats);
+    const LaneCorridor * corridor = corridor_.active() ? &corridor_ : nullptr;
+    // A borrow in progress goes on as long as it is needed; a new one needs the confirmation.
+    Trajectory planned = planner_.plan(ref_, start, targetSpeed(), ref_.length(), collides,
+        &stats, corridor, borrowing_, in_band);
+    if (borrowing_ && corridor != nullptr && stats.own_offsets_only && held_.valid) {
+      // No valid candidate during a borrow: the held trajectory stays the plan while it is free
+      // and inside the corridor, else the rover stops on it before the first pose that is not.
+      bool on_road = false;
+      int checks = 0;
+      const double check_to = std::min(proj.s + params_.planner.collision_check_length_m,
+          ref_.length());
+      const double sb = planner_.firstBlocked(ref_, held_, proj.s, check_to, collides,
+          corridor, 0.0, &on_road, &checks);
+      stats.collision_checks += checks;
+      if (std::isinf(sb)) {
+        planned = held_;
+        r.held_kept = true;
+      } else {
+        planned = held_;
+        const double s_stop = std::max(proj.s,
+            std::min(ref_.length(), sb - params_.planner.obstacle_stop_margin_m));
+        planned.profile.build(ref_, proj.s, start.v, targetSpeed(), s_stop,
+            params_.planner.speed);
+        planned.profile.capFromStart(std::min(targetSpeed(), params_.borrow.max_speed_mps),
+            params_.planner.speed.decel_max);
+        planned.obstacle_stop = true;
+        planned.s_collision = sb;
+        planned.road_stop = on_road;
+        r.held_stop = true;
+      }
+    }
+    held_ = planned;
+    if (corridor != nullptr && !borrowing_) {
+      if (stats.own_lane_blocked) {
+        const auto & b = params_.borrow;
+        if (!blocked_ ||
+          std::fabs(stats.first_contact_s - blocked_station_) > b.confirm_station_tolerance_m)
+        {
+          blocked_ = true;
+          blocked_since_s_ = now;
+          blocked_station_ = stats.first_contact_s;
+        } else if (now - blocked_since_s_ >= b.confirm_s - 1e-6) {
+          // Blocked at the same station in every plan for long enough: the oncoming lane may
+          // be used from this plan on.
+          PlanStats again;
+          held_ = planner_.plan(ref_, start, targetSpeed(), ref_.length(), collides, &again,
+              corridor, true, in_band);
+          again.collision_checks += stats.collision_checks;
+          again.band_checks += stats.band_checks;
+          again.own_lane_blocked = true;
+          again.first_contact_s = stats.first_contact_s;
+          stats = again;
+          r.borrow_confirmed = true;
+        }
+        r.own_lane_blocked = true;
+        r.blocked_for_s = now - blocked_since_s_;
+      } else {
+        blocked_ = false;
+      }
+    }
     stats.collision_checks += r.plan_stats.collision_checks;
     r.plan_stats = stats;
     cycles_since_plan_ = 0;
@@ -241,8 +314,37 @@ StepResult FrenetPursuit::step(
     r.replan = reason;
     r.start_from_held = from_held;
     tracking(r);
+    if (corridor_.active()) {
+      const auto bounds = corridor_.baseBounds(ref_, proj.s);
+      r.corridor_min = bounds.first;
+      r.corridor_max = bounds.second;
+      // A plan that ends outside the own lane starts a borrow.
+      if (!borrowing_ && !corridor_.contains(ref_, proj.s, held_.d_end, 0.0, false)) {
+        borrowing_ = true;
+        blocked_ = false;
+        r.borrow_started = true;
+      }
+    }
     r.plan_time_us = microsSince(tp);
   }
+
+  // Back in the own lane: the plan ends in it and the body is in it.
+  if (borrowing_) {
+    if (!corridor_.active()) {
+      borrowing_ = false;
+    } else {
+      const double dd_measured =
+        (1.0 - rp.kappa * proj.d) * std::tan(normalizeAngle(pose.yaw - rp.theta));
+      if (corridor_.contains(ref_, proj.s, held_.d_end, 0.0, false) &&
+        corridor_.contains(ref_, proj.s, proj.d, dd_measured, false))
+      {
+        borrowing_ = false;
+        r.back_in_lane = true;
+      }
+    }
+  }
+  r.borrowing = borrowing_;
+  r.d_end = held_.d_end;
 
   // Track the held trajectory.
   r.pursuit = purePursuit(ref_, held_, pose, v, yaw_rate, proj.s, params_.pursuit);

@@ -83,6 +83,52 @@ controller_server:
       wheel_base_m: 0.174
       steering_per_angular_command: 0.4   # steering angle (rad) per unit of angular command
 
+      # --- Passing a blocked lane through the oncoming lane -----------------------------------
+      lane_borrow: false            # off: the planner keeps to lateral_end_offsets_m and nothing
+                                    # below in this block is used. On: end offsets every
+                                    # lateral_sample_step_m across the own lane and, where
+                                    # allowed, the oncoming lane; among the trajectories free of
+                                    # contact that keep the body inside its lines: the fewest
+                                    # poses inside pass_clearance_m, then the smallest offset, at
+                                    # equal size the one away from the oncoming lane, then the
+                                    # lowest cost. None valid: the lane-centre plan above
+                                    # (obstacle stop)
+      lateral_sample_step_m: 0.05   # grid of the end offsets between the corridor's bounds at the
+                                    # rover (0 is always one of them)
+      lane_width_m: 0.0             # line centre to line centre; 0 = unknown: no corridor, as
+      line_width_m: 0.0             # lane_borrow off (the launch file sets both from the lane map)
+      oncoming_lane_side: "left"    # side of the oncoming lane ("left" for right-hand traffic;
+                                    # the launch file sets it from the lane map)
+      line_margin_m: 0.02           # the body outline stays this far inside the lines' inner faces
+      outline_front_m: 0.237        # body outline from base_link (rear axle centre): front, rear
+      outline_rear_m: 0.066         # and half width (the rover's chassis); used for the corridor
+      outline_half_width_m: 0.087   # only, collisions use the costmap footprint
+      no_borrow_before_path_end_m: 1.0  # never in the oncoming lane on a path's last metres
+      borrow_zone_margin_m: 0.30    # the no-borrow zones grow by this along the path, both ends
+      borrow_confirm_s: 1.0         # a borrow starts only after every plan for this long (node
+                                    # clock) found the own lane blocked (no own-lane candidate
+                                    # free: the obstacle stop) ...
+      borrow_confirm_station_tolerance_m: 0.15  # ... with the first contact within this of the
+                                    # same station; one free plan starts the count again. Until
+                                    # then the rover approaches and brakes for the stop
+      borrow_max_speed_mps: 0.30    # speed cap of a trajectory outside the own lane, and of the
+                                    # approach while the own lane is blocked; the rover brakes
+                                    # down to it (max_decel_mps2) from the first blocked plan on
+      borrow_move_out_curvature_share: 0.8  # a move out of the own lane only within this share
+                                    # of the curvature limit (1 / min_turning_radius_m); the rest
+                                    # is steering authority to correct the tracking error. A box
+                                    # that leaves less room is stopped for in the lane
+      pass_clearance_m: 0.02        # clearance kept beyond the costmap footprint where it can
+                                    # (the footprint grown by this; a circle in radius): the
+                                    # largest tracking error in a pass plus what the footprint
+                                    # can cut between two check poses, see the change's design
+      no_borrow_zones: ""           # polygons [[[x, y], [x, y], ...], ...] where the oncoming lane
+                                    # is never used (junctions; the launch file computes them
+                                    # from the lane map)
+      no_borrow_zones_frame: ""     # frame of the zones; empty = no zones given: no borrowing,
+                                    # end offsets inside the own lane only. A path in another
+                                    # frame is driven without borrowing (one warning)
+
       # --- Reference line from the Nav2 path -------------------------------------------------
       path_simplify_tolerance_m: 0.003  # Douglas-Peucker tolerance before the spline
       path_knot_spacing_m: 0.25         # longest distance between spline knots

@@ -34,12 +34,18 @@ struct Scenario
   /// The true obstacles for the clearance check, when the controller's view (collides) differs
   /// from them (e.g. an obstacle that appears only once a sensor reaches it); empty = collides.
   CollisionFn truth_collides;
+  CollisionFn in_band;         ///< the footprint grown by the pass clearance (lane borrowing)
   /// Called at every control cycle before the controller, with the time and the true pose (lets
   /// a scenario change what the controller sees).
   std::function<void(double t, const Pose2 & truth)> on_cycle;
   /// The path the controller gets, if not the route's own (e.g. cut where the goal is);
   /// errors are still measured against the route's true centre.
   std::vector<Point2> path;
+  /// Optional observers, without effect on the run: the result of every control cycle, and
+  /// the true pose at every plant sample with the controller (its reference line and held
+  /// trajectory).
+  std::function<void(double t, const StepResult & r)> on_result;
+  std::function<void(double t, const Pose2 & true_pose, const FrenetPursuit & ctrl)> on_sample;
 };
 
 struct SimConfig
@@ -51,6 +57,10 @@ struct SimConfig
   double yaw_rate_noise_radps{0.02};
   unsigned seed{1};
   bool record{false};
+  /// Also move the plant to every control time and check the clearance there when the period is
+  /// not a multiple of the 0.01 s sample step; otherwise the pose read at a cycle is the last
+  /// sample's, up to 0.01 s old. That extra sample is left out of the error statistics.
+  bool sample_at_cycle{false};
   VehicleModelParams vehicle;
   FrenetPursuitParams controller;
 };
@@ -207,7 +217,10 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
       normalizeAngle(tp.yaw + cfg.yaw_noise_rad * n01(rng))};
     const double v_meas = veh.speed() + cfg.speed_noise_mps * n01(rng);
     const double w_meas = veh.yawRate() + cfg.yaw_rate_noise_radps * n01(rng);
-    const StepResult r = ctrl.step(meas, v_meas, w_meas, sc.collides);
+    const StepResult r = ctrl.step(meas, v_meas, w_meas, sc.collides, t, sc.in_band);
+    if (sc.on_result) {
+      sc.on_result(t, r);
+    }
     if (r.status != StepStatus::kOk) {
       std::printf("[%s] controller status %s at t %.2f\n", sc.name.c_str(), toString(r.status), t);
       break;
@@ -246,9 +259,20 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
     }
     veh.command(t, r.v, r.angular);
 
-    // Plant until the next cycle; sample the true error.
+    // Plant until the next cycle; sample the true error every sample_dt (and, with
+    // sample_at_cycle, check the clearance at the next cycle when the period is not a multiple
+    // of sample_dt).
     const double t_next = t + dt;
+    std::vector<double> sample_times;
     for (double ts = t + sample_dt; ts <= t_next + 1e-9; ts += sample_dt) {
+      sample_times.push_back(ts);
+    }
+    const std::size_t regular_samples = sample_times.size();
+    if (cfg.sample_at_cycle && (sample_times.empty() || sample_times.back() < t_next - 1e-9)) {
+      sample_times.push_back(t_next);
+    }
+    for (std::size_t i = 0; i < sample_times.size(); ++i) {
+      const double ts = sample_times[i];
       veh.advanceTo(std::min(ts, t_next));
       const Pose2 p = veh.pose();
       driven += std::hypot(p.x - last.x, p.y - last.y);
@@ -262,6 +286,12 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
         if (truth_fn(p.x, p.y, p.yaw)) {
           res.min_obstacle_clearance = 0.0;
         }
+      }
+      if (sc.on_sample) {
+        sc.on_sample(ts, p, ctrl);
+      }
+      if (i >= regular_samples) {
+        continue;
       }
       if (!step_done && tc.s >= sc.step_at_s) {
         veh.displace(-sc.step_m * std::sin(tc.theta), sc.step_m * std::cos(tc.theta));

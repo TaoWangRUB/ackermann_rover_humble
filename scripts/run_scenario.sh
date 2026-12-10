@@ -19,14 +19,17 @@
 #
 # Per scenario:
 #   1. What it needs from a session (course, init place, lane controller,
-#      markers): run_scenario --describe in the container.
+#      markers, speed profile, lane borrow): run_scenario --describe in the
+#      container.
 #   2. The session on the domain, from the session.env that
 #      start_sim_session.sh writes once the session is ready:
 #      - none runs: start one that fits: start_sim_session.sh --course C
 #        --start P --course-start place:P --course-markers off (on when the
 #        scenario asks for markers) [--lane-controller as asked]
 #        [--rover-speed when the scenario's speed profile is rover; the
-#        simulator's profile, the start script's default, for sim and any],
+#        simulator's profile, the start script's default, for sim and any]
+#        [--lane-borrow when the scenario's lane_borrow is true; the start
+#        script's default, no lane borrowing, for false and any],
 #        where P is the scenario's init place (the course's start place when
 #        the init names none);
 #      - one that does not fit the scenario's session: block: say what
@@ -117,6 +120,7 @@ session_pids() {
 # ── the scenario ───────────────────────────────────────────────────────
 SCENARIO_KEYS="SCENARIO_NAME SCENARIO_COURSE SCENARIO_INIT_PLACE SCENARIO_START_PLACE"
 SCENARIO_KEYS+=" SCENARIO_LANE_CONTROLLER SCENARIO_COURSE_MARKERS SCENARIO_SPEED_PROFILE"
+SCENARIO_KEYS+=" SCENARIO_LANE_BORROW"
 # What the scenario needs from a session (the SCENARIO_* variables, from the
 # runner's --describe) and its name or file as the container sees it
 # (CT_TARGET).
@@ -149,7 +153,7 @@ describe_scenario() {
     fi
     log "scenario ${SCENARIO_NAME}: course ${SCENARIO_COURSE}, init place ${SCENARIO_INIT_PLACE:-none}," \
         "lane controller ${SCENARIO_LANE_CONTROLLER}, markers ${SCENARIO_COURSE_MARKERS}," \
-        "speed profile ${SCENARIO_SPEED_PROFILE:-any}"
+        "speed profile ${SCENARIO_SPEED_PROFILE:-any}, lane borrow ${SCENARIO_LANE_BORROW:-any}"
 }
 
 # ── the session ────────────────────────────────────────────────────────
@@ -195,6 +199,7 @@ find_session() {
         SESSION_STATE=none
     fi
 }
+# ── session fit and start (test_lane_borrow.py runs this block on its own)
 # What differs between the scenario's needs and the session, one line each
 # (the runner checks the same again before it drives).
 # shellcheck disable=SC2154  # SESS_* come from session.env
@@ -216,6 +221,13 @@ session_misfits() {
             && "${SESS_SPEED_PROFILE:-}" != "${SCENARIO_SPEED_PROFILE}" ]]; then
         echo "speed profile: the scenario needs ${SCENARIO_SPEED_PROFILE}," \
              "the session runs ${SESS_SPEED_PROFILE:-?}"
+    fi
+    # A session.env without LANE_BORROW (written before the option existed) fits
+    # only a scenario that does not care.
+    if [[ "${SCENARIO_LANE_BORROW:-any}" != "any" \
+            && "${SESS_LANE_BORROW:-}" != "${SCENARIO_LANE_BORROW}" ]]; then
+        echo "lane borrow: the scenario needs ${SCENARIO_LANE_BORROW}," \
+             "the session runs ${SESS_LANE_BORROW:-?}"
     fi
 }
 START_FAILED=false
@@ -241,12 +253,23 @@ start_session() {
             START_FAILED=true
             return 1 ;;
     esac
+    # Lane borrowing: true = --lane-borrow; false and any = the start script's
+    # default (FollowLane keeps to its lane).
+    case "${SCENARIO_LANE_BORROW:-any}" in
+        true)      args+=(--lane-borrow) ;;
+        false|any) ;;
+        *)
+            log "cannot start a session for ${SCENARIO_NAME}: unknown lane borrow ${SCENARIO_LANE_BORROW}"
+            START_FAILED=true
+            return 1 ;;
+    esac
     log "starting a session for ${SCENARIO_NAME}: ./scripts/start_sim_session.sh ${args[*]}"
     if ! "${SCRIPT_DIR}/start_sim_session.sh" "${args[@]}"; then
         START_FAILED=true
         return 1
     fi
 }
+# ── end of session fit and start ───────────────────────────────────────
 stop_session() {
     log "stopping session ${NAME}"
     "${SCRIPT_DIR}/stop_sim_session.sh" --domain "${DOMAIN}"

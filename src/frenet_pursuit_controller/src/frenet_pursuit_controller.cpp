@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "nav2_costmap_2d/cost_values.hpp"
+#include "nav2_costmap_2d/footprint.hpp"
 #include "nav2_util/node_utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
 #include "tf2/utils.h"
@@ -144,6 +145,58 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
   fp.reference.max_knot_spacing_m =
     declareAndGet(node, p + "path_knot_spacing_m", fp.reference.max_knot_spacing_m);
 
+  // Passing a blocked lane through the oncoming lane. Lane geometry, oncoming side and the
+  // zones where it is not allowed come from the course (the launch file reads them from the
+  // lane map); the body outline is the rover's.
+  LaneBorrowParams & lb = fp.borrow;
+  lb.enabled = declareAndGet(node, p + "lane_borrow", false);
+  lb.lateral_sample_step_m =
+    declareAndGet(node, p + "lateral_sample_step_m", lb.lateral_sample_step_m);
+  lb.lane_width_m = declareAndGet(node, p + "lane_width_m", lb.lane_width_m);
+  lb.line_width_m = declareAndGet(node, p + "line_width_m", lb.line_width_m);
+  lb.line_margin_m = declareAndGet(node, p + "line_margin_m", lb.line_margin_m);
+  const std::string oncoming =
+    declareAndGet(node, p + "oncoming_lane_side", std::string("left"));
+  if (oncoming != "left" && oncoming != "right") {
+    throw std::runtime_error("FrenetPursuitController: " + p + "oncoming_lane_side must be "
+            "'left' or 'right', not '" + oncoming + "'");
+  }
+  lb.oncoming_left = oncoming == "left";
+  lb.outline_front_m = declareAndGet(node, p + "outline_front_m", lb.outline_front_m);
+  lb.outline_rear_m = declareAndGet(node, p + "outline_rear_m", lb.outline_rear_m);
+  lb.outline_half_width_m =
+    declareAndGet(node, p + "outline_half_width_m", lb.outline_half_width_m);
+  lb.no_borrow_before_path_end_m =
+    declareAndGet(node, p + "no_borrow_before_path_end_m", lb.no_borrow_before_path_end_m);
+  lb.borrow_zone_margin_m =
+    declareAndGet(node, p + "borrow_zone_margin_m", lb.borrow_zone_margin_m);
+  lb.confirm_s = declareAndGet(node, p + "borrow_confirm_s", lb.confirm_s);
+  lb.confirm_station_tolerance_m = declareAndGet(node,
+      p + "borrow_confirm_station_tolerance_m", lb.confirm_station_tolerance_m);
+  lb.max_speed_mps = declareAndGet(node, p + "borrow_max_speed_mps", lb.max_speed_mps);
+  lb.pass_clearance_m = declareAndGet(node, p + "pass_clearance_m", lb.pass_clearance_m);
+  if (lb.pass_clearance_m < 0.0) {
+    throw std::runtime_error("FrenetPursuitController: " + p + "pass_clearance_m must not be "
+            "negative");
+  }
+  lb.move_out_curvature_share = declareAndGet(node, p + "borrow_move_out_curvature_share",
+      lb.move_out_curvature_share);
+  if (!(lb.move_out_curvature_share > 0.0 && lb.move_out_curvature_share <= 1.0)) {
+    throw std::runtime_error("FrenetPursuitController: " + p + "borrow_move_out_curvature_share "
+            "must be in (0, 1]");
+  }
+  const std::string zones = declareAndGet(node, p + "no_borrow_zones", std::string(""));
+  zones_frame_ = declareAndGet(node, p + "no_borrow_zones_frame", std::string(""));
+  const std::string zones_error = parsePolygons(zones, &lb.no_borrow_zones);
+  zones_usable_ = zones_error.empty() && !zones_frame_.empty();
+  if (!zones_error.empty()) {
+    lb.no_borrow_zones.clear();
+    if (lb.enabled) {
+      RCLCPP_ERROR(logger_, "%s: %sno_borrow_zones cannot be read (%s): no passing through "
+        "the oncoming lane", plugin_name_.c_str(), p.c_str(), zones_error.c_str());
+    }
+  }
+
   // The control period starts as the controller server's nominal one and is then measured from
   // the calls (control_period.hpp).
   double frequency = 10.0;
@@ -203,6 +256,31 @@ void FrenetPursuitController::configure(
     params_.pursuit.speed_latency_s < 0.0 ? params_.pursuit.latency_s :
     params_.pursuit.speed_latency_s,
     1.0 / params_.planner.max_curvature, angular);
+
+  const LaneBorrowParams & lb = params_.borrow;
+  if (lb.enabled) {
+    const std::string problem = laneGeometryProblem(lb);
+    if (!problem.empty()) {
+      RCLCPP_WARN(logger_, "%s: lane_borrow is on but %s: the planner keeps to its end offsets "
+        "on the lane centre, as with lane_borrow off", plugin_name_.c_str(), problem.c_str());
+    } else if (!zones_usable_) {
+      RCLCPP_WARN(logger_, "%s: lane_borrow is on but the no-borrow zones are %s: no passing "
+        "through the oncoming lane; end offsets inside the own lane only", plugin_name_.c_str(),
+        zones_frame_.empty() ? "not given (no_borrow_zones_frame is empty)" : "unreadable");
+    } else {
+      RCLCPP_INFO(logger_, "%s: passes a blocked lane through the oncoming lane (on the %s) "
+        "after %.2f s blocked at the same station (+-%.2f m), at %.2f m/s at most, moving out "
+        "within %.0f %% of the curvature limit, keeping "
+        "%.3f m beyond the footprint where it can: lane %.3f m, lines %.3f m, end offsets every "
+        "%.3f m, body %.3f m inside the lines; not in %zu zones (frame '%s', +%.2f m) nor on the "
+        "last %.2f m of a path", plugin_name_.c_str(),
+        lb.oncoming_left ? "left" : "right", lb.confirm_s, lb.confirm_station_tolerance_m,
+        lb.max_speed_mps, 100.0 * lb.move_out_curvature_share, lb.pass_clearance_m,
+        lb.lane_width_m, lb.line_width_m,
+        lb.lateral_sample_step_m, lb.line_margin_m, lb.no_borrow_zones.size(),
+        zones_frame_.c_str(), lb.borrow_zone_margin_m, lb.no_borrow_before_path_end_m);
+    }
+  }
 }
 
 void FrenetPursuitController::cleanup()
@@ -248,7 +326,18 @@ void FrenetPursuitController::setPlan(const nav_msgs::msg::Path & path)
   for (const auto & ps : path.poses) {
     points.push_back({ps.pose.position.x, ps.pose.position.y});
   }
-  const std::string err = core_.setPath(points);
+  // The zones are polygons in their own frame: on a path in another frame the oncoming lane
+  // is not used at all.
+  const bool borrow_on_path = zones_usable_ && frame == zones_frame_;
+  if (params_.borrow.enabled && zones_usable_ && !borrow_on_path &&
+    frame != mismatch_reported_frame_)
+  {
+    RCLCPP_WARN(logger_, "%s: the path is in frame '%s' and the no-borrow zones in '%s': this "
+      "path is driven without passing through the oncoming lane", plugin_name_.c_str(),
+      frame.c_str(), zones_frame_.c_str());
+    mismatch_reported_frame_ = frame;
+  }
+  const std::string err = core_.setPath(points, borrow_on_path);
   if (!err.empty()) {
     FPC_THROW_INVALID_PATH("FrenetPursuitController: " + err);
   }
@@ -267,7 +356,8 @@ void FrenetPursuitController::setSpeedLimit(const double & speed_limit, const bo
   }
 }
 
-bool FrenetPursuitController::collides(double x, double y, double yaw)
+bool FrenetPursuitController::touches(
+  double x, double y, double yaw, const std::vector<geometry_msgs::msg::Point> & fp)
 {
   const double wx = tf_x_ + tf_cos_ * x - tf_sin_ * y;
   const double wy = tf_y_ + tf_sin_ * x + tf_cos_ * y;
@@ -277,7 +367,7 @@ bool FrenetPursuitController::collides(double x, double y, double yaw)
   if (!costmap->worldToMap(wx, wy, mx, my)) {
     return false;  // outside the local costmap: nothing known there
   }
-  const double cost = collision_checker_.footprintCostAtPose(wx, wy, yaw + tf_yaw_, footprint_);
+  const double cost = collision_checker_.footprintCostAtPose(wx, wy, yaw + tf_yaw_, fp);
   if (cost == static_cast<double>(nav2_costmap_2d::NO_INFORMATION)) {
     return false;  // unknown space is not an obstacle
   }
@@ -297,7 +387,8 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
   // The control period as the vehicle sees it: the time between calls on the node clock. The
   // controller server paces its loop on wall time, so in a simulation slower than real time a
   // cycle is shorter in sim time than 1 / frequency (control_period.hpp).
-  if (period_estimator_.update(clock_->now().seconds())) {
+  const double t_call = clock_->now().seconds();
+  if (period_estimator_.update(t_call)) {
     core_.setControlPeriod(period_estimator_.period());
   }
 
@@ -314,6 +405,7 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
 
   // Collision checks: path frame -> costmap frame.
   CollisionFn collides_fn;
+  CollisionFn in_band_fn;
   std::unique_ptr<std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t>> costmap_lock;
   if (collision_check_) {
     try {
@@ -328,14 +420,37 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
       footprint_ = costmap_ros_->getRobotFootprint();
       costmap_lock = std::make_unique<std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t>>(
         *(costmap_ros_->getCostmap()->getMutex()));
-      collides_fn = [this](double x, double y, double yaw) {return collides(x, y, yaw);};
+      collides_fn = [this](double x, double y, double yaw) {
+          return touches(x, y, yaw, footprint_);
+        };
+      const double clearance = params_.borrow.pass_clearance_m;
+      if (params_.borrow.enabled && clearance > 0.0) {
+        // The band: a circular footprint grown in radius, a polygon padded as the costmap pads.
+        band_footprint_ = footprint_;
+        if (costmap_ros_->getUseRadius()) {
+          for (auto & q : band_footprint_) {
+            const double r = std::hypot(q.x, q.y);
+            if (r > 1e-9) {
+              q.x *= (r + clearance) / r;
+              q.y *= (r + clearance) / r;
+            }
+          }
+        } else {
+          nav2_costmap_2d::padFootprint(band_footprint_, clearance);
+        }
+        in_band_fn = [this](double x, double y, double yaw) {
+            return touches(x, y, yaw, band_footprint_);
+          };
+      }
     } catch (const tf2::TransformException & ex) {
       FPC_THROW_TF_ERROR(std::string("FrenetPursuitController: no transform from ") +
         path_frame_ + " to " + costmap_ros_->getGlobalFrameID() + ": " + ex.what());
     }
   }
 
-  const StepResult r = core_.step(p, velocity.linear.x, velocity.angular.z, collides_fn);
+  // The borrow confirmation counts on the node clock (sim time in a simulation).
+  const StepResult r = core_.step(p, velocity.linear.x, velocity.angular.z, collides_fn, t_call,
+      in_band_fn);
   costmap_lock.reset();
 
   switch (r.status) {
@@ -356,12 +471,46 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
   const rclcpp::Time now = clock_->now();
   publishTrajectory(r, now);
   if (r.replan != ReplanReason::kNone) {
-    RCLCPP_DEBUG(logger_, "%s: re-planned (%s, from %s, period %.3f s): T %.1f s, S %.2f m, "
-      "cost %.3f, %d/%d feasible, %.0f us", plugin_name_.c_str(), toString(r.replan),
-      r.start_from_held ? "held" : "measured", core_.params().control_period_s, core_.trajectory().T, core_.trajectory().S,
-      core_.trajectory().cost, r.plan_stats.feasible, r.plan_stats.candidates, r.plan_time_us);
+    char corridor[256] = "";
+    if (!std::isnan(r.corridor_min)) {
+      char band[64] = "";
+      if (r.plan_stats.band_counted) {
+        std::snprintf(band, sizeof(band), ", none keeps the clearance: %d poses inside it",
+          r.plan_stats.band_poses);
+      }
+      char way_back[64] = "";
+      if (r.plan_stats.way_back_band_refusals > 0) {
+        std::snprintf(way_back, sizeof(way_back), ", %d ways back refused inside the clearance",
+          r.plan_stats.way_back_band_refusals);
+      }
+      std::snprintf(corridor, sizeof(corridor), ", corridor at the rover %+.3f..%+.3f m, %d "
+        "evaluated%s%s%s", r.corridor_min, r.corridor_max, r.plan_stats.evaluated,
+        r.plan_stats.own_offsets_only ? ", none valid: lane centre plan" : "", band, way_back);
+    }
+    RCLCPP_DEBUG(logger_, "%s: re-planned (%s, from %s, period %.3f s): d_end %+.2f m, T %.1f s, "
+      "S %.2f m, cost %.3f, %d/%d feasible, %d collision checks%s, %.0f us", plugin_name_.c_str(),
+      toString(r.replan), r.start_from_held ? "held" : "measured",
+      core_.params().control_period_s, r.d_end, core_.trajectory().T, core_.trajectory().S,
+      core_.trajectory().cost, r.plan_stats.feasible, r.plan_stats.candidates,
+      r.plan_stats.collision_checks, corridor, r.plan_time_us);
   }
-  if (r.stopping_for_obstacle) {
+  if (r.own_lane_blocked && !r.borrow_confirmed) {
+    RCLCPP_DEBUG(logger_, "%s: own lane blocked at %.2f m along the path for %.2f s",
+      plugin_name_.c_str(), r.plan_stats.first_contact_s, r.blocked_for_s);
+  }
+  if (r.borrow_started) {
+    RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000, "%s: lane blocked, passing through the oncoming "
+      "lane: end offset %+.2f m from the lane centre, at %.2f m along the path",
+      plugin_name_.c_str(), r.d_end, r.s);
+  }
+  if (r.back_in_lane) {
+    RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000, "%s: back in the own lane at %.2f m along the "
+      "path", plugin_name_.c_str(), r.s);
+  }
+  if (r.stopping_for_obstacle && core_.trajectory().road_stop) {
+    RCLCPP_WARN_THROTTLE(logger_, *clock_, 2000, "%s: the trajectory would leave the lane "
+      "corridor, stopping before its edge", plugin_name_.c_str());
+  } else if (r.stopping_for_obstacle) {
     RCLCPP_WARN_THROTTLE(logger_, *clock_, 2000, "%s: obstacle on the trajectory, stopping before it",
       plugin_name_.c_str());
   }

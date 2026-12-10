@@ -10,6 +10,7 @@
 #   ./scripts/start_sim_session.sh --lane-markings false # course position from markers only
 #   ./scripts/start_sim_session.sh --gui                 # with the Gazebo window
 #   ./scripts/start_sim_session.sh --rover-speed         # the real rover's speeds
+#   ./scripts/start_sim_session.sh --lane-borrow         # pass a blocked lane through the oncoming one
 #   ./scripts/start_sim_session.sh --domain 79           # another ROS domain
 #   ./scripts/stop_sim_session.sh [--domain N]           # stops it again
 #
@@ -46,6 +47,12 @@
 #                       planner + pure pursuit, with a tight goal checker) or
 #                       mppi (MPPI as for free space). Free-space goals keep
 #                       MPPI. Ignored with --course none (no lanes).
+#   --lane-borrow       the frenet lane controller may pass a box that blocks
+#                       its lane through the oncoming lane, only as far as
+#                       needed, where the course allows it (robot_bringup
+#                       lane_borrow:=true; not in junction zones, not on a
+#                       path's last metre). Default off: it stops before the
+#                       box. Needs a course and --lane-controller frenet.
 #   --course-start markers|place:NAME|pose:X,Y,YAW_DEG|remembered|auto
 #                       where the first course position comes from
 #                       (robot_bringup course_start, default markers): a
@@ -96,7 +103,7 @@
 # The ROS waits of a stage run as one call of scripts/lib/session_wait.py in
 # the container: one ROS node for all of them, not a ros2 command line call
 # per check. Once ready, the start writes the options it was started with
-# (SPEED_PROFILE=sim or rover among them) to
+# (SPEED_PROFILE=sim or rover and LANE_BORROW=true or false among them) to
 # ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/session.env on the host and
 # /tmp/sim_session_<domain>/session.env in the container (run_scenario.sh and
 # the scenario runner read it; stop_sim_session.sh removes the host's).
@@ -144,6 +151,9 @@ LANE_CONTROLLER="frenet"
 # real rover's (--rover-speed). Written to session.env so that a scenario can say which speed
 # its limits are for.
 SPEED_PROFILE="sim"
+# Lane borrowing of the frenet lane controller (--lane-borrow): "false" (default) or "true".
+# Written to session.env so that a scenario can say whether it needs it.
+LANE_BORROW="false"
 MARKERS_FIRST_ONLY="false"
 COURSE_START=""
 COURSE_MARKERS="on"
@@ -182,6 +192,7 @@ while [[ $# -gt 0 ]]; do
         --lane-frame-dump=*) LANE_FRAME_DUMP="${1#--lane-frame-dump=}"; shift ;;
         --gui)       GUI="true"; shift ;;
         --rover-speed) SPEED_PROFILE="rover"; shift ;;
+        --lane-borrow) LANE_BORROW="true"; shift ;;
         --domain)    need_value "$@"; DOMAIN="$2"; shift 2 ;;
         --domain=*)  DOMAIN="${1#--domain=}"; shift ;;
         --timeout)   need_value "$@"; STAGE_TIMEOUT="$2"; shift 2 ;;
@@ -206,6 +217,12 @@ NUM='-?[0-9]*\.?[0-9]+'
     || { echo "ERROR: --course-start must be markers, place:NAME, pose:X,Y,YAW_DEG, remembered or auto" >&2; exit 2; }
 [[ "${COURSE_MARKERS}" == "on" || "${COURSE_MARKERS}" == "off" ]] \
     || { echo "ERROR: --course-markers must be on or off" >&2; exit 2; }
+if [[ "${LANE_BORROW}" == "true" ]]; then
+    [[ "${COURSE}" != "none" && -n "${COURSE}" ]] \
+        || { echo "ERROR: --lane-borrow needs a course with lanes; not with --course none" >&2; exit 2; }
+    [[ "${LANE_CONTROLLER}" == "frenet" ]] \
+        || { echo "ERROR: --lane-borrow is a mode of the frenet lane controller; not with --lane-controller ${LANE_CONTROLLER}" >&2; exit 2; }
+fi
 [[ -z "${START_POSE_ERROR}" || "${START_POSE_ERROR}" =~ ^${NUM},${NUM},${NUM}$ ]] \
     || { echo "ERROR: --start-pose-error must be ALONG,ACROSS,YAW_DEG, e.g. 0.10,0.08,8" >&2; exit 2; }
 
@@ -537,6 +554,10 @@ EOF
         esac
     done <<< "${check}"
 fi
+if [[ "${LANE_BORROW}" == "true" ]] && (( COURSE_ROADS == 0 )); then
+    echo "ERROR: --lane-borrow needs a course with lanes; ${COURSE} has no roads" >&2
+    exit 2
+fi
 # The speed profile's files come from the install space: a build that
 # predates them fails here instead of in a launch pane.
 if [[ "${SPEED_PROFILE}" == "sim" ]]; then
@@ -562,6 +583,11 @@ if [[ -z "${COURSE_ARGS}" ]]; then
     echo "  Goals:         MPPI (no course, no lanes)"
 elif [[ "${LANE_CONTROLLER}" == "frenet" ]]; then
     echo "  Lane goals:    frenet controller (FollowLane); free space MPPI"
+    if [[ "${LANE_BORROW}" == "true" ]]; then
+        echo "  Lane borrow:   on (--lane-borrow): passes a blocked lane through the oncoming lane where allowed"
+    else
+        echo "  Lane borrow:   off: stops before a box in its lane"
+    fi
 else
     echo "  Lane goals:    MPPI (FollowPath), as free space"
 fi
@@ -623,6 +649,7 @@ SIM_CMD+=" nav2:=true nav2_controller:=mppi reversible_drive:=true rviz:=false"
 # Gazebo's own odometry away from PX4's gz_bridge), as on the rover.
 SIM_CMD+=" ${COURSE_ARGS}"
 SIM_CMD+=" lane_controller:=${LANE_CONTROLLER}"
+[[ "${LANE_BORROW}" != "true" ]] || SIM_CMD+=" lane_borrow:=true"
 [[ "${SPEED_PROFILE}" != "sim" ]] || SIM_CMD+=" nav2_speed_params:=${NAV2_SPEED_FILE}"
 [[ -z "${ODOM_DRIFT}" ]] || SIM_CMD+=" sim_odom_drift:=${ODOM_DRIFT}"
 SIM_CMD+=" 'gazebo_args:=${GAZEBO_ARGS}'"
@@ -806,6 +833,7 @@ SESSION_ENV_TEXT="$(
         "LANE_MAP=${LANE_MAP}" \
         "LANE_CONTROLLER=${LANE_CONTROLLER}" \
         "SPEED_PROFILE=${SPEED_PROFILE}" \
+        "LANE_BORROW=${LANE_BORROW}" \
         "LANE_MARKINGS=${LANE_MARKINGS}" \
         "COURSE_MARKERS=${COURSE_MARKERS}" \
         "COURSE_START=${EFFECTIVE_COURSE_START}" \

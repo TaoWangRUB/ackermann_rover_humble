@@ -150,6 +150,16 @@ ARGUMENTS = [
         ),
     ),
     DeclareLaunchArgument(
+        'lane_borrow',
+        default_value='false',
+        choices=['true', 'false'],
+        description=(
+            'FollowLane passes a box that blocks its lane through the oncoming lane, only as far '
+            'as needed (only with lane_controller:=frenet and a route_graph whose lane map gives '
+            'the lane geometry and the junction zones). Off by default'
+        ),
+    ),
+    DeclareLaunchArgument(
         'navigate_through_poses_bt',
         default_value='',
         description=(
@@ -299,6 +309,115 @@ def monitor_steering_params(params_file, follow_lane_file, speed_params_file, re
         'cmd_vel_out_topic': MONITOR_OUT_TOPIC,
     }
     return adapter, monitor_topics
+
+
+def _pose_on_segment(seg, u):
+    """Pose (x, y, heading) at arc length u on a lane map segment (line or arc)."""
+    import math
+
+    x0, y0, h0 = seg['start']
+    k = seg.get('curvature') or 0.0
+    if abs(k) < 1e-12:
+        return x0 + u * math.cos(h0), y0 + u * math.sin(h0), h0
+    h = h0 + k * u
+    return x0 + (math.sin(h) - math.sin(h0)) / k, y0 - (math.cos(h) - math.cos(h0)) / k, h
+
+
+def _pose_on_chain(segments, s):
+    """Pose at station s along a chain of segments (clamped to its ends)."""
+    for seg in segments[:-1]:
+        if s <= seg['length']:
+            return _pose_on_segment(seg, max(0.0, s))
+        s -= seg['length']
+    return _pose_on_segment(segments[-1], min(max(0.0, s), segments[-1]['length']))
+
+
+def _band(segments, s_from, s_to, half_width, closed_length=None, step=0.05):
+    """Polygon [[x, y], ...] of the band +-half_width around the chain from s_from to s_to.
+
+    closed_length: length of a closed road (stations wrap around)."""
+    import math
+
+    if s_to < s_from:
+        if closed_length:
+            s_to += closed_length   # across the closed road's start
+        else:
+            s_from, s_to = s_to, s_from
+    n = max(1, int(math.ceil((s_to - s_from) / step - 1e-9)))
+    left, right = [], []
+    for i in range(n + 1):
+        s = s_from + (s_to - s_from) * i / n
+        if closed_length:
+            s %= closed_length
+        x, y, h = _pose_on_chain(segments, s)
+        left.append([round(x - half_width * math.sin(h), 4), round(y + half_width * math.cos(h), 4)])
+        right.append([round(x + half_width * math.sin(h), 4), round(y - half_width * math.cos(h), 4)])
+    return left + right[::-1]
+
+
+def follow_lane_borrow_params(route_graph):
+    """FollowLane's lane borrowing parameters from the lane map beside the route graph.
+
+    course_map writes lane_map.json beside route_graph.geojson. From it: the lane and line
+    width, the side of the oncoming lane (a lane against its opposite lane), and the zones where
+    the rover must not use the oncoming lane, as polygons in the lane map's frame: at each
+    junction the through road between its split stations (both lanes), the side road from the
+    junction to its mouth line (both lanes) and every connector (its own width). The plugin
+    widens them along its path (borrow_zone_margin_m). Returns (parameters, note); without a
+    usable lane map the parameters are empty and FollowLane keeps to its own lane.
+    """
+    import json
+    import math
+
+    lane_map_file = os.path.join(os.path.dirname(route_graph), 'lane_map.json')
+    if not os.path.isfile(lane_map_file):
+        return {}, (f'FollowLane: no lane map beside the route graph ({lane_map_file}): it does '
+                    'not pass blocked lanes through the oncoming lane')
+    with open(lane_map_file, 'r', encoding='utf-8') as f:
+        lanes = json.load(f)
+    style = lanes.get('style') or {}
+    lane_width = float(style.get('lane_width') or 0.0)
+    line_width = float(style.get('line_width') or 0.0)
+    frame = lanes.get('frame_id') or ''
+    pieces = {p['id']: p for p in lanes.get('pieces', [])}
+    roads = {r['id']: r for r in lanes.get('roads', [])}
+
+    # The oncoming lane's side: where a lane's opposite lies, seen along the lane.
+    sides = set()
+    for p in pieces.values():
+        opposite = pieces.get(p.get('opposite') or '')
+        if p.get('kind') != 'lane' or opposite is None or not p.get('segments'):
+            continue
+        x, y, h = _pose_on_segment(p['segments'][0], 0.0)
+        qx, qy = min(opposite['centre'], key=lambda q: (q[0] - x) ** 2 + (q[1] - y) ** 2)
+        sides.add('left' if math.cos(h) * (qy - y) - math.sin(h) * (qx - x) > 0.0 else 'right')
+    if lane_width <= 0.0 or not frame or len(sides) != 1:
+        return {}, (f'FollowLane: the lane map {lane_map_file} gives no lane width, frame or one '
+                    f'side for the oncoming lanes ({sorted(sides)}): it does not pass blocked '
+                    'lanes through the oncoming lane')
+
+    zones = []
+    for j in lanes.get('junctions', []):
+        through = roads[j['through']]
+        zones.append(_band(through['segments'], j['split_s'][0], j['split_s'][1], lane_width,
+                           through['length'] if through.get('closed') else None))
+        side = roads[j['side_road']]
+        s_junction = 0.0 if j['side_end'] == 'start' else side['length']
+        zones.append(_band(side['segments'], s_junction, j['mouth_s'], lane_width))
+        for cid in j.get('connectors', []):
+            c = pieces[cid]
+            zones.append(_band(c['segments'], 0.0, c['length'], 0.5 * c['width']))
+    params = {
+        'FollowLane.lane_width_m': lane_width,
+        'FollowLane.line_width_m': line_width,
+        'FollowLane.oncoming_lane_side': sides.pop(),
+        'FollowLane.no_borrow_zones': json.dumps(zones, separators=(',', ':')),
+        'FollowLane.no_borrow_zones_frame': frame,
+    }
+    return params, (f'FollowLane: lane {lane_width} m, oncoming lane on the '
+                    f'{params["FollowLane.oncoming_lane_side"]}, {len(zones)} no-borrow zones '
+                    f'({len(lanes.get("junctions", []))} junctions) in frame {frame} from '
+                    f'{lane_map_file}')
 
 
 def _trees_for_follow_lane(nav_to_pose_xml, other_xmls):
@@ -521,17 +640,34 @@ def launch_setup(context, *args, **kwargs):
 
     controller_params = [configured_params]
     if follow_lane:
+        borrow_on = LaunchConfiguration('lane_borrow').perform(context) == 'true'
         controller_params.append(ParameterFile(
             RewrittenYaml(
                 source_file=os.path.join(
                     get_package_share_directory('ackermann_nav2_bringup'),
                     'config', 'nav2_params_follow_lane.yaml'),
                 root_key=namespace,
-                param_rewrites={},
+                # lane_borrow is turned on in the overlay itself. The dictionary below reaches
+                # the controller as a parameter file keyed '/**' (its Node action has no name),
+                # and the node's own entry in a parameter file wins over that: with the
+                # dictionary alone the overlay's false stayed (seen in the simulator on
+                # 2026-12-10). The dictionary carries only parameters no file sets.
+                param_rewrites={'lane_borrow': 'true'} if borrow_on else {},
                 convert_types=True,
             ),
             allow_substs=True,
         ))
+        # Lane borrowing when the launch argument asks for it, with the course's lane geometry
+        # and no-borrow zones. Without it the controller gets no parameter beyond the overlay's
+        # (which keeps lane_borrow false), the same parameters as before lane borrowing existed.
+        if borrow_on:
+            borrow_params, borrow_note = follow_lane_borrow_params(route_graph)
+            controller_params.append({'FollowLane.lane_borrow': True, **borrow_params})
+            follow_lane_info.append(LogInfo(msg=borrow_note))
+        else:
+            follow_lane_info.append(LogInfo(
+                msg='FollowLane: lane_borrow:=false, it keeps to its lane and stops before a box '
+                'that blocks it'))
 
     controller_params += speed_params
 

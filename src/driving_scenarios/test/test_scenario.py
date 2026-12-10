@@ -51,10 +51,13 @@ def place_pose(name):
 PACKAGE_FILES = sorted(glob.glob(os.path.join(SCENARIO_DIR, '*.yaml')))
 
 
-def test_the_six_scenarios_are_there():
+LANE_BORROW_SCENARIOS = ('both_lanes_blocked', 'no_pass_in_junction', 'no_pass_near_goal', 'pass_box_on_arc')
+
+
+def test_the_ten_scenarios_are_there():
     assert [os.path.basename(f)[:-5] for f in PACKAGE_FILES] == [
-        'drive_and_stop', 'goal_refused_unconfirmed', 'lane_keep_lap', 'stop_for_box', 'stop_for_box_abort',
-        'stop_on_cancel']
+        'both_lanes_blocked', 'drive_and_stop', 'goal_refused_unconfirmed', 'lane_keep_lap', 'no_pass_in_junction',
+        'no_pass_near_goal', 'pass_box_on_arc', 'stop_for_box', 'stop_for_box_abort', 'stop_on_cancel']
     assert scenario_names(SCENARIO_DIR) == [os.path.basename(f)[:-5] for f in PACKAGE_FILES]
 
 
@@ -64,8 +67,14 @@ def test_package_scenario_loads(path):
     assert sc.name == os.path.basename(path)[:-5]
     assert sc.course == 'hall'
     assert sc.session.lane_controller == 'frenet'
-    assert sc.session.speed_profile == 'rover'      # their limits are set for the rover's speed
+    # The lane-borrow scenarios drive at the simulator's speed (2.0 m/s, the general case); the
+    # six older ones are the regression set at the rover's 0.30 m/s, where their limits are set.
+    assert sc.session.speed_profile == ('sim' if sc.name in LANE_BORROW_SCENARIOS else 'rover')
     assert sc.init.position.place == 'start'
+    # The four lane-borrow scenarios need a session with lane borrowing; the others any.
+    assert sc.session.lane_borrow == ('true' if sc.name in LANE_BORROW_SCENARIOS else 'any')
+    if sc.name in LANE_BORROW_SCENARIOS:
+        assert sc.entities and all(a.expect.get('corner_offset') for a in sc.story)
     for act in sc.story:
         if act.action.kind == 'acquire_position':
             assert act.timeout_s is not None
@@ -76,7 +85,7 @@ def test_every_limit_says_where_it_comes_from(path):
     """Each line that sets a limit carries a comment, or the comment block just above it does."""
     limit_keys = ('along_m:', 'across_m:', 'yaw_deg:', 'max_m:', 'p95_m:', 'backward_m:', 'moved_m:',
                   'tilt_deg:', 'min_clearance_m:', 'error_code:', 'reason_contains:', 'duration_s:',
-                  'decel_mps2:', 'latency_s:', 'stop:')
+                  'decel_mps2:', 'latency_s:', 'stop:', 'left_max_m:', 'right_max_m:', 'from_s:', 'to_s:')
     lines = open(path).read().splitlines()
     for i, line in enumerate(lines):
         s = line.strip()

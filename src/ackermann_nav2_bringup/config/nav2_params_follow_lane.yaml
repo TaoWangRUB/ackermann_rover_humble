@@ -41,3 +41,8 @@ controller_server:
       # plant at the simulator's control period (0.27 s, see the change's design).
       latency_s: 0.15
       speed_latency_s: 0.15
+      # Pass a box that blocks the lane through the oncoming lane, only as far as needed: off
+      # until verified in the simulator. The launch argument lane_borrow sets it; with it on the
+      # launch file adds the lane geometry, the oncoming side and the junction zones from the
+      # course's lane map (beside the route graph); without them FollowLane keeps to its lane.
+      lane_borrow: false
