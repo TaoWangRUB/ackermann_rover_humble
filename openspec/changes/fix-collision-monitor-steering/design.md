@@ -120,7 +120,55 @@ file's topics (`cmd_vel_smoothed` -> `cmd_vel`), the chain as before this change
 
 ## Risks / Open
 
-- Not run in the simulator or on the rover yet (the lead runs laps at 1.5 and 2.0 m/s, task 3.1).
-- The monitor now projects the real, tighter curve at speed; whether that triggers approach
-  events more or less often on the lap is not known.
+- Not run on the rover yet.
 - CPU on the Jetson not measured (one more node when not composed).
+
+## Simulator findings (2026-12-10, simulator speed profile, laps at up to 2 m/s)
+
+Measured by an agent with a probe on all five command topics and the odometry transform (two
+laps, A: as committed, B: the monitor's `base_shift_correction` set to False for that session
+only); evidence in the work notes (`step7/delay/`). Reviewed by the lead against the analysis
+files.
+
+**The adapter does what it should.** It forwards every message in both directions (801 of 801
+in, 511 of 511 out in lap A) and adds about 0.1 ms each way.
+
+**The monitor holds every command until the transform for "now" exists.** With
+`base_shift_correction: True` it moves the scan's points to the rover's pose at the current
+time, which needs the odom -> base_link transform at that time. That transform arrives with the
+next odometry sample: every 40 ms of simulated time in the simulator (25 Hz, measured), every 33 ms on
+the rover by the relay's setting (30 Hz; not measured on the rover). The command waits for it, and commands that arrive meanwhile replace each
+other.
+
+| | A: correction on | B: correction off |
+|---|---|---|
+| monitor in / out (messages while driving) | 801 / 511 | 1114 / 1114 |
+| `/cmd_vel` rate, wall | 12.7 Hz | 19.9 Hz |
+| controller command -> `/cmd_vel`, simulated time, median / 95 % / largest | 53 / 80 / 105 ms | 6 / 17 / 24 ms |
+| controller commands that never reached `/cmd_vel` | 11 of 374 | 0 of 533 |
+
+509 of the 511 outputs of lap A were written within 20 ms after a transform arrived. The parts
+of the monitor's code that do the lookup were not available to read (headers only); the
+mechanism is inferred from the headers and proven by the A/B.
+
+Decision (lead): the correction stays on for now. In simulated time the wait is one transform
+period (about 40 ms), the same order as on the rover (33 ms), and FollowLane's latency
+compensation (0.10 s) was tuned with it. Switching it off removes about 45 ms of delay but the
+monitor then places an obstacle farther away by speed x scan age (0.1 to 0.2 m at 2 m/s in the
+simulator, 2 to 3 cm at the rover's 0.30 m/s). Open, not tested: a faster odometry transform
+in the simulator (the relay sends 25 Hz of Gazebo's 50 Hz), which would halve the wait and
+keep the correction.
+
+Note on reading simulator timing: controller and smoother run on wall-clock timers (10 and
+20 Hz measured in wall time).
+At a real-time factor of 0.3 to 0.5 the controller's 10 Hz are 20 to 33 Hz of simulated time,
+so the simulator runs the control loop two to three times as often per metre driven as the
+rover will. The 0.1 s control period of the closed-loop model tests is the rover's case.
+
+**Approach slow-downs on a lap without obstacles are real objects.** The monitor projects the
+current speed and yaw rate as a fixed arc for `time_before_collision` 1.2 s: at 2 m/s that is
+2.4 m, nearly straight, while the lane turns. On the hall it reaches course markers that stand
+just outside the lanes (markers 19 and 20 across junction J2, marker 13 outside the west half
+circle): 4 events in lap A, 2 in lap B, each 0.1 to 0.2 s of simulated time, speed reduced by
+8 to 16 %, never a stop. It grows with speed. Open: a shorter `time_before_collision` at the
+simulator's speed, or leave it.

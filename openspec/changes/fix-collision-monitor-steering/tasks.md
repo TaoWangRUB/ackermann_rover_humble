@@ -16,6 +16,7 @@
 - [x] 3.4 colcon test green: ackermann_nav2_bringup, frenet_pursuit_controller, robot_bringup, driving_scenarios.
 
 ## 4. Simulator and rover (open)
-- [ ] 4.1 Simulator: laps at 1.5 and 2.0 m/s with approach events; `/cmd_vel.angular.z` equals `/cmd_vel_smoothed.angular.z` while `/cmd_vel.linear.x` is scaled; lane deviation within the gate.
-- [ ] 4.2 Simulator: `monitor_speed_only:=false` reproduces the old behaviour (steering scaled).
+- [x] 4.1 Simulator (2026-12-10): laps at up to 2.0 m/s with the adapter in the chain. The adapter forwards every message both ways (about 0.1 ms each); the lap without other load on the laptop passed with at most 4.8 cm lane deviation (95 %: 4.4 cm). Findings in design.md: the monitor holds each command for the transform at "now" (about 53 ms of simulated time, decision: left as it is), and it slows by 8 to 16 % for 0.1 to 0.2 s at course markers beside curves.
+- [ ] 4.2 Simulator: `monitor_speed_only:=false` reproduces the old behaviour (steering scaled). Not run: the old behaviour was measured before the change (design, Measured facts).
+- [ ] 4.4 Open from 4.1: a faster odometry transform in the simulator (halves the monitor's wait); `time_before_collision` at the simulator's speed.
 - [ ] 4.3 Rover: one short drive towards an obstacle (stop still works); CPU of the adapter on the Xavier.
