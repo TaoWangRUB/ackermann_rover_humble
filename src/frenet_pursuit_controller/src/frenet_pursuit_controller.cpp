@@ -61,6 +61,7 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
   sp.accel_max = declareAndGet(node, p + "max_accel_mps2", 0.5);
   sp.decel_max = declareAndGet(node, p + "max_decel_mps2", 0.5);
   sp.lateral_accel_max = declareAndGet(node, p + "max_lateral_accel_mps2", 1.0);
+  sp.stop_approach_m = declareAndGet(node, p + "stop_approach_m", sp.stop_approach_m);
   const double r_min = declareAndGet(node, p + "min_turning_radius_m", 0.45);
   const double k_max = r_min > 1e-3 ? 1.0 / r_min : 1e3;
   fp.planner.max_curvature = k_max;
@@ -81,10 +82,14 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
     declareAndGet(node, p + "weight_end_offset", fp.planner.weight_end_offset);
   fp.planner.min_lateral_length_m =
     declareAndGet(node, p + "min_lateral_length_m", fp.planner.min_lateral_length_m);
+  fp.planner.lateral_length_speed_mps =
+    declareAndGet(node, p + "lateral_length_speed_mps", fp.planner.lateral_length_speed_mps);
   fp.planner.collision_check_length_m =
     declareAndGet(node, p + "collision_check_length_m", fp.planner.collision_check_length_m);
   fp.planner.obstacle_stop_margin_m =
     declareAndGet(node, p + "obstacle_stop_margin_m", fp.planner.obstacle_stop_margin_m);
+  fp.obstacle_restart_distance_m =
+    declareAndGet(node, p + "obstacle_restart_distance_m", fp.obstacle_restart_distance_m);
   sp.max_length_m = std::max(2.0, sp.v_max * fp.planner.horizon_max_s + 1.0);
   collision_check_ = declareAndGet(node, p + "collision_check", true);
 
@@ -109,6 +114,8 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
   fp.pursuit.lookahead_max_m = declareAndGet(node, p + "lookahead_max_m", fp.pursuit.lookahead_max_m);
   fp.pursuit.latency_s = declareAndGet(node, p + "latency_s", fp.pursuit.latency_s);
   fp.pursuit.speed_latency_s = declareAndGet(node, p + "speed_latency_s", fp.pursuit.speed_latency_s);
+  fp.pursuit.speed_hold_periods =
+    declareAndGet(node, p + "speed_hold_periods", fp.pursuit.speed_hold_periods);
 
   // Angular command: yaw rate, or a steering command for a drive that maps the angular
   // command to a fixed steering angle per unit whatever the speed.
@@ -137,12 +144,14 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
   fp.reference.max_knot_spacing_m =
     declareAndGet(node, p + "path_knot_spacing_m", fp.reference.max_knot_spacing_m);
 
-  // The control period comes from the controller server.
+  // The control period starts as the controller server's nominal one and is then measured from
+  // the calls (control_period.hpp).
   double frequency = 10.0;
   if (node->has_parameter("controller_frequency")) {
     node->get_parameter("controller_frequency", frequency);
   }
   fp.control_period_s = frequency > 0.0 ? 1.0 / frequency : 0.1;
+  period_estimator_ = ControlPeriodEstimator(fp.control_period_s);
 
   params_ = fp;
 }
@@ -285,17 +294,12 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
     FPC_THROW_INVALID_PATH("FrenetPursuitController: no path");
   }
 
-  // The control period as it really is: the controller server's loop runs on wall time, so in
-  // a simulation slower than real time a cycle is longer in sim time than 1 / frequency.
-  const double t_call = clock_->now().seconds();
-  if (last_call_s_ >= 0.0) {
-    const double dt = t_call - last_call_s_;
-    if (dt > 0.5 * params_.control_period_s && dt < 1.0) {
-      measured_period_s_ = measured_period_s_ > 0.0 ? 0.8 * measured_period_s_ + 0.2 * dt : dt;
-      core_.setControlPeriod(measured_period_s_);
-    }
+  // The control period as the vehicle sees it: the time between calls on the node clock. The
+  // controller server paces its loop on wall time, so in a simulation slower than real time a
+  // cycle is shorter in sim time than 1 / frequency (control_period.hpp).
+  if (period_estimator_.update(clock_->now().seconds())) {
+    core_.setControlPeriod(period_estimator_.period());
   }
-  last_call_s_ = t_call;
 
   // The rover's pose in the path frame (latest transform).
   geometry_msgs::msg::PoseStamped in_path;

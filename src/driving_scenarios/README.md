@@ -19,7 +19,9 @@ scripts/run_scenario.sh NAME|FILE [--fresh] [--stop-after] [--all] [--domain N]
 It reads the running session's options (`session.env`, written by `start_sim_session.sh` once
 the session is ready). With no session it starts one that fits the scenario (`--course-markers off`
 unless the scenario asks for markers, the rover placed and the course start at the scenario's init
-place, and the lane controller the scenario's `session:` block asks for). A session that does not
+place, the lane controller the scenario's `session:` block asks for, and `--rover-speed` when its
+speed profile is `rover`; `sim` and `any` get the start script's default, the simulator's
+profile). A session that does not
 fit, or one that is not ready (its start has not finished or failed, or its simulation has ended),
 is not changed: the script says what is wrong and stops; `--fresh` restarts it. A ready session
 that fits is used as it is. `--all` runs every scenario of the package in name order and prints
@@ -95,7 +97,8 @@ session:                        # what the running session must have been starte
   lane_controller: frenet       # never changed (any | frenet | mppi, default any)
   course_markers: any           # any | on | off, default any
   speed_profile: rover          # any | rover | sim, default any: the lane goals' speed the
-                                # limits are set for (rover: the real rover's 0.30 m/s)
+                                # limits are set for (rover: the real rover's 0.30 m/s; sim:
+                                # the simulator's profile, up to 2.0 m/s)
 entities:                       # optional: boxes on the course
   - id: box1
     box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}

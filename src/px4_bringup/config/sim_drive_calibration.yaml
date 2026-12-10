@@ -1,0 +1,28 @@
+# Drive calibration of the SIMULATED rover for rover_manual_mode. Simulator only: the
+# simulator session loads it after px4_bridge.yaml (px4_bringup.launch.py
+# drive_calibration:=<this file>); without the argument the node keeps px4_bridge.yaml, the
+# real rover's values.
+#
+# Needs the wheel range of scripts/start_px4_sitl.sh --fast-wheels: full throttle turns the
+# simulated wheels at 60 rad/s, and with a wheel radius of 0.0385 m that is 2.31 m/s. The mode
+# is open loop (throttle = speed / max_speed), so max_speed must be the full-throttle speed for
+# the commanded speed to be the driven one.
+#
+# How the real rover gets its own values later (not done; the rover keeps px4_bridge.yaml):
+#   1. full-throttle speed: throttle steps on a long straight, speed from a pose source that
+#      does not come from the wheels; max_speed = the speed at throttle 1 (or at the highest
+#      step, scaled, if 1 is not safe indoors);
+#   2. min_throttle: the lowest throttle at which the wheels turn from standstill (measured
+#      2026-12-04: 0.25 forward, 0.25 reverse at PWM 1400);
+#   3. the speed at three or four throttle values in between: if it is not a straight line
+#      through those two points, the mode needs a table instead of one scale factor;
+#   4. max_throttle_forward / max_throttle_reverse = the top speeds the stack may drive,
+#      divided by max_speed.
+rover_manual_mode:
+  ros__parameters:
+    max_speed: 2.31                # m/s at throttle 1 (60 rad/s x 0.0385 m)
+    reversible_esc:
+      min_throttle: 0.13           # 0.30 m/s, the lowest speed the stack drives
+      max_throttle_forward: 1.0    # the speed limits are Nav2's (2.0 m/s in the simulator)
+      max_throttle_reverse: 0.13   # 0.30 m/s, Nav2's reverse limit
+      speed_deadband: 0.05         # |linear.x| below this [m/s] is a stop, as on the rover

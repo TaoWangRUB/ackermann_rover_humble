@@ -28,6 +28,9 @@ struct VehicleModelParams
   double steer_per_yaw_rate{0.0};
   /// With steer_per_yaw_rate: a different value for negative (right) commands; 0 = the same.
   double steer_per_yaw_rate_right{0.0};
+  /// Largest steering angle rate (rad/s) on top of the lag, as a joint velocity limit would
+  /// enforce it; 0 = none.
+  double max_steer_rate_radps{0.0};
 };
 
 class VehicleModel

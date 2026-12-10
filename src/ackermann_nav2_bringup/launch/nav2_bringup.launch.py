@@ -157,6 +157,16 @@ ARGUMENTS = [
             'package\'s tree for reversible_drive'
         ),
     ),
+    DeclareLaunchArgument(
+        'speed_params',
+        default_value='',
+        description=(
+            'Speed profile: a parameter file loaded last for the controller server and the '
+            'velocity smoother, after params_file, the FollowLane file and the drive limits of '
+            'reversible_drive, so its values win. Empty (default) = none: the rover keeps the '
+            'values of those files. The simulator session gives config/nav2_params_sim_speed.yaml'
+        ),
+    ),
 ]
 
 
@@ -404,6 +414,35 @@ def launch_setup(context, *args, **kwargs):
         allow_substs=True,
     )
 
+    # The speed profile goes last (see the speed_params argument). Without one the parameter
+    # lists are the ones the rover has always had.
+    speed_params_file = LaunchConfiguration('speed_params').perform(context).strip()
+    speed_params = []
+    if speed_params_file:
+        if not os.path.isfile(speed_params_file):
+            raise RuntimeError(f'speed_params: no such file: {speed_params_file}')
+        speed_params.append(ParameterFile(
+            RewrittenYaml(
+                source_file=speed_params_file,
+                root_key=namespace,
+                param_rewrites={},
+                convert_types=True,
+            ),
+            allow_substs=True,
+        ))
+        # The drive limits above reach the smoother as a dictionary, which launch_ros writes to
+        # a parameter file keyed '/velocity_smoother'; the YAML files key it 'velocity_smoother'.
+        # rclcpp applies the keys that match a node in the order they first appear, so that
+        # dictionary wins over every YAML file whatever the list order. The profile's values for
+        # the same parameters therefore go into the dictionary itself.
+        import yaml
+        with open(speed_params_file) as f:
+            profile = yaml.safe_load(f) or {}
+        smoother_profile = (profile.get('velocity_smoother') or {}).get('ros__parameters') or {}
+        for key in list(min_velocity_override):
+            if key in smoother_profile:
+                min_velocity_override[key] = list(smoother_profile[key])
+
     controller_params = [configured_params]
     if follow_lane:
         controller_params.append(ParameterFile(
@@ -417,6 +456,9 @@ def launch_setup(context, *args, **kwargs):
             ),
             allow_substs=True,
         ))
+
+    controller_params += speed_params
+    smoother_params = [configured_params, min_velocity_override] + speed_params
 
     stdout_linebuf_envvar = SetEnvironmentVariable(
         'RCUTILS_LOGGING_BUFFERED_STREAM', '1'
@@ -514,7 +556,7 @@ def launch_setup(context, *args, **kwargs):
                 output='screen',
                 respawn=use_respawn,
                 respawn_delay=2.0,
-                parameters=[configured_params, min_velocity_override],
+                parameters=smoother_params,
                 arguments=['--ros-args', '--log-level', log_level],
                 remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
             ),
@@ -552,7 +594,7 @@ def launch_setup(context, *args, **kwargs):
                         package='nav2_controller',
                         plugin='nav2_controller::ControllerServer',
                         name='controller_server',
-                        parameters=[configured_params],
+                        parameters=controller_params,
                         remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
                     ),
                     ComposableNode(
@@ -583,7 +625,7 @@ def launch_setup(context, *args, **kwargs):
                         package='nav2_velocity_smoother',
                         plugin='nav2_velocity_smoother::VelocitySmoother',
                         name='velocity_smoother',
-                        parameters=[configured_params, min_velocity_override],
+                        parameters=smoother_params,
                         remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
                     ),
                     ComposableNode(
@@ -626,6 +668,7 @@ def launch_setup(context, *args, **kwargs):
     log_drive = LogInfo(msg=(
         f'Nav2 drive: {drive_note}; trees {bt_xml}, {navigate_through_poses_bt}'
         + (f'; route server on {route_graph}' if on_lanes else '')
+        + (f'; speed profile {speed_params_file}' if speed_params_file else '')
     ))
 
     return [stdout_linebuf_envvar, log_drive] + follow_lane_info + [ackermann_group]

@@ -48,6 +48,13 @@ void SpeedProfile::build(
   std::vector<double> back(cap);
   if (stops_on_grid_) {
     back.back() = std::min(back.back(), v_min_);
+    // The approach: v_min over the last stop_approach_m before the stop.
+    for (int i = n - 1; i >= 0; --i) {
+      if (s_stop - (s_start + i * step_) > params.stop_approach_m + 1e-9) {
+        break;
+      }
+      back[static_cast<std::size_t>(i)] = std::min(back[static_cast<std::size_t>(i)], v_min_);
+    }
   }
   const double dec = std::max(1e-3, params.decel_max);
   for (int i = n - 1; i >= 0; --i) {

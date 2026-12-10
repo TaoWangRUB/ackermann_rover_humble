@@ -24,9 +24,11 @@
 #      start_sim_session.sh writes once the session is ready:
 #      - none runs: start one that fits: start_sim_session.sh --course C
 #        --start P --course-start place:P --course-markers off (on when the
-#        scenario asks for markers) [--lane-controller as asked], where P is
-#        the scenario's init place (the course's start place when the init
-#        names none);
+#        scenario asks for markers) [--lane-controller as asked]
+#        [--rover-speed when the scenario's speed profile is rover; the
+#        simulator's profile, the start script's default, for sim and any],
+#        where P is the scenario's init place (the course's start place when
+#        the init names none);
 #      - one that does not fit the scenario's session: block: say what
 #        differs and run nothing (with --fresh: restart it);
 #      - one that is not ready (its start has not finished or failed, or its
@@ -216,17 +218,20 @@ start_session() {
         START_FAILED=true
         return 1
     fi
-    # start_sim_session.sh starts every session with the rover's speed profile so far.
-    if [[ "${SCENARIO_SPEED_PROFILE:-any}" != "any" && "${SCENARIO_SPEED_PROFILE}" != "rover" ]]; then
-        log "cannot start a session for ${SCENARIO_NAME}: it needs speed profile" \
-            "${SCENARIO_SPEED_PROFILE}, and start_sim_session.sh starts the rover's only"
-        START_FAILED=true
-        return 1
-    fi
     [[ "${SCENARIO_COURSE_MARKERS}" != "on" ]] || markers="on"
     args=(--domain "${DOMAIN}" --course "${SCENARIO_COURSE}" --start "${place}"
           --course-start "place:${place}" --course-markers "${markers}")
     [[ "${SCENARIO_LANE_CONTROLLER}" == "any" ]] || args+=(--lane-controller "${SCENARIO_LANE_CONTROLLER}")
+    # The speed profile: rover = the real rover's speeds; sim and any = the start
+    # script's default, the simulator's profile.
+    case "${SCENARIO_SPEED_PROFILE:-any}" in
+        rover)   args+=(--rover-speed) ;;
+        sim|any) ;;
+        *)
+            log "cannot start a session for ${SCENARIO_NAME}: unknown speed profile ${SCENARIO_SPEED_PROFILE}"
+            START_FAILED=true
+            return 1 ;;
+    esac
     log "starting a session for ${SCENARIO_NAME}: ./scripts/start_sim_session.sh ${args[*]}"
     if ! "${SCRIPT_DIR}/start_sim_session.sh" "${args[@]}"; then
         START_FAILED=true

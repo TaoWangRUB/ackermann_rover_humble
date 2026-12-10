@@ -87,7 +87,11 @@ Trajectory FrenetPlanner::plan(
   std::vector<Candidate> cands;
   for (double T = params_.horizon_min_s; T <= params_.horizon_max_s + 1e-9; T += hstep) {
     const double s_T = profile.sAtTime(T);
-    const double S = std::max(s_T - start.s, params_.min_lateral_length_m);
+    double lateral = s_T - start.s;
+    if (params_.lateral_length_speed_mps > 0.0) {
+      lateral = std::min(lateral, T * params_.lateral_length_speed_mps);
+    }
+    const double S = std::max(lateral, params_.min_lateral_length_m);
     for (const double d1 : params_.lateral_end_offsets_m) {
       Candidate c;
       Trajectory & t = c.traj;

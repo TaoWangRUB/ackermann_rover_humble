@@ -9,6 +9,7 @@
 #   ./scripts/start_sim_session.sh --course src/course_map/config/courses/hall.yaml
 #   ./scripts/start_sim_session.sh --lane-markings false # course position from markers only
 #   ./scripts/start_sim_session.sh --gui                 # with the Gazebo window
+#   ./scripts/start_sim_session.sh --rover-speed         # the real rover's speeds
 #   ./scripts/start_sim_session.sh --domain 79           # another ROS domain
 #   ./scripts/stop_sim_session.sh [--domain N]           # stops it again
 #
@@ -67,6 +68,8 @@
 #                       container (robot_bringup lane_frame_dump). Default off.
 #   --gui               Gazebo with its window (default: headless, the
 #                       Control Center is the view).
+#   --rover-speed       the real rover's speeds instead of the simulator's
+#                       speed profile (see Speed below).
 #   --domain N          ROS domain of the session (default 78).
 #   --timeout S         longest wait per stage in seconds (default 300).
 #
@@ -79,7 +82,8 @@
 #   3. rover_monitor with telemetry to the MQTT broker on this machine, so
 #      the Control Center shows the rover while the rest comes up. Ready when
 #      /monitor/health carries data and the page's /api/status is fresh.
-#   4. PX4 SITL (scripts/start_px4_sitl.sh --reversible-drive), attached to
+#   4. PX4 SITL (scripts/start_px4_sitl.sh --reversible-drive, and
+#      --fast-wheels unless --rover-speed), attached to
 #      the running Gazebo. Ready when PX4's vehicle status reaches ROS.
 #   5. px4_bringup: RoverManual drive mode + VO bridge, as the rover boots it.
 #      Ready when the mode is announced, odometry reaches PX4 and the
@@ -91,7 +95,8 @@
 #
 # The ROS waits of a stage run as one call of scripts/lib/session_wait.py in
 # the container: one ROS node for all of them, not a ros2 command line call
-# per check. Once ready, the start writes the options it was started with to
+# per check. Once ready, the start writes the options it was started with
+# (SPEED_PROFILE=sim or rover among them) to
 # ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/session.env on the host and
 # /tmp/sim_session_<domain>/session.env in the container (run_scenario.sh and
 # the scenario runner read it; stop_sim_session.sh removes the host's).
@@ -100,6 +105,15 @@
 # RoverManual (px4_bringup mode_type:=manual), reversible ESC
 # (reversible_drive:=true: Nav2 may reverse, prefers forward), the drive mode
 # selects itself while disarmed in Hold (auto_activate:=true), never arms.
+#
+# Speed: the simulator drives the lanes at up to 2.0 m/s (0.30 m/s at least
+# while moving, 3.0 m/s^2 speeding up and braking, 1.0 m/s^2 across):
+# robot_bringup nav2_speed_params:=ackermann_nav2_bringup
+# config/nav2_params_sim_speed.yaml, start_px4_sitl.sh --fast-wheels (2.31 m/s
+# at full throttle) and px4_bringup
+# drive_calibration:=config/sim_drive_calibration.yaml. --rover-speed leaves
+# all three out: the real rover's values (lanes at 0.30 m/s, 1.155 m/s at
+# full throttle), as before. Free-space goals (MPPI) keep 0.5 m/s either way.
 #
 # Isolation: every process runs with ROS_DOMAIN_ID=<domain>,
 # ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST and no ROS_STATIC_PEERS (the laptop
@@ -126,9 +140,10 @@ LANE_MARKINGS="true"
 SURVEY_ERROR=""
 ODOM_DRIFT=""
 LANE_CONTROLLER="frenet"
-# Speed of the lane goals: "rover" = the real rover's 0.30 m/s, the only profile so far.
-# Written to session.env so that a scenario can say which speed its limits are for.
-SPEED_PROFILE="rover"
+# Speed profile (see Speed in the header): "sim" = the simulator's (default), "rover" = the
+# real rover's (--rover-speed). Written to session.env so that a scenario can say which speed
+# its limits are for.
+SPEED_PROFILE="sim"
 MARKERS_FIRST_ONLY="false"
 COURSE_START=""
 COURSE_MARKERS="on"
@@ -166,6 +181,7 @@ while [[ $# -gt 0 ]]; do
         --lane-frame-dump)   need_value "$@"; LANE_FRAME_DUMP="$2"; shift 2 ;;
         --lane-frame-dump=*) LANE_FRAME_DUMP="${1#--lane-frame-dump=}"; shift ;;
         --gui)       GUI="true"; shift ;;
+        --rover-speed) SPEED_PROFILE="rover"; shift ;;
         --domain)    need_value "$@"; DOMAIN="$2"; shift 2 ;;
         --domain=*)  DOMAIN="${1#--domain=}"; shift ;;
         --timeout)   need_value "$@"; STAGE_TIMEOUT="$2"; shift 2 ;;
@@ -454,6 +470,17 @@ if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
 fi
 
 GZ_WORLD_FILE="/workspace/install/description_robot/share/description_robot/worlds/${WORLD}.sdf"
+
+# Speed profile (see the header).
+NAV2_SPEED_FILE="/workspace/install/ackermann_nav2_bringup/share/ackermann_nav2_bringup/config/nav2_params_sim_speed.yaml"
+DRIVE_CALIBRATION_FILE="/workspace/install/px4_bringup/share/px4_bringup/config/sim_drive_calibration.yaml"
+PX4_SITL_SPEED_ARGS=()
+if [[ "${SPEED_PROFILE}" == "sim" ]]; then
+    PX4_SITL_SPEED_ARGS=(--fast-wheels)
+    SPEED_LABEL="simulator profile: lanes up to 2.0 m/s (0.30 m/s at least), 2.31 m/s at full throttle"
+else
+    SPEED_LABEL="rover profile (--rover-speed): lanes 0.30 m/s, 1.155 m/s at full throttle"
+fi
 if [[ "${GUI}" == "true" ]]; then
     GAZEBO_ARGS="-r ${GZ_WORLD_FILE}"
 else
@@ -510,6 +537,12 @@ EOF
         esac
     done <<< "${check}"
 fi
+# The speed profile's files come from the install space: a build that
+# predates them fails here instead of in a launch pane.
+if [[ "${SPEED_PROFILE}" == "sim" ]]; then
+    in_ct "test -f '${NAV2_SPEED_FILE}' && test -f '${DRIVE_CALIBRATION_FILE}'" \
+        || { echo "ERROR: ${NAV2_SPEED_FILE} or ${DRIVE_CALIBRATION_FILE} is not installed (build ackermann_nav2_bringup and px4_bringup, or use --rover-speed)" >&2; exit 2; }
+fi
 : > "${STATE_DIR}/stages.txt"
 
 echo "Simulator session ${NAME}"
@@ -518,6 +551,7 @@ echo "  Gazebo:        $([[ "${GUI}" == "true" ]] && echo "with window (DISPLAY 
 echo "  ROS domain:    ${DOMAIN} (localhost discovery, no static peers)"
 echo "  gz partition:  ${NAME} (GZ_IP=127.0.0.1)"
 echo "  Drive:         RoverManual, reversible ESC, mode selects itself while disarmed"
+echo "  Speed:         ${SPEED_LABEL}"
 if [[ -n "${COURSE_ARGS}" ]]; then
     echo "  Sim odometry:  starts at zero where the rover is placed; PX4 gets it through the VO bridge only"
 else
@@ -589,6 +623,7 @@ SIM_CMD+=" nav2:=true nav2_controller:=mppi reversible_drive:=true rviz:=false"
 # Gazebo's own odometry away from PX4's gz_bridge), as on the rover.
 SIM_CMD+=" ${COURSE_ARGS}"
 SIM_CMD+=" lane_controller:=${LANE_CONTROLLER}"
+[[ "${SPEED_PROFILE}" != "sim" ]] || SIM_CMD+=" nav2_speed_params:=${NAV2_SPEED_FILE}"
 [[ -z "${ODOM_DRIFT}" ]] || SIM_CMD+=" sim_odom_drift:=${ODOM_DRIFT}"
 SIM_CMD+=" 'gazebo_args:=${GAZEBO_ARGS}'"
 new_window sim --ct "${SIM_CMD}"
@@ -619,7 +654,7 @@ fi
 
 # ── 4. PX4 SITL ────────────────────────────────────────────────────────
 log "Stage 4: PX4 SITL (reversible ESC, as the rover)"
-new_window px4 --script ./scripts/start_px4_sitl.sh --reversible-drive
+new_window px4 --script ./scripts/start_px4_sitl.sh --reversible-drive "${PX4_SITL_SPEED_ARGS[@]+"${PX4_SITL_SPEED_ARGS[@]}"}"
 ros_wait "${STAGE_TIMEOUT}" \
     'topic:^/fmu/out/vehicle_status(_v[0-9]+)?$' "PX4 vehicle status on ROS" \
     "no PX4 vehicle status within ${STAGE_TIMEOUT} s (log ${STATE_DIR}/px4.log)"
@@ -632,6 +667,7 @@ log "Stage 5: px4_bringup (RoverManual + VO bridge)"
 PX4B_CMD="ros2 launch px4_bringup px4_bringup.launch.py enable_mode_node:=true mode_type:=manual"
 PX4B_CMD+=" enable_vo_bridge:=true odom_topic:=/t265/odom_base enable_vehicle_odometry:=true"
 PX4B_CMD+=" reversible_drive:=true auto_activate:=true use_sim_time:=true"
+[[ "${SPEED_PROFILE}" != "sim" ]] || PX4B_CMD+=" drive_calibration:=${DRIVE_CALIBRATION_FILE}"
 new_window px4_bringup --ct "${PX4B_CMD}"
 # The announcement is latched (transient local): session_wait.py takes the
 # QoS from its publisher.

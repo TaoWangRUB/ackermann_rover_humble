@@ -66,7 +66,12 @@ void VehicleModel::advanceTo(double t)
     const double v0 = v_;
     const double st0 = steer_;
     v_ = std::max(0.0, v_ + av * (v_target_ - v_));
-    steer_ = steer_ + as * (steer_target_ - steer_);
+    double dsteer = as * (steer_target_ - steer_);
+    if (params_.max_steer_rate_radps > 0.0) {
+      const double lim = params_.max_steer_rate_radps * dt;
+      dsteer = std::clamp(dsteer, -lim, lim);
+    }
+    steer_ = steer_ + dsteer;
     // Kinematic bicycle at the rear axle (midpoint rule).
     const double vm = 0.5 * (v0 + v_);
     const double stm = 0.5 * (st0 + steer_);

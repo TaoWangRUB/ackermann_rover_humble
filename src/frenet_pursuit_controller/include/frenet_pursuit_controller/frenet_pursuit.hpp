@@ -9,6 +9,17 @@
 // replan_max_*_error. The new plan starts from the held trajectory's state at
 // the vehicle's position while the tracking error is within
 // start_from_held_max_*_error, else from the measured state.
+//
+// Stop for an obstacle: once the controller has commanded the stop, it keeps the
+// command at zero while the held plan still stops for an obstacle and its stop
+// point lies less than obstacle_restart_distance_m beyond the stop point of the
+// moment it stopped. It drives again when a plan finds the way free, or when the
+// stop point has moved on by at least that distance (the obstacle has moved
+// away). Without this a rover standing at its stop point started again at the
+// minimum speed whenever a few millimetres of measurement noise put the stop
+// point more than half a cycle's travel ahead, and every re-plan put the stop
+// point at its new position: it crept into the obstacle, more so at short
+// control periods.
 #ifndef FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_HPP_
 #define FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_HPP_
 
@@ -36,7 +47,7 @@ struct FrenetPursuitParams
   ReferenceLineParams reference;
   PlannerParams planner;
   PurePursuitParams pursuit;
-  /// Control period (1 / controller_frequency).
+  /// Control period: 1 / controller_frequency until the plugin has measured it.
   double control_period_s{0.1};
   int replan_every_n_cycles{5};
   /// Re-plan at once (from the measured state) beyond these tracking errors.
@@ -45,6 +56,9 @@ struct FrenetPursuitParams
   /// A re-plan starts from the held trajectory while the tracking error is within these.
   double start_from_held_max_lateral_error_m{0.04};
   double start_from_held_max_heading_error_rad{0.15};
+  /// Stopped for an obstacle: drive again only when the stop point has moved this far ahead
+  /// (or the way is free).
+  double obstacle_restart_distance_m{0.10};
   /// Heading off the path beyond this: the path would need reversing; refused.
   double max_heading_error_rad{1.2};
   /// The rover is looked for on the first this many metres of a new path.
@@ -119,8 +133,8 @@ public:
 
   /// Absolute speed limit in m/s; 0 or less: none.
   void setSpeedLimit(double v);
-  /// The control period as measured (the controller server's loop may run slower than its
-  /// nominal rate, e.g. on wall time in a slow simulation).
+  /// The control period as measured on the clock the vehicle moves in (control_period.hpp: with
+  /// the controller server's loop on wall time it differs from 1 / frequency in a simulation).
   void setControlPeriod(double period_s);
   double speedLimit() const {return speed_limit_;}
 
@@ -152,6 +166,8 @@ private:
   bool speed_limit_changed_{false};
   bool located_{false};
   bool stopped_at_end_{false};
+  bool obstacle_hold_{false};    ///< stopped for an obstacle (see the top of this file)
+  double obstacle_hold_s_{0.0};  ///< the stop point when it stopped
   double s_vehicle_{0.0};
   double speed_limit_{0.0};
   int cycles_since_plan_{0};

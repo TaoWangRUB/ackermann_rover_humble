@@ -103,6 +103,14 @@ if(BUILD_TESTING)
 
   # The launch file's lane-session settings and the tree copies for lane_controller:=frenet.
   ament_add_pytest_test(test_nav2_bringup_launch test/test_nav2_bringup_launch.py)
+
+  # The speed profile argument (speed_params): which nodes get which values, with and without
+  # it. launch_setup looks up this package's share directory, so the install space goes on the
+  # path even when it is not sourced.
+  ament_add_pytest_test(test_speed_params_launch test/test_speed_params_launch.py
+    APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
+    TIMEOUT 120
+  )
 endif()
 
 ament_export_include_directories(include)

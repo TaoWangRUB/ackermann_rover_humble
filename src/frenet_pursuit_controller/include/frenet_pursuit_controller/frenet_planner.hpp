@@ -37,6 +37,11 @@ struct PlannerParams
   double max_curvature{1.0 / 0.45};
   /// Shortest lateral manoeuvre (m), also near the path end.
   double min_lateral_length_m{0.3};
+  /// When > 0: a candidate of horizon T removes its offset over at most T x this speed (m),
+  /// so the lateral manoeuvres keep the lengths they have at this speed also when the vehicle
+  /// drives faster; the curvature and lateral acceleration limits then decide which ones are
+  /// feasible. 0: over the distance the speed profile covers in T.
+  double lateral_length_speed_mps{0.0};
   /// Sampling step of the feasibility and collision checks.
   double check_step_m{0.05};
   /// How far ahead the trajectory is checked against the costmap.

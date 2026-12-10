@@ -22,6 +22,9 @@ struct SpeedProfileParams
   double accel_max{0.5};        ///< m/s^2
   double decel_max{0.5};        ///< m/s^2 (positive)
   double lateral_accel_max{1.0};  ///< m/s^2, speed limit v <= sqrt(a / |kappa|)
+  /// The last metres before a stop are driven at v_min, so the stop is commanded from v_min
+  /// whatever the speed before (0: the profile reaches v_min at the stop point itself).
+  double stop_approach_m{0.0};
   double step_m{0.05};          ///< grid step
   double max_length_m{8.0};     ///< grid length when no stop lies closer
 };

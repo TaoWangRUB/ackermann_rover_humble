@@ -381,6 +381,30 @@ def test_session_misfits_pure(tmp_path):
                    'Gazebo partition: the runner has other, the session sim_session_71']
 
 
+@pytest.mark.parametrize('needs, runs, fits', [
+    ('sim', 'sim', True),
+    ('sim', 'rover', False),
+    ('rover', 'rover', True),
+    ('rover', 'sim', False),
+    ('any', 'sim', True),
+    ('any', 'rover', True),
+    ('any', None, True),      # a session file without the key fits a scenario that needs none
+    ('sim', None, False),
+])
+def test_speed_profiles_sim_rover_any(tmp_path, needs, runs, fits):
+    # start_sim_session.sh records the profile it started (SPEED_PROFILE=sim by default, rover
+    # with --rover-speed); a scenario names the profile its limits are for, or any.
+    sc = scenario(tmp_path, session={'lane_controller': 'frenet', 'speed_profile': needs})
+    session = {k: v for k, v in SESSION.items() if k != 'SPEED_PROFILE'}
+    if runs is not None:
+        session['SPEED_PROFILE'] = runs
+    out = session_misfits(sc, session, ENVIRON)
+    if fits:
+        assert out == []
+    else:
+        assert out == [f'speed profile: the scenario needs {needs}, the session runs {runs or "?"}']
+
+
 def test_speed_profile_misfit(tmp_path):
     sc = scenario(tmp_path, session={'lane_controller': 'frenet', 'speed_profile': 'rover'})
     assert session_misfits(sc, SESSION, ENVIRON) == []

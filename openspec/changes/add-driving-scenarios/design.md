@@ -34,8 +34,8 @@ A file (`format: 1`) holds `name` (= file name), `description`, `course`, a
 `session` block (what the running session must have been started with:
 `lane_controller`, `course_markers`, `speed_profile`; checked, never changed;
 `speed_profile` `rover` means lane goals at the real rover's 0.30 m/s, `sim` the
-simulator's own faster profile once it exists, and a scenario's limits are set for
-the profile it names), optional
+simulator's own profile (up to 2.0 m/s, change add-sim-speed-profile), and a
+scenario's limits are set for the profile it names), optional
 `entities` (boxes), `init`, the `story` (acts in order) and optional story-wide
 `expect`. An act has one `action`, optional `events` (each fires once, while its
 act runs), an optional `stop_trigger`, `timeout_s` (sim seconds; required for
@@ -281,9 +281,10 @@ Per scenario: `--describe` in the container gives what the scenario needs
 session state comes from `session.env`. No session: start one with `--course C
 --start P --course-start place:P --course-markers off` (on when the scenario asks
 for markers) and the lane controller asked for; P is the init place, or the
-course's start place when the init names none. A scenario that needs a speed
-profile other than `rover` gets no session started (the start script has no
-option for another profile yet). A ready session that does not fit, or a
+course's start place when the init names none; `--rover-speed` when the scenario's
+speed profile is `rover`, the start script's default (the simulator's profile) for
+`sim` and `any`. A ready session that does not fit (a session with the other
+speed profile among them), or a
 session that is not ready (its start did not finish or failed, or its simulation
 ended while other parts run): say what is wrong, run nothing (NOT RUN);
 `--fresh` restarts it. A ready session that fits is used as it is. The runner

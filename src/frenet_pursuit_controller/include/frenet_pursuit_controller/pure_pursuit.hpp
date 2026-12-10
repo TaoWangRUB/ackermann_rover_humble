@@ -31,6 +31,11 @@ struct PurePursuitParams
   double max_curvature{1.0 / 0.45};
   /// Step of the target point search along the trajectory.
   double search_step_m{0.02};
+  /// The speed command holds over this many control periods: it is the profile's lowest
+  /// speed from the predicted station (speed_latency_s) to the station that much travel
+  /// later, so a speed limit ahead holds until the next command (0: the speed at the
+  /// predicted station). The stop itself keeps its half-cycle rule.
+  double speed_hold_periods{0.0};
 };
 
 struct PursuitResult

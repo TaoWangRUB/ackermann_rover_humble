@@ -125,6 +125,59 @@ TEST(SpeedProfile, SlowsForCurvature)
   EXPECT_NEAR(prof.speedAt(0.7), std::sqrt(0.25 * 0.5), 0.01);
 }
 
+TEST(SpeedProfile, ApproachesAStopAtMinimumSpeed)
+{
+  const ReferenceLine ref = straightRef(6.0);
+  SpeedProfileParams p;
+  p.v_max = 2.0;
+  p.v_min = 0.3;
+  p.accel_max = 3.0;
+  p.decel_max = 3.0;
+  SpeedProfile without;
+  without.build(ref, 0.0, 2.0, 2.0, 5.0, p);
+  p.stop_approach_m = 0.5;
+  SpeedProfile with;
+  with.build(ref, 0.0, 2.0, 2.0, 5.0, p);
+  // Without an approach the profile brakes into the stop point itself.
+  EXPECT_GT(without.speedAt(4.6), 0.6);
+  // With it: the last 0.5 m at v_min, braking from 2.0 m/s before that, the stop unchanged.
+  for (double s = 4.5; s < 4.995; s += 0.01) {
+    EXPECT_NEAR(with.speedAt(s), 0.3, 1e-9) << s;
+  }
+  EXPECT_GT(with.speedAt(4.3), 0.3);
+  EXPECT_NEAR(with.speedAt(1.0), 2.0, 1e-9);
+  EXPECT_DOUBLE_EQ(with.speedAt(5.0), 0.0);
+  EXPECT_DOUBLE_EQ(with.sStop(), without.sStop());
+}
+
+TEST(FrenetPlanner, LateralLengthOfASetSpeed)
+{
+  const ReferenceLine ref = straightRef(30.0);
+  FrenetState st;
+  st.s = 0.5;
+  st.d = 0.10;
+  st.v = 2.0;
+  PlannerParams pp;
+  pp.speed.v_max = 2.0;
+  pp.speed.accel_max = 3.0;
+  pp.speed.decel_max = 3.0;
+  // By default an offset is removed over the distance driven in T: at 2.0 m/s at least 4 m.
+  const Trajectory by_profile = FrenetPlanner(pp).plan(ref, st, 2.0, ref.length(),
+      CollisionFn{});
+  ASSERT_TRUE(by_profile.valid);
+  EXPECT_GE(by_profile.S, 3.9);
+  // With lateral_length_speed_mps 0.30: as long as at 0.30 m/s, 0.6 to 2.4 m.
+  pp.lateral_length_speed_mps = 0.30;
+  const Trajectory by_length = FrenetPlanner(pp).plan(ref, st, 2.0, ref.length(),
+      CollisionFn{});
+  ASSERT_TRUE(by_length.valid);
+  EXPECT_TRUE(by_length.feasible);
+  EXPECT_GE(by_length.S, 0.6 - 1e-9);
+  EXPECT_LE(by_length.S, 2.4 + 1e-9);
+  EXPECT_NEAR(by_length.S, by_length.T * 0.30, 1e-9);
+  EXPECT_NEAR(by_length.d(st.s + by_length.S), 0.0, 1e-6);
+}
+
 TEST(FrenetPlanner, OffsetStartReachesTheCentreWithinLimits)
 {
   const ReferenceLine ref = straightRef(10.0);

@@ -33,6 +33,7 @@ add_library(${PROJECT_NAME}_core STATIC
   src/frenet_planner.cpp
   src/pure_pursuit.cpp
   src/frenet_pursuit.cpp
+  src/control_period.cpp
   src/vehicle_model.cpp)
 set_target_properties(${PROJECT_NAME}_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(${PROJECT_NAME}_core PUBLIC
@@ -61,13 +62,28 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
 
   # Library tests (no ROS graph).
-  foreach(t test_reference_line test_frenet_planner test_pure_pursuit test_closed_loop)
+  foreach(t test_reference_line test_frenet_planner test_pure_pursuit test_closed_loop
+      test_control_period)
     ament_add_gtest(${t} test/${t}.cpp TIMEOUT 300)
     if(TARGET ${t})
       target_link_libraries(${t} ${PROJECT_NAME}_core)
       target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
     endif()
   endforeach()
+
+  # The closed-loop model at the simulator's speed profile, with the controller parameters read
+  # by the plugin from the files a simulator session loads (ackermann_nav2_bringup's config,
+  # beside this package in the source tree; skipped when that package is not there).
+  set(NAV2_CONFIG_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../ackermann_nav2_bringup/config)
+  if(EXISTS ${NAV2_CONFIG_DIR}/nav2_params_sim_speed.yaml)
+    ament_add_gtest(test_sim_speed test/test_sim_speed.cpp TIMEOUT 600)
+    if(TARGET test_sim_speed)
+      target_link_libraries(test_sim_speed ${PROJECT_NAME})
+      target_include_directories(test_sim_speed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+      target_compile_definitions(test_sim_speed PRIVATE NAV2_CONFIG_DIR="${NAV2_CONFIG_DIR}")
+      ament_target_dependencies(test_sim_speed rclcpp rclcpp_lifecycle nav2_costmap_2d tf2_ros)
+    endif()
+  endif()
 
   # The plugin loaded through pluginlib, with a costmap and a TF buffer filled by hand.
   # pluginlib finds the plugin through the ament index of the install prefix.

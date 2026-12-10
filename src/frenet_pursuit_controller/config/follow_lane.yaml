@@ -5,7 +5,8 @@
 # src/ackermann_nav2_bringup/config/nav2_params_follow_lane.yaml (plugin id FollowLane, beside
 # MPPI; only what differs from these defaults, each from a measurement).
 # The control period starts as the controller_server's controller_frequency and is then
-# measured from the calls (in a slow simulation a cycle is longer in sim time).
+# measured from the calls on the node clock (the server paces its loop on wall time, so in a
+# simulation slower than real time a cycle is shorter in sim time; control_period.hpp).
 #
 # Units are in the names. The path may come in any frame (the lane route comes in `course`);
 # the planner works in the path's frame and gets the rover's pose there from TF each cycle.
@@ -22,6 +23,9 @@ controller_server:
       max_accel_mps2: 0.5           # speed profile acceleration limit
       max_decel_mps2: 0.5           # speed profile deceleration limit (path end, obstacle)
       max_lateral_accel_mps2: 1.0   # speed limit in curves: v <= sqrt(a_lat / |curvature|)
+      stop_approach_m: 0.0          # the last metres before a stop (path end, obstacle) at
+                                    # min_speed_mps, so the stop is commanded from that speed;
+                                    # 0: the profile reaches min_speed_mps at the stop point
       min_turning_radius_m: 0.45    # curvature limit 1 / r for candidates and for pure pursuit
 
       # --- Frenet planner (Werling et al. 2010, low-speed form d(s)) -------------------------
@@ -33,9 +37,15 @@ controller_server:
       weight_time: 1.0              #     + weight_time * T
       weight_end_offset: 100.0      #     + weight_end_offset * d_end^2
       min_lateral_length_m: 0.3     # shortest arc length over which an offset is removed
+      lateral_length_speed_mps: 0.0 # > 0: an offset is removed over at most T * this speed, the
+                                    # lengths of that speed also when driving faster (the
+                                    # curvature and lateral acceleration limits decide); 0: over
+                                    # the distance the speed profile covers in T
       collision_check: true         # check the trajectory's footprint in the local costmap
       collision_check_length_m: 2.0 # arc length of the trajectory checked for collisions
       obstacle_stop_margin_m: 0.10  # stop this far before the first footprint in collision
+      obstacle_restart_distance_m: 0.10  # stopped for an obstacle: drive again only when the
+                                         # way is free or the stop point has moved this far on
 
       # --- Hold and re-plan ------------------------------------------------------------------
       replan_every_n_cycles: 5      # the held trajectory is re-planned every n control cycles;
@@ -59,6 +69,10 @@ controller_server:
                                     # 0.10 s + lag 0.15 s assumed): measure and set it
       speed_latency_s: -1.0         # prediction used for the speed and the stop; negative means
                                     # the same as latency_s
+      speed_hold_periods: 0.0       # the speed command is the profile's lowest speed over this
+                                    # many measured periods of travel after speed_latency_s (a
+                                    # limit ahead holds until the next command; the stop keeps
+                                    # its half-cycle rule); 0: the speed at the predicted station
 
       # --- Angular command ---------------------------------------------------------------------
       angular_output: "yaw_rate"    # "yaw_rate": v * curvature (Nav2's convention);

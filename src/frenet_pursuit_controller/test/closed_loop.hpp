@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -30,6 +31,12 @@ struct Scenario
   double step_m{0.03};
   double t_max{150.0};
   CollisionFn collides;        ///< in the path frame (here the course frame)
+  /// The true obstacles for the clearance check, when the controller's view (collides) differs
+  /// from them (e.g. an obstacle that appears only once a sensor reaches it); empty = collides.
+  CollisionFn truth_collides;
+  /// Called at every control cycle before the controller, with the time and the true pose (lets
+  /// a scenario change what the controller sees).
+  std::function<void(double t, const Pose2 & truth)> on_cycle;
   /// The path the controller gets, if not the route's own (e.g. cut where the goal is);
   /// errors are still measured against the route's true centre.
   std::vector<Point2> path;
@@ -92,6 +99,11 @@ struct Result
   double drive_time{0.0};
   int replans{0};
   int replans_from_measured{0};
+  double top_speed_straight{0.0};  // true speed, largest per section
+  double top_speed_curve{0.0};
+  double top_speed_junction{0.0};
+  double fast_speed{1.9};          // time spent at or above this true speed:
+  double time_fast{0.0};
   double min_obstacle_clearance{1e9};
   std::vector<double> plan_us;
   std::vector<double> track_us;
@@ -101,6 +113,26 @@ struct Result
     int section;
   };
   std::vector<Sample> samples;   ///< filled when SimConfig::record is set
+  /// One per control cycle, filled when SimConfig::record is set.
+  struct Cycle
+  {
+    double t;
+    double s;           ///< the controller's s of the vehicle
+    double e_true;      ///< true offset of base_link from the true lane centre (left positive)
+    double d_meas;      ///< the controller's measured offset from its reference line
+    double d_plan;      ///< the held trajectory's offset at s (after this cycle's re-plan)
+    double v_cmd;
+    double v_true;
+    double remaining;   ///< from where the speed command takes effect to the planned stop
+    double s_stop;      ///< the held profile's stop
+    double kappa_cmd;
+    double kappa_lane;  ///< the true lane centre's curvature at the vehicle (0 on straights)
+    double a_lat;       ///< the vehicle's true lateral acceleration (speed x yaw rate)
+    ReplanReason replan;
+    bool from_held;
+    bool obstacle_stop;
+  };
+  std::vector<Cycle> cycles;
 };
 
 /// Nearest point of the true centre, searched around index hint.
@@ -168,6 +200,9 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
   while (t < sc.t_max) {
     // Control cycle: noisy measurement, command.
     const Pose2 tp = veh.pose();
+    if (sc.on_cycle) {
+      sc.on_cycle(t, tp);
+    }
     Pose2 meas{tp.x + cfg.pose_noise_m * n01(rng), tp.y + cfg.pose_noise_m * n01(rng),
       normalizeAngle(tp.yaw + cfg.yaw_noise_rad * n01(rng))};
     const double v_meas = veh.speed() + cfg.speed_noise_mps * n01(rng);
@@ -176,6 +211,15 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
     if (r.status != StepStatus::kOk) {
       std::printf("[%s] controller status %s at t %.2f\n", sc.name.c_str(), toString(r.status), t);
       break;
+    }
+    if (cfg.record) {
+      hint = nearestTrue(truth, tp.x, tp.y, hint);
+      const Trajectory & held = ctrl.trajectory();
+      const double d_plan = held.d(r.s);
+      res.cycles.push_back({t, r.s, signedOffset(truth[hint], tp.x, tp.y),
+          r.lateral_error + d_plan, d_plan, r.v, veh.speed(), r.remaining, held.profile.sStop(),
+          r.curvature, truth[hint].kappa, veh.speed() * veh.yawRate(), r.replan,
+          r.start_from_held, held.obstacle_stop});
     }
     if (r.replan != ReplanReason::kNone) {
       ++res.replans;
@@ -212,9 +256,10 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
       hint = nearestTrue(truth, p.x, p.y, hint);
       const auto & tc = truth[hint];
       const double e = signedOffset(tc, p.x, p.y);
-      if (sc.collides) {
+      const CollisionFn & truth_fn = sc.truth_collides ? sc.truth_collides : sc.collides;
+      if (truth_fn) {
         // Clearance proxy: the collision function at the true pose must stay false.
-        if (sc.collides(p.x, p.y, p.yaw)) {
+        if (truth_fn(p.x, p.y, p.yaw)) {
           res.min_obstacle_clearance = 0.0;
         }
       }
@@ -249,6 +294,14 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
       if (cfg.record) {
         res.samples.push_back({ts, tc.s, e, veh.speed(), r.v > 0 ? r.curvature : 0.0,
             tc.section});
+      }
+      if (veh.speed() > 0.05) {
+        auto & top = tc.section == hall::kStraight ? res.top_speed_straight :
+          (tc.section == hall::kCurve ? res.top_speed_curve : res.top_speed_junction);
+        top = std::max(top, veh.speed());
+        if (veh.speed() >= res.fast_speed) {
+          res.time_fast += sample_dt;
+        }
       }
       if (captured && veh.speed() > 0.05) {
         const double a = std::fabs(e);

@@ -26,7 +26,8 @@ EXPECT_GOAL_RESULTS = ('succeeded', 'aborted', 'canceled')
 POSITION_STATES = ('confirmed', 'unconfirmed', 'unknown')
 LANE_CONTROLLERS = ('any', 'frenet', 'mppi')
 COURSE_MARKERS = ('any', 'on', 'off')
-SPEED_PROFILES = ('any', 'rover', 'sim')   # rover: lane goals at the real rover's 0.30 m/s
+# rover: lane goals at the real rover's 0.30 m/s; sim: the simulator's profile (up to 2.0 m/s)
+SPEED_PROFILES = ('any', 'rover', 'sim')
 
 ACTIONS = ('acquire_position', 'wait', 'cancel_goal', 'set_position', 'add_entity', 'delete_entity')
 # An event changes something while its act runs; it does not drive or wait itself.

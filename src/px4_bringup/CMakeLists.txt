@@ -123,6 +123,17 @@ if(BUILD_TESTING)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   )
 
+  # The same mapping with the parameter files the launch file loads: the rover's and the
+  # simulator's drive calibration.
+  ament_add_gtest(test_sim_drive_calibration test/test_sim_drive_calibration.cpp)
+  target_include_directories(test_sim_drive_calibration PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  target_compile_definitions(test_sim_drive_calibration PRIVATE
+    PX4_BRINGUP_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config"
+  )
+  ament_target_dependencies(test_sim_drive_calibration rclcpp)
+
   # The ROS side of it against fake PX4 topics. The test uses topic names of
   # its own; the isolated runner also gives it a ROS domain of its own when
   # the environment does not set one.
@@ -138,6 +149,11 @@ if(BUILD_TESTING)
   # install space goes on the path even when it is not sourced.
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_launch_auto_activate test/test_launch_auto_activate.py
+    APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
+    TIMEOUT 120
+  )
+  # The drive calibration file reaches rover_manual_mode only when it is given.
+  ament_add_pytest_test(test_launch_drive_calibration test/test_launch_drive_calibration.py
     APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
     TIMEOUT 120
   )

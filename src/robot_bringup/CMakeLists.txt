@@ -27,4 +27,14 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  # The Nav2 speed profile argument and the boot units. Nothing is started. The launch file looks
+  # up share directories, so the install space goes on the path even when it is not sourced.
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_nav2_speed_params test/test_nav2_speed_params.py
+    APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
+    TIMEOUT 120
+  )
+endif()
+
 ament_package()

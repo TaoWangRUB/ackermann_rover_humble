@@ -171,6 +171,14 @@ ARGUMENTS = [
         ),
         description='Parameter file used to configure Nav2 components.'
     ),
+    DeclareLaunchArgument(
+        'nav2_speed_params',
+        default_value='',
+        description='Speed profile for Nav2 (ackermann_nav2_bringup speed_params): a parameter '
+                    'file loaded last for the controller server and the velocity smoother. '
+                    'Empty (default) = none, the rover\'s values. The simulator session gives '
+                    'ackermann_nav2_bringup/config/nav2_params_sim_speed.yaml.'
+    ),
     # Empty = ackermann_nav2_bringup picks its own tree for reversible_drive
     # (no Spin, which an Ackermann rover cannot do; BackUp only when
     # reversible). Nav2's default trees recover with Spin.
@@ -987,6 +995,7 @@ def generate_launch_description() -> LaunchDescription:
             'reversible_drive': reversible_drive,
             'use_sim_time': use_sim_time,
             'lane_controller': LaunchConfiguration('lane_controller'),
+            'speed_params': LaunchConfiguration('nav2_speed_params'),
         }.items()
     )
 

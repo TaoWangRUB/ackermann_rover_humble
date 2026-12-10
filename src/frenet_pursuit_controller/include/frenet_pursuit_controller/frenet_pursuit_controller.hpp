@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "frenet_pursuit_controller/control_period.hpp"
 #include "frenet_pursuit_controller/frenet_pursuit.hpp"
 #include "geometry_msgs/msg/point.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
@@ -78,9 +79,9 @@ private:
   FrenetPursuitParams params_;
   FrenetPursuit core_;
   std::mutex mutex_;
-  // Measured control period (node clock, so sim time in a simulation).
-  double last_call_s_{-1.0};
-  double measured_period_s_{0.0};
+  // The control period measured from the calls on the node clock (sim time in a simulation; see
+  // control_period.hpp for why).
+  ControlPeriodEstimator period_estimator_;
   std::string path_frame_;
   bool collision_check_{true};
 

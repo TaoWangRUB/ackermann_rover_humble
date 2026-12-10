@@ -7,6 +7,7 @@
 #   ./scripts/start_px4_sitl.sh --vio         # custom model + VIO-only EKF2 (no GPS)
 #   ./scripts/start_px4_sitl.sh --official --vio  # official model + VIO-only EKF2
 #   ./scripts/start_px4_sitl.sh --reversible-drive  # bidirectional wheel ESC (see below)
+#   ./scripts/start_px4_sitl.sh --fast-wheels  # custom model: 2.31 m/s at full throttle (see below)
 #   ./scripts/start_px4_sitl.sh build         # rebuild PX4 inside Docker first
 #
 # --- Wheel ESC model ---
@@ -20,6 +21,12 @@
 # without it their "stop" (throttle 0) is half speed forward.
 # Both ways the throttle rate limits are disabled as on the rover
 # (RO_ACCEL_LIM/RO_DECEL_LIM/RO_JERK_LIM = -1).
+# --fast-wheels (custom model only) widens the wheel range from 30 to
+# 60 rad/s at full throttle, 2.31 m/s instead of 1.155, so the simulator can
+# drive 2.0 m/s with headroom. Pass it together with px4_bringup
+# drive_calibration:=config/sim_drive_calibration.yaml, which tells
+# rover_manual_mode the new full-throttle speed (start_sim_session.sh does
+# both unless --rover-speed).
 #
 # --- Default mode (custom model, standalone) ---
 # Prerequisites:
@@ -62,16 +69,22 @@ PX4_BUILD_DIR="/px4/build/px4_sitl_default"
 OFFICIAL_MODEL=0
 VIO_MODE=0
 REVERSIBLE_DRIVE=0
+FAST_WHEELS=0
 POSITIONAL=()
 for arg in "$@"; do
   case "$arg" in
     --official) OFFICIAL_MODEL=1 ;;
     --vio)      VIO_MODE=1 ;;
     --reversible-drive) REVERSIBLE_DRIVE=1 ;;
+    --fast-wheels) FAST_WHEELS=1 ;;
     *) POSITIONAL+=("$arg") ;;
   esac
 done
 set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
+if [[ "${FAST_WHEELS}" == "1" && "${OFFICIAL_MODEL}" == "1" ]]; then
+    echo "ERROR: --fast-wheels is for the custom model only, not with --official." >&2
+    exit 2
+fi
 
 # --- Wheel ESC model ---
 # Airframe 51000 maps the reversible wheel motor [-1, 1] onto
@@ -80,12 +93,25 @@ set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
 # the minimum to 100 makes -1 = 0 rad/s, like PWM_MIN on the rover's
 # unidirectional ESC. Set it explicitly either way: SITL keeps parameters
 # across restarts, so a previous run's value would otherwise stick.
+# --fast-wheels: 40..160 (reversible) or 100..160, +-60 rad/s or 0..60 rad/s.
+# MAX1 is set every time for the same reason as MIN1: 130 is the airframe's
+# own value, so without --fast-wheels nothing changes.
 if [[ "${REVERSIBLE_DRIVE}" == "1" ]]; then
     WHEEL_MIN1=70
     ESC_LABEL="bidirectional (0 = stop, -1 = full reverse)"
 else
     WHEEL_MIN1=100
     ESC_LABEL="unidirectional (-1 = stop, +1 = full forward)"
+fi
+WHEEL_MAX1=130
+WHEEL_FULL_SPEED=1.155
+if [[ "${FAST_WHEELS}" == "1" ]]; then
+    WHEEL_MAX1=160
+    WHEEL_FULL_SPEED=2.31
+    if [[ "${REVERSIBLE_DRIVE}" == "1" ]]; then
+        WHEEL_MIN1=40
+    fi
+    ESC_LABEL="${ESC_LABEL}, fast wheels (2.31 m/s at full throttle)"
 fi
 # Throttle rate limits as on the rover (RO_ACCEL_LIM/RO_DECEL_LIM/RO_JERK_LIM
 # = -1, disabled; airframe 51000 sets 4/6/10). PX4 arms with the motor at 0
@@ -96,7 +122,7 @@ fi
 # Airframe 51000 describes PX4's own gz_rover_ackermann (wheelbase 0.5 m,
 # 3.1 m/s at full throttle). The custom model is the real rover's size:
 # wheelbase 0.174 m, and full wheel output is 30 rad/s on 38.5 mm wheels =
-# 1.155 m/s. PX4's rate controller steers with atan(wheelbase * yaw rate /
+# 1.155 m/s (60 rad/s = 2.31 m/s with --fast-wheels). PX4's rate controller steers with atan(wheelbase * yaw rate /
 # speed), the speed estimated from the throttle through RO_MAX_THR_SPEED, so
 # both must be right or every turn comes out at the wrong radius. Speed loop,
 # measured in the sim on 2026-12-05 with /cmd_vel steps: with the airframe's
@@ -113,12 +139,13 @@ if [[ "${OFFICIAL_MODEL}" == "1" ]]; then
       export PX4_PARAM_RO_SPEED_TH=0.1"
 else
     ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.174
-      export PX4_PARAM_RO_MAX_THR_SPEED=1.155
+      export PX4_PARAM_RO_MAX_THR_SPEED=${WHEEL_FULL_SPEED}
       export PX4_PARAM_RO_SPEED_P=0.1
       export PX4_PARAM_RO_SPEED_I=0.01
       export PX4_PARAM_RO_SPEED_TH=0.03"
 fi
 SITL_PARAM_EXPORTS="export PX4_PARAM_SIM_GZ_WH_MIN1=${WHEEL_MIN1}
+      export PX4_PARAM_SIM_GZ_WH_MAX1=${WHEEL_MAX1}
       export PX4_PARAM_RO_ACCEL_LIM=-1
       export PX4_PARAM_RO_DECEL_LIM=-1
       export PX4_PARAM_RO_JERK_LIM=-1

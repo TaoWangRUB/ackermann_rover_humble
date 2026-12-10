@@ -83,6 +83,7 @@ std::string FrenetPursuit::setPath(const std::vector<Point2> & points)
   new_path_ = true;
   located_ = false;
   stopped_at_end_ = false;
+  obstacle_hold_ = false;
   cycles_since_plan_ = 0;
   return "";
 }
@@ -112,6 +113,7 @@ void FrenetPursuit::reset()
   speed_limit_changed_ = false;
   located_ = false;
   stopped_at_end_ = false;
+  obstacle_hold_ = false;
   cycles_since_plan_ = 0;
 }
 
@@ -259,17 +261,41 @@ StepResult FrenetPursuit::step(
   // The predicted pose already includes the travel during the latency; stop
   // when it is within half a cycle's travel of the stop.
   const double half_cycle = 0.5 * std::max(std::max(0.0, v), v_min) * dt;
+  // Stopped for an obstacle (see the top of frenet_pursuit.hpp): the hold ends when the way is
+  // free or the stop point has moved on.
+  if (obstacle_hold_ && (!held_.obstacle_stop ||
+    s_stop > obstacle_hold_s_ + params_.obstacle_restart_distance_m))
+  {
+    obstacle_hold_ = false;
+  }
   if (stopped_at_end_) {
     v_cmd = 0.0;
+  } else if (obstacle_hold_) {
+    v_cmd = 0.0;
+    r.stopping_for_obstacle = true;
   } else if (r.remaining <= half_cycle) {
     v_cmd = 0.0;
     if (held_.obstacle_stop) {
       r.stopping_for_obstacle = true;
+      obstacle_hold_ = true;
+      obstacle_hold_s_ = s_stop;
     } else {
       stopped_at_end_ = true;
     }
   } else {
-    v_cmd = std::max(held_.profile.speedAt(s_speed), v_min);
+    // The command is held until the next cycle: with speed_hold_periods it is the profile's
+    // lowest speed over the stretch driven meanwhile (short of the stop, which the half-cycle
+    // rule above decides), so a lower limit ahead holds already at the end of the hold.
+    double v_profile = held_.profile.speedAt(s_speed);
+    const double hold = std::max(0.0, params_.pursuit.speed_hold_periods) * dt * std::max(0.0, v);
+    if (hold > 0.0) {
+      const double s_end = std::min(s_speed + hold, s_stop - 1e-6);
+      const int n = static_cast<int>(std::ceil((s_end - s_speed) / 0.025));
+      for (int i = 1; i <= n; ++i) {
+        v_profile = std::min(v_profile, held_.profile.speedAt(s_speed + (s_end - s_speed) * i / n));
+      }
+    }
+    v_cmd = std::max(v_profile, v_min);
   }
   r.v = v_cmd;
   r.curvature = r.pursuit.curvature;

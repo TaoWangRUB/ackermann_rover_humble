@@ -38,6 +38,18 @@ def generate_launch_description():
         ),
     )
 
+    # ── Drive calibration ─────────────────────────────────────────────────
+    drive_calibration_arg = DeclareLaunchArgument(
+        'drive_calibration',
+        default_value='',
+        description=(
+            'Parameter file loaded for rover_manual_mode after px4_bridge.yaml: the speed at '
+            'full throttle and the throttle limits of another drive. Empty (default) = none, '
+            "the real rover's values. The simulator session gives "
+            'config/sim_drive_calibration.yaml'
+        ),
+    )
+
     # ── Mode selection ────────────────────────────────────────────────────
     enable_mode_node_arg = DeclareLaunchArgument(
         'enable_mode_node',
@@ -251,6 +263,11 @@ def generate_launch_description():
         condition=rover_mode_condition('speed_rate'),
     )
 
+    # Without a drive_calibration file the node gets px4_bridge.yaml a second time, which
+    # changes nothing: a parameter list cannot leave an entry out.
+    drive_calibration_file = PythonExpression([
+        "'", LaunchConfiguration('drive_calibration'), "'.strip() or '", config_file, "'"])
+
     manual_node = Node(
         package='px4_bringup',
         executable='rover_manual_mode',
@@ -258,6 +275,7 @@ def generate_launch_description():
         output='screen',
         parameters=[
             config_file,
+            drive_calibration_file,
             {'bidirectional_esc': ParameterValue(
                 LaunchConfiguration('reversible_drive'), value_type=bool)},
             auto_activate_param('manual'),
@@ -267,6 +285,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         reversible_drive_arg,
+        drive_calibration_arg,
         enable_mode_node_arg,
         mode_type_arg,
         auto_activate_arg,
@@ -282,6 +301,11 @@ def generate_launch_description():
         vehicle_odom_frame_arg,
         vehicle_odom_child_frame_arg,
         LogInfo(msg='Launching PX4 bringup (mode + VO bridge)...'),
+        LogInfo(
+            condition=IfCondition(PythonExpression(
+                ["'", LaunchConfiguration('drive_calibration'), "'.strip() != ''"])),
+            msg=['rover_manual_mode drive calibration: ',
+                 LaunchConfiguration('drive_calibration')]),
         vo_xrce_node,
         vo_mavlink_node,
         vehicle_odom_node,
