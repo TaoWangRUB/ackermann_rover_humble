@@ -289,6 +289,9 @@ RTABMAP_ARGS=(
     "rgb_camera_info_topic:=/${DEPTH_CAMERA}/color/camera_info"
     "depth_image_topic:=/${DEPTH_CAMERA}/aligned_depth_to_color/image_raw"
     "depth_camera_info_topic:=/${DEPTH_CAMERA}/aligned_depth_to_color/camera_info"
+    # /scan is labelled with the camera's level body frame, as robot_bringup does on the rover
+    # (scan_frame): the aligned depth is in the colour camera's optical frame.
+    "scan_frame:=${DEPTH_CAMERA}_color_frame"
     "imu_raw_topic:=/${DEPTH_CAMERA}/imu"
     "rtabmap_udebug:=${RTABMAP_UDEBUG}"
     "jetson_profile:=${JETSON_PROFILE}"

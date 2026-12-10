@@ -235,6 +235,21 @@ ARGUMENTS = [
         ),
     ),
     DeclareLaunchArgument(
+        'scan_frame',
+        default_value='auto',
+        description=(
+            'frame_id of /scan, which depthimage_to_laserscan makes from the depth image (used by '
+            'the local and global costmaps, collision_monitor and RTAB-Map): the level body frame '
+            'of the camera that took the depth image (origin at the camera, x forward). auto: in '
+            'simulation <depth_camera>_depth_frame (the Gazebo depth sensor stamps its images '
+            '<depth_camera>_depth_optical_frame, whose parent in the URDF is that frame); on the '
+            'rover <depth_camera>_color_frame (realsense_camera_node publishes the depth aligned to '
+            'colour, stamped <camera_name>_color_optical_frame, and camera_name is depth_camera; '
+            'the URDF has <depth_camera>_color_frame as its parent). Any other value is used as '
+            'given, e.g. ackermann/base_link for the old labelling.'
+        ),
+    ),
+    DeclareLaunchArgument(
         'hw_enable_t265',
         default_value='false',
         choices=['true', 'false'],
@@ -896,6 +911,17 @@ def generate_launch_description() -> LaunchDescription:
     # NOTE: px4_bridge is NOT launched here; start it separately after XRCE-DDS:
     #   ros2 launch px4_bringup px4_bringup.launch.py mode_type:=speed_steering
 
+    # /scan's frame (scan_frame argument): the level body frame of the camera that took the depth
+    # image. Simulation: the Gazebo depth sensor stamps <depth_camera>_depth_optical_frame (URDF
+    # optical_frame_id), parent <depth_camera>_depth_frame. Rover: realsense_camera_node stamps
+    # the depth aligned to colour <camera_name>_color_optical_frame (camera_name = depth_camera,
+    # as the topics above assume), parent <depth_camera>_color_frame in the URDF.
+    scan_frame = PythonExpression([
+        '("', depth_camera, '_depth_frame" if "', use_gazebo, '" == "true" else "',
+        depth_camera, '_color_frame") if "', LaunchConfiguration('scan_frame'), '" == "auto" else "',
+        LaunchConfiguration('scan_frame'), '"'
+    ])
+
     rtabmap_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(rtabmap_bringup_share, 'launch', 'rtabmap_slam.launch.py')
@@ -936,6 +962,7 @@ def generate_launch_description() -> LaunchDescription:
                 ' if "', use_gazebo, '" == "false"'
                 ' else "/', depth_camera, '/imu/raw"'
             ]),
+            'scan_frame':                  scan_frame,
             'rtabmap_vis_estimation_type': LaunchConfiguration('rtabmap_vis_estimation_type'),
             'rtabmap_vis_max_depth':       LaunchConfiguration('rtabmap_vis_max_depth'),
             'rtabmap_vis_min_inliers':     LaunchConfiguration('rtabmap_vis_min_inliers'),
@@ -1040,6 +1067,8 @@ def generate_launch_description() -> LaunchDescription:
     ld.add_action(vins_launch)
     ld.add_action(cuvslam_launch)
     ld.add_action(cuvslam_rgbd_launch)
+    ld.add_action(LogInfo(condition=IfCondition(rtabmap_enable),
+                          msg=['rtabmap: /scan from the depth image labelled with frame ', scan_frame]))
     ld.add_action(rtabmap_launch)
     ld.add_action(wait_for_rtabmap)
     ld.add_action(nav2_delayed)

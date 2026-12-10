@@ -5,6 +5,7 @@
 # bag-playback side — launch RTAB-Map separately in another pane with:
 #   ros2 launch rtabmap_bringup rtabmap_slam.launch.py \
 #     use_sim_time:=true delete_db_on_start:=true \
+#     scan_frame:=d435i_color_frame \
 #     use_t265_odom:=true            # (or --cuvslam/--vins/--rgbd — match record)
 #
 # Usage:

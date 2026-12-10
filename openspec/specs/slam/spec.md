@@ -39,11 +39,16 @@ The system SHALL fuse the selected odometry source and IMU data using a robot_lo
 - **THEN** `/odometry/filtered` SHALL use the selected external VIO odometry as odom0 and SHALL disable the redundant IMU yaw-rate fusion that would double-count heading information
 
 ### Requirement: Depth-to-laserscan conversion
-The system SHALL convert depth images to 2D laser scan (`/scan`) with range 0.1–20.0 m for Nav2 costmap consumption.
+The system SHALL convert depth images to 2D laser scan (`/scan`) with range 0.1–20.0 m for Nav2 costmap consumption. `/scan` SHALL be labelled with the level body frame of the camera that took the depth image (origin at the camera, x forward), not with the rover's base frame.
 
 #### Scenario: Scan output
 - **WHEN** depth images are available
 - **THEN** `/scan` (sensor_msgs/LaserScan) SHALL publish at the depth camera frame rate
+
+#### Scenario: Scan frame
+- **WHEN** `robot_bringup` runs with `scan_frame:=auto` (the default)
+- **THEN** `/scan` SHALL carry the frame `<depth_camera>_depth_frame` in simulation and `<depth_camera>_color_frame` on the rover
+- **AND** an obstacle the camera sees SHALL be marked in the costmaps where it stands, not shifted by the camera's offset from `ackermann/base_link`
 
 ### Requirement: Localization stability
 The system SHALL maintain pose drift below 0.1 m and yaw drift below 3 degrees over 10 seconds when the robot is stationary.
