@@ -2,7 +2,8 @@
 # 1.5 m/s and brakes at 3.0 m/s^2 (the rover's own deceleration, FollowLane max_decel_mps2) to
 # stand on the top straight after J2. The rover must stop behind it; once it has stood 3 s the
 # box is taken away and the rover drives on to its goal. Taken from Euro NCAP CCRb (car-to-car
-# rear, braking target); this file is not that test.
+# rear, braking target) and CARLA leaderboard scenario 16 (the leading vehicle brakes); this file
+# is not those tests.
 #
 # Scale (the lead's choice): the hall course is about 1:9 of a road (lane 0.40 m against
 # 3.5 m) with times kept equal, so speeds are divided by 9: 1.5 m/s stands for about 49 km/h.

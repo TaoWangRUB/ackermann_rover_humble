@@ -1,7 +1,8 @@
 # Lane borrowing past a box that stands half in the lane: its centre 0.15 m right of the
 # outer lane's centre, the rest over the edge line, at the place of pass_box_on_arc. The rover
-# passes it moving out only as far as needed. Taken from UN R157 (ALKS), a partly blocked lane;
-# this file is not that test.
+# passes it moving out only as far as needed. Taken from CARLA leaderboard scenario 14a (a hazard
+# at the lane edge passed next to the opposite-direction lane; CARLA's hazard moves, this box
+# stands); this file is not that scenario.
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of
 # the stack, or the lead's own rule).
 format: 1

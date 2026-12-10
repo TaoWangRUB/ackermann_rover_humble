@@ -16,11 +16,15 @@
 # reaction it would reach the crossing 1.0 s after the walker enters the band; the walker
 # clears the band (its rear face past y 1.98) 4.6 s after its start. The walker standing at its
 # start is in the scan's view from base_link 2.71 m before the crossing point (the 2.5 m range).
-# The stop at 2.0 m/s by the profile, braking to 0.30 m/s 0.65 m + stop approach 0.5 m + 2.0 m/s
-# x 0.40 s of latencies 0.80 m + obstacle_stop_margin_m 0.15 m = 2.10 m to the circle's contact,
-# is longer than the 1.73 m left when the walker enters the band (2.0 - 0.05 walker - 0.22
-# circle): the stop needs the profile's harder braking when a stop comes too close (the speed
-# command drops at once, the velocity smoother allows 6.0 m/s^2: 0.33 m + 0.80 m).
+# Why the 2.0 m design is expected to stop: the layer expected to brake first is the collision
+# monitor. Its approach polygon projects the commanded motion for time_before_collision 1.2 s,
+# about 2.4 m at 2.0 m/s. Measured on 2026-12-10 in the timing step's reaction test (a box
+# appearing 1.4 to 2.0 m ahead at 2.0 m/s, 18 runs): the monitor acted first in 15 of 18, the
+# rover stood 1.00 to 1.64 m after the box appeared, and no run hit it.
+# The lane controller's profile alone would be short: braking to 0.30 m/s 0.65 m + stop
+# approach 0.5 m + 2.0 m/s x 0.40 s of latencies 0.80 m + obstacle_stop_margin_m 0.15 m =
+# 2.10 m to the circle's contact, against the 1.73 m left when the walker enters the band
+# (2.0 - 0.05 walker - 0.22 circle).
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of
 # the stack, or the lead's own rule).
 format: 1

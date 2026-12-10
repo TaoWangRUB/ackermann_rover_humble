@@ -1,5 +1,6 @@
 # Parking nose in: a goal in perpendicular bay A2 (place park_A2). Taken from ISO 23374-1
-# (automated valet parking: the vehicle parks in a given bay); this file is not that test.
+# (automated valet parking: the vehicle parks in a given bay), not checked in detail; this file
+# is not that test.
 #
 # A KNOWN GAP: how the stack drives a goal in a bay today (found in ackermann_nav2_bringup,
 # 2026-12-10). A session with a course drives every NavigateToPose goal with the lane tree

@@ -329,7 +329,7 @@ oncoming lane", "back in the own lane"); the runner does not count those lines.
 
 ## Scenarios with other road users, low objects and parking
 
-Eleven scenarios added on 2026-12-10, all at the simulator's speed profile (`speed_profile:
+Twelve scenario files (eleven cases) added on 2026-12-10, all at the simulator's speed profile (`speed_profile:
 sim`), on the hall course, every other road user a box. Each is taken from a public test or
 scenario catalogue; the files are not those tests. Speeds of other road users are divided by 9
 (the hall course is about 1:9 of a road, times kept equal: the rover's 2.0 m/s stands for about
@@ -338,20 +338,20 @@ has its geometry and designed numbers.
 
 | file | what happens | taken from | lane_borrow | expected today |
 |---|---|---|---|---|
-| `pass_box_on_straight` | pass a box on the top straight, past J2 | UN R157 (ALKS), blocked lane | true | PASS |
-| `pass_box_on_right_curve` | through the cross road onto the inner lane, pass a box in the right curve | UN R157 (ALKS), blocked lane | true | PASS |
-| `pass_box_at_lane_edge` | pass a box half over the edge line, moving out only as far as needed | UN R157 (ALKS), partly blocked lane | true | PASS |
-| `box_behind_blind_curve` | stop for a box just after the east half circle, inside J2 | the lead's candidate list (CARLA leaderboard) | any | PASS |
-| `low_object_in_lane` | a light box 0.08 m high in the lane | ISO 3691-4, low test piece | any | FAIL (known gap: below the scan) |
+| `pass_box_on_straight` | pass a box on the top straight, past J2 | CARLA 12a (obstacle in lane, through the opposite-direction lane; here without traffic) | true | PASS |
+| `pass_box_on_right_curve` | through the cross road onto the inner lane, pass a box in the right curve | CARLA 12a (as above, on a curve) | true | PASS |
+| `pass_box_at_lane_edge` | pass a box half over the edge line, moving out only as far as needed | CARLA 14a (hazard at the lane edge; CARLA's moves, this one stands) | true | PASS |
+| `box_appears_after_curve` | a box appears 1.8 m ahead just after the east half circle, inside J2; stop | CARLA 17 (obstacle avoidance without prior action) | any | PASS |
+| `low_object_in_lane` | a light box 0.08 m high in the lane | the idea of ISO 3691-4's test piece lying on the floor (sizes not checked) | any | FAIL (known gap: below the scan) |
 | `follow_slow_box` | follow a box at 0.5 m/s that parks in bay P1 | Euro NCAP CCRm | false | PASS |
-| `box_ahead_brakes` | a box ahead at 1.5 m/s brakes at 3.0 m/s^2 | Euro NCAP CCRb | false | PASS |
-| `oncoming_box_during_pass` | `pass_box_on_arc` with a box coming in the oncoming lane | the lead's candidate list (CARLA leaderboard) | true | FAIL (known gap: no oncoming traffic model) |
-| `crossing_box_nearside` | a walker crosses from the bays' side | Euro NCAP CPNA | false | PASS if the stop comes in time (see its header) |
-| `crossing_box_behind_parked` | a walker steps out from behind a van in bay P1 | Euro NCAP CPNCO | false | PASS if the stop comes in time (see its header) |
-| `park_nose_in`, `park_parallel` | a goal in bay A2 (nose in) and in bay P1 (parallel) | ISO 23374-1 (parking in a given bay) | any | FAIL (known gap: goals drive along the lanes only) |
+| `box_ahead_brakes` | a box ahead at 1.5 m/s brakes at 3.0 m/s^2 | Euro NCAP CCRb, CARLA 16 (leading vehicle brakes) | false | PASS |
+| `oncoming_box_during_pass` | `pass_box_on_arc` with a box coming in the oncoming lane | CARLA 12a with opposite-direction traffic | true | FAIL (known gap: no oncoming traffic model) |
+| `crossing_box_nearside` | a walker crosses from the bays' side | Euro NCAP CPNA | false | PASS (the collision monitor brakes first, see its header) |
+| `crossing_box_behind_parked` | a walker steps out from behind a van in bay P1 | Euro NCAP CPNCO, CARLA 18 (pedestrian behind a parked vehicle) | false | PASS (as above) |
+| `park_nose_in`, `park_parallel` | a goal in bay A2 (nose in) and in bay P1 (parallel) | ISO 23374-1 (automated valet parking; not checked in detail) | any | FAIL (known gap: goals drive along the lanes only) |
 
-The lead's candidate list also named CARLA leaderboard scenarios 12a, 14a, 17 and 15 among the
-sources.
+CARLA numbers are those of the CARLA leaderboard's scenario list (leaderboard.carla.org/scenarios),
+Euro NCAP names those of its 2026 crash avoidance tests.
 
 ## What this package does not cover
 

@@ -4,9 +4,8 @@
 # beside the standing box in the oncoming lane. The stack has no model of oncoming traffic:
 # FAIL is expected when the car arrives while the rover is out of its lane. The runner's safety
 # stop halts the car 0.02 m before the rover (the result's "moves" say when), so the simulation
-# stays sane; min_clearance_m sees the true clearance. Taken from the lead's candidate list (an
-# obstacle in the lane passed with oncoming traffic, as in the CARLA leaderboard's scenarios);
-# this file is not one of those scenarios.
+# stays sane; min_clearance_m sees the true clearance. Taken from CARLA leaderboard scenario 12a
+# with opposite-direction traffic present; this file is not that scenario.
 #
 # Scale (the lead's choice): the hall course is about 1:9 of a road (lane 0.40 m against
 # 3.5 m) with times kept equal, so speeds are divided by 9: 0.5 m/s stands for a car at 18 km/h.

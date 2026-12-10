@@ -1,30 +1,32 @@
-# A box behind a curve: it stands on the outer lane just after the east half circle, inside
-# junction J2's zone (no pass there), and the rover comes round the curve at the curve speed.
-# The rover must stop in its lane; once it has stood 3 s the box is taken away and it drives on.
-# Taken from the lead's candidate list (a stationary obstacle behind a curve, as in the CARLA
-# leaderboard's scenarios); this file is not one of those scenarios.
+# A box that appears late after a curve: the rover comes round the east half circle at the
+# curve speed, and a box appears on the outer lane just after it, inside junction J2's zone (no
+# pass there), when base_link is 1.8 m of lane before the box's near face. The rover must stop
+# in its lane; once it has stood 3 s the box is taken away and it drives on. Taken from CARLA
+# leaderboard scenario 17 (obstacle avoidance without prior action); this file is not that
+# scenario.
+# No occluder: the hall is too small for one. Within the scan's 2.5 m the sight lines to the box
+# pass 2.0 to 2.1 m from the curve's centre, over the road, so the box would be seen 2.86 m ahead.
 #
-# Sight (scen_geometry.py of step 8, a ray cast of the depth scan: +-40 deg, 640 rays, camera
-# 0.198 m ahead of base_link, marks up to 2.5 m): the box first comes into view with base_link
-# 2.86 m of lane before its near face (road s 9.06 on the half circle, 2 rays). The occluder in
-# the infield does not change that: no box off the road (here its corners at most 1.49 m from
-# the curve's centre, 0.10 m inside the inner edge line's inner face) can hide it within the
-# scan's 2.5 m. With base_link 1.8 m before the box the sight lines pass 2.01 to 2.11 m from the
-# curve's centre, over the road itself; the 2.5 m marking range is what limits the sight here.
+# When to add it (scen_geometry.py of step 8): lane from the start (road s 0.2) to the box's near
+# face (road s 11.70) = bottom straight 4.800 + half circle 6.911 (r 2.2) + top straight 0.417 =
+# 12.128 m; less 1.8 m: the box is added at 10.33 m of path (base_link at road s 10.03, on the
+# half circle). The create request takes about 0.27 s of wall time until the box is in the pose
+# feed (measured in an isolated gz-sim 8.11), 0.13 s of sim time at a real-time factor of 0.5,
+# about 0.2 m of path at the curve speed.
 # The stop from the curve speed (1.48 m/s: FollowLane max_lateral_accel_mps2 1.0 on r 2.2) by the
 # simulator profile: braking to 0.30 m/s at 3.0 m/s^2 0.352 m + the stop approach 0.5 m +
 # 1.48 m/s x (speed latency 0.10 + one control period 0.10 + one costmap update 0.20 s) 0.593 m
 # + obstacle_stop_margin_m 0.15 m = 1.595 m to the costmap circle's contact, 1.815 m from
-# base_link to the near face with the 0.22 m circle: within the 2.86 m.
+# base_link to the near face with the 0.22 m circle: about the 1.8 m the box appears at.
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of
 # the stack, or the lead's own rule).
 format: 1
-name: box_behind_blind_curve
+name: box_appears_after_curve
 description: >
-  A 0.20 x 0.20 x 0.30 m box stands on the loop's outer lane just after the east half circle,
-  inside junction J2, with a tall box in the infield inside the curve. The rover comes round
-  the curve and must stop before the box in its lane; once it has stood 3 s the box is taken
-  away (the infield box stays) and the rover drives on to its goal.
+  The rover comes round the east half circle, and a 0.20 x 0.20 x 0.30 m box appears on the
+  loop's outer lane just after the curve, inside junction J2, 1.8 m ahead of it. The rover must
+  stop before the box in its lane; once it has stood 3 s the box is taken away and the rover
+  drives on to its goal.
 course: hall
 session:
   lane_controller: frenet
@@ -38,16 +40,7 @@ entities:
     # inside J2's no-borrow zone (road s 11.58 to 13.98 with its margin); near face at s 11.70.
     position: {lane: {road: loop, lane: forward, s: 11.8, offset: 0.0}}
     yaw_deg: 0.0
-    added: init
-  - id: occluder
-    # A tall box (0.50 m, above the scan plane 0.221 m) in the infield inside the half circle,
-    # its long side along the curve: centre 1.30 m from the curve's centre (2.5, 0) at 60 deg,
-    # so its outer corners are at hypot(1.45, 0.30) = 1.48 m, 0.11 m inside the inner edge
-    # line's inner face (1.59 m); clear of pillar_e at (2.9, 0).
-    box: {length_m: 0.60, width_m: 0.30, height_m: 0.50}
-    position: {course: {x: 3.15, y: 1.1258, yaw_deg: 150.0}}
-    yaw_deg: 0.0
-    added: init
+    added: never           # only by the event box_appears
 init:
   position: {place: start}
 story:
@@ -55,11 +48,15 @@ story:
     # goal_bays: course (-1.22, 2.20), road s 15.0, beyond the box.
     action: {acquire_position: {place: goal_bays}}
     events:
-      # The box goes once the rover has stood 3 s; the 10 m (past most of the half circle; the
-      # stop before the box comes after about 11.8 m of path) make sure that is that stop (the
-      # rover also stands at the act's start).
+      # base_link 1.8 m of lane before the box's near face (above).
+      - event: box_appears
+        start_trigger: [[{traveled_distance: 10.33}]]
+        action: {add_entity: box1}
+      # The box goes once the rover has stood 3 s; the 11 m (after the box appeared; the stop
+      # before it comes after about 11.76 m of path, 0.37 m before its near face) make sure
+      # that is that stop (the rover also stands at the act's start).
       - event: box_taken_away
-        start_trigger: [[{traveled_distance: 10.0}, {stand_still: 3.0}]]
+        start_trigger: [[{traveled_distance: 11.0}, {stand_still: 3.0}]]
         action: {delete_entity: box1}
     # Safety stop (sim s): 15.4 m at the controller's lowest driving speed (FollowLane
     # min_speed_mps 0.30 m/s) is 51 s, plus the stop and the wait; 180 s as stop_for_box.
@@ -75,9 +72,9 @@ story:
         event: box_taken_away
         max_m: 0.19        # lead's own rule (above)
       # Once stopped before the box, the rover must not drive on towards it while the box is
-      # there (backing up is allowed). The first stop: 1 s standing after 10 m of path.
+      # there (backing up is allowed). The first stop: 1 s standing after 11 m of path.
       forward_after_stop:
-        stop: [[{traveled_distance: 10.0}, {stand_still: 1.0}]]   # the first stop (above)
+        stop: [[{traveled_distance: 11.0}, {stand_still: 1.0}]]   # the first stop (above)
         # Stack: one step of the Frenet controller's collision check (it checks its trajectory
         # every 0.05 m), so a stop lands anywhere in a 0.05 m band.
         max_m: 0.05

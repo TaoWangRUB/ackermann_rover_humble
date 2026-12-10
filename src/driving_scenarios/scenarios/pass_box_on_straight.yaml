@@ -1,7 +1,8 @@
 # Lane borrowing on a straight: a box blocks the outer lane on the top straight, past junction
 # J2's no-borrow zone; the rover passes it through the oncoming lane and is back in its lane
-# before the last metre to its goal on the west half circle. Taken from UN R157 (ALKS), a
-# blocked lane; this file is not that test.
+# before the last metre to its goal on the west half circle. Taken from CARLA leaderboard
+# scenario 12a (obstacle in the lane avoided through the opposite-direction lane; here without
+# traffic); this file is not that scenario.
 # Limits: where each comes from is said beside it (geometry, a parameter or design value of
 # the stack, or the lead's own rule); none is "what a run showed plus a bit". Positions are
 # computed from the course geometry (course_map.geometry; the top straight is x = 13.783 - s).
