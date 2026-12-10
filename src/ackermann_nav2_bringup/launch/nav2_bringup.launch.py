@@ -167,6 +167,19 @@ ARGUMENTS = [
             'values of those files. The simulator session gives config/nav2_params_sim_speed.yaml'
         ),
     ),
+    DeclareLaunchArgument(
+        'monitor_speed_only',
+        default_value='true',
+        choices=['true', 'false'],
+        description=(
+            'true (default): the collision monitor limits the speed only. The steering adapter '
+            '(monitor_steering_adapter) gives it the true yaw rate of the steering command '
+            '(cmd_vel_smoothed -> cmd_vel_monitor_in) and passes the steering command on '
+            "unchanged with the monitor's speed (cmd_vel_monitor_out -> cmd_vel). false: the "
+            'monitor reads cmd_vel_smoothed and writes cmd_vel itself, scaling the steering '
+            'command with the speed'
+        ),
+    ),
 ]
 
 
@@ -223,6 +236,69 @@ def lane_bt_navigator_params(params_file):
     if route_frame:
         params['route_frame'] = str(route_frame)
     return params
+
+
+# The collision monitor's steering adapter (monitor_speed_only): the topics between it and the
+# monitor. The adapter's outer topics are the monitor's own from the parameter file.
+MONITOR_IN_TOPIC = 'cmd_vel_monitor_in'
+MONITOR_OUT_TOPIC = 'cmd_vel_monitor_out'
+FOLLOW_LANE_PARAMS = 'nav2_params_follow_lane.yaml'
+
+
+def _find_node_params(data, node):
+    """ros__parameters of node in a parameter file's data, also under a namespace key."""
+    if not isinstance(data, dict):
+        return {}
+    if isinstance(data.get(node), dict):
+        return data[node].get('ros__parameters') or {}
+    for value in data.values():
+        found = _find_node_params(value, node)
+        if found:
+            return found
+    return {}
+
+
+def _read_yaml(path):
+    import yaml
+    with open(path, 'r') as f:
+        return yaml.safe_load(f) or {}
+
+
+def monitor_steering_params(params_file, follow_lane_file, speed_params_file, reversible):
+    """Parameters of the steering adapter and the collision monitor's topics.
+
+    Returns (adapter parameters, collision monitor parameters). The steering geometry is
+    FollowLane's (wheel_base_m, steering_per_angular_command from the FollowLane file, the speed
+    profile's if it sets them): the numbers stay written in one place. The steering is mirrored
+    while reversing exactly when the drive reverses (reversible_drive = RoverManual's
+    bidirectional_esc). The adapter reads the monitor's input topic and writes its output topic
+    (cmd_vel_in_topic / cmd_vel_out_topic of params_file, Nav2's defaults if unset); the monitor
+    is moved onto the two topics between them.
+    """
+    monitor = _find_node_params(_read_yaml(params_file), 'collision_monitor')
+    follow_lane = (_find_node_params(_read_yaml(follow_lane_file), 'controller_server')
+                   .get('FollowLane') or {})
+    if speed_params_file:
+        follow_lane = dict(follow_lane, **(
+            _find_node_params(_read_yaml(speed_params_file), 'controller_server')
+            .get('FollowLane') or {}))
+    for key in ('wheel_base_m', 'steering_per_angular_command'):
+        if key not in follow_lane:
+            raise RuntimeError(f'monitor_speed_only: no FollowLane.{key} in {follow_lane_file}')
+    adapter = {
+        'wheel_base_m': float(follow_lane['wheel_base_m']),
+        'steering_per_command': float(follow_lane['steering_per_angular_command']),
+        'mirror_when_reversing': bool(reversible),
+        'command_in_topic': str(monitor.get('cmd_vel_in_topic', 'cmd_vel_smoothed')),
+        'monitor_in_topic': MONITOR_IN_TOPIC,
+        'monitor_out_topic': MONITOR_OUT_TOPIC,
+        'command_out_topic': str(monitor.get('cmd_vel_out_topic', 'cmd_vel')),
+    }
+    monitor_topics = {
+        'cmd_vel_in_topic': MONITOR_IN_TOPIC,
+        'cmd_vel_out_topic': MONITOR_OUT_TOPIC,
+    }
+    return adapter, monitor_topics
 
 
 def _trees_for_follow_lane(nav_to_pose_xml, other_xmls):
@@ -458,6 +534,21 @@ def launch_setup(context, *args, **kwargs):
         ))
 
     controller_params += speed_params
+
+    # The collision monitor limits the speed only (monitor_speed_only): the adapter around it.
+    monitor_speed_only = \
+        LaunchConfiguration('monitor_speed_only').perform(context).lower() == 'true'
+    monitor_params = [configured_params]
+    adapter_params = []
+    if monitor_speed_only:
+        adapter_dict, monitor_topics = monitor_steering_params(
+            params_file,
+            os.path.join(get_package_share_directory('ackermann_nav2_bringup'), 'config',
+                         FOLLOW_LANE_PARAMS),
+            speed_params_file, is_reversible)
+        # A dictionary goes after the files and wins over them (see the smoother above).
+        monitor_params.append(monitor_topics)
+        adapter_params = [configured_params, adapter_dict]
     smoother_params = [configured_params, min_velocity_override] + speed_params
 
     stdout_linebuf_envvar = SetEnvironmentVariable(
@@ -567,10 +658,23 @@ def launch_setup(context, *args, **kwargs):
                 output='screen',
                 respawn=use_respawn,
                 respawn_delay=2.0,
-                parameters=[configured_params],
+                parameters=monitor_params,
                 arguments=['--ros-args', '--log-level', log_level],
                 remappings=remappings,
             ),
+        ] + ([
+            Node(
+                package='ackermann_nav2_bringup',
+                executable='monitor_steering_adapter',
+                name='monitor_steering_adapter',
+                output='screen',
+                respawn=use_respawn,
+                respawn_delay=2.0,
+                parameters=adapter_params,
+                arguments=['--ros-args', '--log-level', log_level],
+                remappings=remappings,
+            ),
+        ] if monitor_speed_only else []) + [
             Node(
                 package='nav2_lifecycle_manager',
                 executable='lifecycle_manager',
@@ -632,9 +736,18 @@ def launch_setup(context, *args, **kwargs):
                         package='nav2_collision_monitor',
                         plugin='nav2_collision_monitor::CollisionMonitor',
                         name='collision_monitor',
-                        parameters=[configured_params],
+                        parameters=monitor_params,
                         remappings=remappings,
                     ),
+                ] + ([
+                    ComposableNode(
+                        package='ackermann_nav2_bringup',
+                        plugin='ackermann_nav2_bringup::MonitorSteeringAdapter',
+                        name='monitor_steering_adapter',
+                        parameters=adapter_params,
+                        remappings=remappings,
+                    ),
+                ] if monitor_speed_only else []) + [
                     ComposableNode(
                         package='nav2_lifecycle_manager',
                         plugin='nav2_lifecycle_manager::LifecycleManager',
@@ -669,6 +782,8 @@ def launch_setup(context, *args, **kwargs):
         f'Nav2 drive: {drive_note}; trees {bt_xml}, {navigate_through_poses_bt}'
         + (f'; route server on {route_graph}' if on_lanes else '')
         + (f'; speed profile {speed_params_file}' if speed_params_file else '')
+        + ('; collision monitor limits the speed only (monitor_steering_adapter)'
+           if monitor_speed_only else '; collision monitor scales speed and steering')
     ))
 
     return [stdout_linebuf_envvar, log_drive] + follow_lane_info + [ackermann_group]

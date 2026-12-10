@@ -24,6 +24,7 @@ find_package(nav2_bt_navigator REQUIRED)
 find_package(nav2_core REQUIRED)
 find_package(nav2_util REQUIRED)
 find_package(pluginlib REQUIRED)
+find_package(rclcpp_components REQUIRED)
 
 # Lane goal rules without ROS: the course position decision and the path ending at the goal
 # (unit tested on their own).
@@ -58,8 +59,20 @@ ament_target_dependencies(ackermann_navigate_to_pose_navigator
   nav2_util nav2_msgs pluginlib)
 pluginlib_export_plugin_description_file(nav2_core navigator_plugins.xml)
 
+# The collision monitor's steering adapter (monitor_steering_adapter.hpp): the monitor sees the
+# true yaw rate and limits the speed only. A component (composed Nav2) and an executable.
+add_library(ackermann_monitor_steering_adapter SHARED src/monitor_steering_adapter.cpp)
+target_include_directories(ackermann_monitor_steering_adapter PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+ament_target_dependencies(ackermann_monitor_steering_adapter
+  rclcpp rclcpp_components geometry_msgs)
+rclcpp_components_register_node(ackermann_monitor_steering_adapter
+  PLUGIN "ackermann_nav2_bringup::MonitorSteeringAdapter"
+  EXECUTABLE monitor_steering_adapter)
+
 install(TARGETS ${PROJECT_NAME}_lane_goal ackermann_lane_goal_bt_nodes
-  ackermann_navigate_to_pose_navigator
+  ackermann_navigate_to_pose_navigator ackermann_monitor_steering_adapter
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin)
@@ -101,6 +114,29 @@ if(BUILD_TESTING)
       TREE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/behavior_trees")
   endif()
 
+  # The adapter's two mappings (no ROS graph), and the node between a stand-in monitor that
+  # halves both components and the test on a ROS domain of its own (72, this machine only).
+  ament_add_gtest(test_monitor_steering test/test_monitor_steering.cpp)
+  if(TARGET test_monitor_steering)
+    target_include_directories(test_monitor_steering PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
+  ament_add_gtest(test_monitor_steering_adapter test/test_monitor_steering_adapter.cpp
+    TIMEOUT 60
+    ENV ROS_DOMAIN_ID=72 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_STATIC_PEERS=)
+  if(TARGET test_monitor_steering_adapter)
+    target_link_libraries(test_monitor_steering_adapter ackermann_monitor_steering_adapter)
+    ament_target_dependencies(test_monitor_steering_adapter rclcpp geometry_msgs)
+  endif()
+  # Consistency with the drive's own mapping: px4_bringup's header from the source tree (the
+  # package does not install it); left out where that tree is not beside this package.
+  set(ROVER_MANUAL_MAPPING_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../px4_bringup/include)
+  if(TARGET test_monitor_steering AND
+      EXISTS ${ROVER_MANUAL_MAPPING_DIR}/px4_bringup/rover_manual_mapping.hpp)
+    target_include_directories(test_monitor_steering PRIVATE ${ROVER_MANUAL_MAPPING_DIR})
+    target_compile_definitions(test_monitor_steering PRIVATE HAVE_ROVER_MANUAL_MAPPING=1)
+  endif()
+
   # The launch file's lane-session settings and the tree copies for lane_controller:=frenet.
   ament_add_pytest_test(test_nav2_bringup_launch test/test_nav2_bringup_launch.py)
 
@@ -108,6 +144,12 @@ if(BUILD_TESTING)
   # it. launch_setup looks up this package's share directory, so the install space goes on the
   # path even when it is not sourced.
   ament_add_pytest_test(test_speed_params_launch test/test_speed_params_launch.py
+    APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
+    TIMEOUT 120
+  )
+
+  # The adapter's place in the command chain (monitor_speed_only), both variants.
+  ament_add_pytest_test(test_monitor_steering_launch test/test_monitor_steering_launch.py
     APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
     TIMEOUT 120
   )

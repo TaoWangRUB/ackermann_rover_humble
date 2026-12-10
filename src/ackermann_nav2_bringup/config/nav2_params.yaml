@@ -441,6 +441,20 @@ collision_monitor:
       max_height: 2.0
       enabled: True
 
+# The collision monitor's steering adapter (nav2_bringup.launch.py monitor_speed_only:=true, the
+# default; src/ackermann_nav2_bringup/include/ackermann_nav2_bringup/monitor_steering.hpp).
+# The launch file moves the monitor onto cmd_vel_monitor_in / cmd_vel_monitor_out and gives the
+# adapter the monitor's topics above, FollowLane's wheel_base_m and steering_per_angular_command
+# (nav2_params_follow_lane.yaml) and mirror_when_reversing = reversible_drive. Set here:
+monitor_steering_adapter:
+  ros__parameters:
+    # |angular.z| at full steering lock: RoverManual's max_steering_rate (px4_bringup, 1.0 on the
+    # rover and in the simulator).
+    max_steering_command: 1.0
+    # Wall time: the monitor's output gets the newest steering command if it is at most this
+    # old, otherwise straight wheels (the smoother runs at 20 Hz).
+    steering_timeout_s: 0.5
+
 docking_server:
   ros__parameters:
     controller_frequency: 50.0
