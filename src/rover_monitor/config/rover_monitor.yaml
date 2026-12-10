@@ -74,6 +74,33 @@
       local_plan_topic: "/optimal_trajectory"  # MPPI, published with visualize: true
       robot_description_topic: "/robot_description"
       cmd_timeout_s: 1.0      # older: "no command" (RoverManual stops after 2 s)
+      # What the drive does with the command's angular.z. RoverManual
+      # (px4_bringup) turns it into a wheel angle per unit whatever the speed,
+      # and the lane controller FollowLane sends that convention (angular_output
+      # "steering"). With cmd_angular_is_steering the probe sends, as the
+      # command's turn rate, the yaw rate the drive makes of it:
+      #   delta = cmd_steering_per_command * clamp(angular.z, +-cmd_max_steering_command),
+      #           mirrored while reversing when cmd_mirror_when_reversing,
+      #   wz = linear.x * tan(delta) / wheelbase   (0 while the command stands),
+      # so the page's arc, turn rate, radius and steering are what the rover
+      # does (ego_command.hpp; the same mapping as the collision monitor's
+      # steering adapter). false: angular.z is sent as it is (a drive that
+      # takes it as a yaw rate).
+      # The values must be the drive's and FollowLane's; test_ego_command_params.py
+      # fails when they differ from
+      #   cmd_steering_per_command  FollowLane steering_per_angular_command
+      #                             (ackermann_nav2_bringup nav2_params_follow_lane.yaml)
+      #   cmd_max_steering_command  RoverManual max_steering_rate (px4_bringup, default 1.0)
+      #                             = monitor_steering_adapter max_steering_command
+      #   cmd_wheel_base_m          FollowLane wheel_base_m = the URDF's wheel_base; used
+      #                             only until the URDF arrives, then the URDF's
+      #   cmd_mirror_when_reversing RoverManual bidirectional_esc = reversible_drive:
+      #                             monitor.launch.py sets it from its reversible_drive
+      cmd_angular_is_steering: true
+      cmd_steering_per_command: 0.36
+      cmd_max_steering_command: 1.0
+      cmd_mirror_when_reversing: true
+      cmd_wheel_base_m: 0.174
       odom_timeout_s: 0.5
       global_plan_max_age_s: 5.0  # Nav2 replans about once a second while it drives
       local_plan_max_age_s: 1.0   # MPPI sends one per control cycle (10 Hz)

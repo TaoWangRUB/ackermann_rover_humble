@@ -10,7 +10,11 @@ string base_frame
 # ego.cmd_timeout_s; the values are the last command either way.
 bool cmd_valid
 float32 cmd_vx            # [m/s] forward positive
-float32 cmd_wz            # [rad/s] left (counter-clockwise) positive
+# [rad/s] left (counter-clockwise) positive: the yaw rate the drive makes of the
+# command at cmd_vx. With ego.cmd_angular_is_steering (the rover's RoverManual)
+# angular.z is a steering command and this is cmd_vx * tan(wheel angle) /
+# wheelbase (0 while cmd_vx is 0); otherwise angular.z as it arrived.
+float32 cmd_wz
 int32 cmd_age_ms          # -1 when no command ever arrived
 string cmd_topic
 

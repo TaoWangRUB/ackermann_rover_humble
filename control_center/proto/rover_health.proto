@@ -213,7 +213,10 @@ message EgoState {
   // are the last command either way.
   bool cmd_valid = 4;
   float cmd_vx = 5;         // m/s, forward positive
-  float cmd_wz = 6;         // rad/s, left (counter-clockwise) positive
+  // rad/s, left (counter-clockwise) positive: the yaw rate the drive makes of
+  // the command at cmd_vx (rover_monitor EgoState.msg; on the rover /cmd_vel
+  // angular.z is a steering command and the probe converts it).
+  float cmd_wz = 6;
   int32 cmd_age_ms = 7;     // -1 when no command ever arrived
   string cmd_topic = 8;
   // Measured velocity: the odometry twist in base_link (odom_topic).

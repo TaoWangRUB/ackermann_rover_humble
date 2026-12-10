@@ -8,6 +8,24 @@ from launch_ros.actions import ComposableNodeContainer
 from launch_ros.descriptions import ComposableNode
 
 
+# The drive's reversible_drive (px4_bringup: RoverManual's bidirectional_esc).
+# Every deployment runs the reversible drive (rover units, simulator session,
+# Jetson session); test_ego_command_params.py checks they agree.
+REVERSIBLE_DRIVE_DEFAULT = 'true'
+
+
+def ego_command_overrides(reversible_drive):
+    """ego_probe parameters that follow the launch: the drive mirrors the
+    steering while reversing exactly when it is reversible. Anything but a
+    clear "true" or "false" is refused, as px4_bringup does."""
+    text = str(reversible_drive).strip().lower()
+    if text not in ('true', 'false'):
+        raise RuntimeError(
+            "monitor.launch: reversible_drive:='{}' is neither true nor false".format(
+                reversible_drive))
+    return {'ego.cmd_mirror_when_reversing': text == 'true'}
+
+
 def _build_container(context):
     """Build the composable container with resolved depth_camera prefix."""
     pkg_dir = get_package_share_directory('rover_monitor')
@@ -75,6 +93,9 @@ def _build_container(context):
         'probes.cam.odom_topic': '/{}/odom'.format(tracking_camera),
         'probes.cam.stream_required': tracking_expect_stream.lower() == 'true',
     }
+
+    ego_overrides = ego_command_overrides(
+        LaunchConfiguration('reversible_drive').perform(context))
 
     telemetry_overrides = [{'use_sim_time': use_sim_time}]
     if broker_host:
@@ -160,6 +181,7 @@ def _build_container(context):
             parameters=[
                 config_file,
                 {'use_sim_time': use_sim_time},
+                ego_overrides,
             ],
             extra_arguments=[
                 {'use_intra_process_comms': True},
@@ -237,5 +259,12 @@ def generate_launch_description():
             description='Bench work: a missing drive battery and a dark room warn '
                         'instead of blocking arming (readiness.bench_mode). '
                         "PX4's own checks still apply."),
+        DeclareLaunchArgument(
+            'reversible_drive',
+            default_value=REVERSIBLE_DRIVE_DEFAULT,
+            choices=['true', 'false'],
+            description='The drive is reversible (px4_bringup reversible_drive): the ego '
+                        "view mirrors the command's steering while reversing, as "
+                        'RoverManual does. Give the same value as to px4_bringup.'),
         OpaqueFunction(function=_build_container),
     ])

@@ -1,4 +1,5 @@
 #include "rover_monitor/ego_probe.hpp"
+#include "rover_monitor/ego_command.hpp"
 #include "rover_monitor/ego_costmap.hpp"
 #include "rover_monitor/ego_geometry.hpp"
 
@@ -58,6 +59,16 @@ EgoProbe::EgoProbe(const rclcpp::NodeOptions & options)
   const auto description_topic =
     this->declare_parameter("ego.robot_description_topic", std::string("/robot_description"));
   cmd_timeout_s_ = this->declare_parameter("ego.cmd_timeout_s", 1.0);
+  // What the drive does with the command's angular.z (ego_command.hpp).
+  cmd_steering_.angular_is_steering =
+    this->declare_parameter("ego.cmd_angular_is_steering", false);
+  cmd_steering_.steering_per_command =
+    this->declare_parameter("ego.cmd_steering_per_command", 0.36);
+  cmd_steering_.max_steering_command =
+    this->declare_parameter("ego.cmd_max_steering_command", 1.0);
+  cmd_steering_.mirror_when_reversing =
+    this->declare_parameter("ego.cmd_mirror_when_reversing", true);
+  cmd_wheel_base_m_ = this->declare_parameter("ego.cmd_wheel_base_m", 0.174);
   odom_timeout_s_ = this->declare_parameter("ego.odom_timeout_s", 0.5);
   global_plan_max_age_s_ = this->declare_parameter("ego.global_plan_max_age_s", 5.0);
   local_plan_max_age_s_ = this->declare_parameter("ego.local_plan_max_age_s", 1.0);
@@ -165,6 +176,16 @@ EgoProbe::EgoProbe(const rclcpp::NodeOptions & options)
     "outline from %s", safe_rate, safe_rate / idle_every_, base_frame_.c_str(),
     cmd_topic_.c_str(), odom_topic_.c_str(), global_plan_topic.c_str(),
     local_plan_topic.c_str(), description_topic.c_str());
+  if (cmd_steering_.angular_is_steering) {
+    RCLCPP_INFO(this->get_logger(),
+      "EgoProbe command: angular.z is a steering command, sent as the drive's yaw rate "
+      "(%.3f rad per unit, full lock at %.2f, %s while reversing; wheelbase from the URDF, "
+      "%.3f m until it arrives)", cmd_steering_.steering_per_command,
+      cmd_steering_.max_steering_command,
+      cmd_steering_.mirror_when_reversing ? "mirrored" : "not mirrored", cmd_wheel_base_m_);
+  } else {
+    RCLCPP_INFO(this->get_logger(), "EgoProbe command: angular.z is a yaw rate, sent as it is");
+  }
   if (costmap_pub_) {
     RCLCPP_INFO(this->get_logger(),
       "EgoProbe costmap: %s (+ %s) every %.1f s while active%s, cells merged %ux%u",
@@ -543,7 +564,12 @@ void EgoProbe::on_timer()
 
   state.cmd_valid = cmd_valid;
   state.cmd_vx = static_cast<float>(cmd_vx_);
-  state.cmd_wz = static_cast<float>(cmd_wz_);
+  // The URDF's wheelbase is the one the page steers with (kinematicSteer), so
+  // the page gets the drive's wheel angle back exactly.
+  const double wheel_base_m = (geometry_.valid && geometry_.wheelbase_m > 0.0f) ?
+    static_cast<double>(geometry_.wheelbase_m) : cmd_wheel_base_m_;
+  state.cmd_wz = static_cast<float>(
+    ego::commandYawRate(cmd_vx_, cmd_wz_, wheel_base_m, cmd_steering_));
   state.cmd_age_ms = cmd_age;
   state.cmd_topic = cmd_topic_;
 

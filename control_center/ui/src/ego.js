@@ -5,7 +5,9 @@
 // (ui/test/ego.test.js).
 //
 // rover_monitor's ego_probe sends the state (cc/ego.py describes the JSON):
-// the last command on /cmd_vel, the measured velocity from the odometry,
+// the last command on /cmd_vel (its turn rate as the drive executes it: on
+// the rover angular.z is a steering command and ego_probe sends the yaw rate
+// the drive makes of it), the measured velocity from the odometry,
 // Nav2's global plan and MPPI's local trajectory, all already transformed
 // into base_link on the rover, and the rover's outline from its URDF.
 // base_link sits on the rear axle: x forward, y to the left, angles counter-
@@ -59,9 +61,10 @@ const deg = (rad) => (rad * 180) / Math.PI;
 
 // The front wheels' angle that turns an Ackermann rover with base_link on the
 // rear axle at `wz` while it drives at `vx`: tan(steer) = wheelbase * wz / vx.
-// Turning while standing (Nav2's spin) asks for more than the wheels can do:
-// full lock to that side, which is also what PX4 RoverManual does with it.
-// null without a wheelbase (no URDF).
+// Turning while standing (a yaw rate without speed, Nav2's spin) asks for more
+// than the wheels can do: full lock to that side. The rover's command never
+// does that: ego_probe sends no turn rate while the command stands, so its
+// wheels show straight then. null without a wheelbase (no URDF).
 export function kinematicSteer(vx, wz, wheelbaseM, maxSteerRad) {
   if (!isNum(vx) || !isNum(wz) || !isNum(wheelbaseM) || wheelbaseM <= 0) return null;
   const limit = isNum(maxSteerRad) && maxSteerRad > 0 ? maxSteerRad : Math.PI / 2;

@@ -1065,7 +1065,8 @@ def generate_launch_description() -> LaunchDescription:
                 'monitor.launch.py'
             )
         ),
-        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        launch_arguments={'use_sim_time': use_sim_time,
+                          'reversible_drive': reversible_drive}.items(),
         condition=IfCondition(LaunchConfiguration('rover_monitor')),
     )
 

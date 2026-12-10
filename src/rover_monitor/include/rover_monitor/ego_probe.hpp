@@ -4,7 +4,9 @@
 //
 // Collects what the rover is told to do and what it does, and where Nav2
 // wants it to go, all in base_link (x forward, y left):
-//   - commanded velocity: the last /cmd_vel (TwistStamped), which PX4 executes
+//   - commanded velocity: the last /cmd_vel (TwistStamped), which PX4 executes;
+//     with ego.cmd_angular_is_steering its angular.z is a steering command and
+//     the probe sends the yaw rate the drive makes of it (ego_command.hpp)
 //   - measured velocity: the odometry twist in base_link (/t265/odom_base,
 //     the same odometry Nav2 uses)
 //   - the global plan (/plan, usually in "map") and the controller's chosen
@@ -48,6 +50,7 @@
 #include <rover_monitor/msg/ego_semantic_map.hpp>
 #include <rover_monitor/msg/ego_state.hpp>
 
+#include "rover_monitor/ego_command.hpp"
 #include "rover_monitor/ego_semantic_map.hpp"
 
 #include <chrono>
@@ -131,6 +134,8 @@ private:
   std::string cmd_topic_;
   std::string odom_topic_;
   double cmd_timeout_s_{1.0};
+  ego::CommandSteering cmd_steering_;
+  double cmd_wheel_base_m_{0.174};  // until the URDF arrives
   double odom_timeout_s_{0.5};
   double global_plan_max_age_s_{5.0};
   double local_plan_max_age_s_{1.0};
@@ -154,7 +159,7 @@ private:
   bool cmd_received_{false};
   Clock::time_point cmd_at_{};
   double cmd_vx_{0.0};
-  double cmd_wz_{0.0};
+  double cmd_wz_{0.0};  // angular.z as it arrived
   bool odom_received_{false};
   Clock::time_point odom_at_{};
   double odom_vx_{0.0};

@@ -163,7 +163,7 @@ install(DIRECTORY proto/
 # --- Tests ---
 # The readiness rules, the PX4 reason codes, the two text parsers, the
 # brightness sampler, the rover network files and the ego view's URDF outline,
-# path thinning, costmap layer and semantic map layer have no ROS graph
+# path thinning, costmap layer, semantic map layer and command conversion have no ROS graph
 # dependencies, so each test is built from the plain sources and runs without
 # a ROS graph.
 if(BUILD_TESTING)
@@ -180,6 +180,7 @@ if(BUILD_TESTING)
   endif()
   ament_add_gtest(test_ego_costmap test/test_ego_costmap.cpp src/ego_costmap.cpp)
   ament_add_gtest(test_nav2_reversing test/test_nav2_reversing.cpp)
+  ament_add_gtest(test_ego_command test/test_ego_command.cpp)
   if(TARGET test_ego_costmap)
     target_link_libraries(test_ego_costmap ZLIB::ZLIB)
   endif()
@@ -191,13 +192,19 @@ if(BUILD_TESTING)
   foreach(test_target
       test_readiness test_readiness_parsers test_px4_preflight test_image_brightness
       test_network_files test_ego_geometry test_ego_costmap test_nav2_reversing
-      test_ego_semantic_map)
+      test_ego_semantic_map test_ego_command)
     if(TARGET ${test_target})
       target_include_directories(${test_target} PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       )
     endif()
   endforeach()
+
+  # The ego view's command parameters against the drive's and FollowLane's
+  # files in this source tree.
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_ego_command_params test/test_ego_command_params.py
+    TIMEOUT 60)
 
   if(TARGET test_readiness_parsers)
     # Scratch directory for the supervisor state files the test writes.
