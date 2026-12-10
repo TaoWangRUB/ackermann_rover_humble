@@ -296,3 +296,60 @@ TEST(ClosedLoop, ReversingIsRefused)
   EXPECT_EQ(r.status, StepStatus::kNeedsReversing);
   EXPECT_DOUBLE_EQ(r.v, 0.0);
 }
+
+// A lane goal inside a curve: the lane trees cut the route path where the goal projects onto it
+// (ackermann_nav2_bringup EndPathAtGoal), so the path ends on a chord between two route nodes,
+// with the chord's heading. The reference line then bends from the arc at the last node onto
+// the chord within the last few centimetres (curvature up to about 4 1/m there at radius 0.70 m),
+// but the commands stay within the curvature limit and the rover stops at the cut. The goal
+// checker compares the rover's heading with the chord's: up to about 12 deg apart (inside the
+// lane goal checker's 0.35 rad). Bounds: the stop spread of this controller (about 3 cm short
+// also where a straight is cut), not tuned to the cut.
+TEST(ClosedLoop, StopsWhereAPathCutInsideACurveEnds)
+{
+  const auto conn = hall::route({"J2/side_right"});   // right turn, radius 0.70 m
+  const auto & c0 = conn.front().segments.front();
+  Scenario sc;
+  sc.route.push_back(hall::straight(c0.x - 2.0 * std::cos(c0.yaw), c0.y - 2.0 * std::sin(c0.yaw),
+    c0.yaw, 2.0));
+  sc.route.insert(sc.route.end(), conn.begin(), conn.end());
+  const auto end = hall::pieceAt(conn.back(), conn.back().length());
+  sc.route.push_back(hall::straight(end.x, end.y, end.theta, 2.0));
+  const auto full = hall::routePath(sc.route);
+
+  // Cut 1 cm after a node, mid-chord, near the next node and late in the arc.
+  for (const double s_cut : {2.23, 2.33, 2.45, 2.55, 2.75, 3.05}) {
+    sc.path.clear();
+    double s = 0.0;
+    sc.path.push_back(full.front());
+    for (std::size_t i = 1; i < full.size(); ++i) {
+      const double l = std::hypot(full[i].x - full[i - 1].x, full[i].y - full[i - 1].y);
+      if (s + l >= s_cut) {
+        const double t = (s_cut - s) / l;
+        sc.path.push_back({full[i - 1].x + t * (full[i].x - full[i - 1].x),
+            full[i - 1].y + t * (full[i].y - full[i - 1].y)});
+        break;
+      }
+      s += l;
+      sc.path.push_back(full[i]);
+    }
+    Pose2 p;
+    const Result r = run(sc, defaults(), &p);
+    const Point2 a = sc.path[sc.path.size() - 2];
+    const Point2 b = sc.path.back();
+    const double th = std::atan2(b.y - a.y, b.x - a.x);
+    const double along = std::cos(th) * (p.x - b.x) + std::sin(th) * (p.y - b.y);
+    const double across = -std::sin(th) * (p.x - b.x) + std::cos(th) * (p.y - b.y);
+    const double dyaw = normalizeAngle(p.yaw - th);
+    std::printf("[cut] at s %.2f m: stop %+.1f cm along, %+.1f cm across the chord, heading %+.1f "
+      "deg from it, |k| commanded max %.2f\n", s_cut, 100 * along, 100 * across,
+      dyaw * 180.0 / M_PI, r.max_cmd_curvature);
+    SCOPED_TRACE(s_cut);
+    EXPECT_TRUE(r.finished);
+    EXPECT_LE(std::fabs(along), 0.035);
+    EXPECT_LE(std::fabs(across), 0.02);
+    EXPECT_LT(std::fabs(dyaw), 0.35);
+    EXPECT_EQ(r.cmd_over_curvature, 0);
+    EXPECT_EQ(r.cmd_negative, 0);
+  }
+}

@@ -1,6 +1,6 @@
-# Lane controller overlay (nav2_bringup.launch.py lane_controller:=frenet, only with a course
-# that has lanes). Loaded for the controller_server after nav2_params.yaml; with
-# lane_controller:=mppi (default) this file is not used at all.
+# Lane controller overlay (nav2_bringup.launch.py lane_controller:=frenet, the default, only
+# with a course that has lanes). Loaded for the controller_server after nav2_params.yaml; with
+# lane_controller:=mppi or without a route graph this file is not used at all.
 #
 # FollowLane (frenet_pursuit_controller: Frenet planner + pure pursuit) drives the lane trees;
 # FollowPath (MPPI) stays loaded for the free-space trees. With two goal checkers every

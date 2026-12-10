@@ -39,11 +39,12 @@
 #                       YAW_DEG_PER_M more per metre driven, for TF, Nav2,
 #                       RTAB-Map and PX4 alike (robot_bringup sim_odom_drift).
 #                       Default off (exact odometry).
-#   --lane-controller mppi|frenet
+#   --lane-controller frenet|mppi
 #                       controller of the lane goals (robot_bringup
-#                       lane_controller): mppi (default, as before) or frenet
-#                       (FollowLane: Frenet planner + pure pursuit, with a
-#                       tight goal checker). Free-space goals keep MPPI.
+#                       lane_controller): frenet (default; FollowLane: Frenet
+#                       planner + pure pursuit, with a tight goal checker) or
+#                       mppi (MPPI as for free space). Free-space goals keep
+#                       MPPI. Ignored with --course none (no lanes).
 #   --course-start markers|place:NAME|pose:X,Y,YAW_DEG|remembered|auto
 #                       where the first course position comes from
 #                       (robot_bringup course_start, default markers): a
@@ -113,7 +114,7 @@ START_PLACE=""
 LANE_MARKINGS="true"
 SURVEY_ERROR=""
 ODOM_DRIFT=""
-LANE_CONTROLLER="mppi"
+LANE_CONTROLLER="frenet"
 MARKERS_FIRST_ONLY="false"
 COURSE_START=""
 COURSE_MARKERS="on"
@@ -394,7 +395,13 @@ else
     echo "  Sim odometry:  Gazebo world pose; PX4 gets it through the VO bridge only"
 fi
 [[ -z "${ODOM_DRIFT}" ]] || echo "  TEST SETTING:  sim odometry drifts (scale, deg per metre) ${ODOM_DRIFT}"
-[[ "${LANE_CONTROLLER}" == "mppi" ]] || echo "  Lane goals:    ${LANE_CONTROLLER} controller (FollowLane); free space MPPI"
+if [[ -z "${COURSE_ARGS}" ]]; then
+    echo "  Goals:         MPPI (no course, no lanes)"
+elif [[ "${LANE_CONTROLLER}" == "frenet" ]]; then
+    echo "  Lane goals:    frenet controller (FollowLane); free space MPPI"
+else
+    echo "  Lane goals:    MPPI (FollowPath), as free space"
+fi
 echo "  RTAB-Map DB:   container:${CT_DIR}/rtabmap.db (new each start)"
 echo "  tmux session:  ${NAME}    logs: ${STATE_DIR}"
 echo ""
@@ -452,7 +459,7 @@ SIM_CMD+=" nav2:=true nav2_controller:=mppi reversible_drive:=true rviz:=false"
 # boot. PX4 gets it only through the VO bridge (the rover model keeps
 # Gazebo's own odometry away from PX4's gz_bridge), as on the rover.
 SIM_CMD+=" ${COURSE_ARGS}"
-[[ "${LANE_CONTROLLER}" == "mppi" ]] || SIM_CMD+=" lane_controller:=${LANE_CONTROLLER}"
+SIM_CMD+=" lane_controller:=${LANE_CONTROLLER}"
 [[ -z "${ODOM_DRIFT}" ]] || SIM_CMD+=" sim_odom_drift:=${ODOM_DRIFT}"
 SIM_CMD+=" 'gazebo_args:=${GAZEBO_ARGS}'"
 new_window sim --ct "${SIM_CMD}"

@@ -1,0 +1,144 @@
+"""Lane-goal settings of nav2_bringup.launch.py and the lane trees they run.
+
+No ROS graph: the launch file is imported as a module, its helpers are called on the
+package's own files and on small parameter files written here.
+"""
+
+import importlib.util
+import os
+import shutil
+import xml.etree.ElementTree as ET
+
+import pytest
+import yaml
+
+PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TREE_DIR = os.path.join(PKG_DIR, 'behavior_trees')
+LANE_TREES = [os.path.join(TREE_DIR, f'navigate_to_pose_on_lanes_{d}.xml')
+              for d in ('forward_only', 'reversible')]
+
+
+def _load_launch_module():
+    path = os.path.join(PKG_DIR, 'launch', 'nav2_bringup.launch.py')
+    spec = importlib.util.spec_from_file_location('nav2_bringup_launch', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+launch_module = _load_launch_module()
+
+
+def _write_yaml(tmp_path, data):
+    path = tmp_path / 'params.yaml'
+    path.write_text(yaml.safe_dump(data))
+    return str(path)
+
+
+def test_lane_controller_defaults_to_frenet():
+    arg = next(a for a in launch_module.ARGUMENTS if a.name == 'lane_controller')
+    assert arg.default_value[0].text == 'frenet'
+    assert sorted(arg.choices) == ['frenet', 'mppi']
+
+
+def test_lane_params_extend_the_package_parameter_file():
+    params = launch_module.lane_bt_navigator_params(
+        os.path.join(PKG_DIR, 'config', 'nav2_params.yaml'))
+    assert params == {
+        'plugin_lib_names': ['ackermann_lane_goal_bt_nodes'],
+        'error_code_names': ['compute_path_error_code', 'follow_path_error_code',
+                             'course_position_error_code'],
+        'navigate_to_pose.plugin': 'ackermann_nav2_bringup::NavigateToPoseWithErrorMsg',
+    }
+
+
+def test_lane_params_keep_what_the_file_sets(tmp_path):
+    path = _write_yaml(tmp_path, {'rover': {'bt_navigator': {'ros__parameters': {
+        'plugin_lib_names': ['my_bt_nodes'],
+        'error_code_names': ['follow_path_error_code', 'course_position_error_code'],
+    }}}})
+    params = launch_module.lane_bt_navigator_params(path)
+    assert params['plugin_lib_names'] == ['my_bt_nodes', 'ackermann_lane_goal_bt_nodes']
+    assert params['error_code_names'] == ['follow_path_error_code',
+                                          'course_position_error_code']
+
+
+def test_lane_params_without_error_code_names_use_nav2s_default(tmp_path):
+    path = _write_yaml(tmp_path, {'bt_navigator': {'ros__parameters': {'global_frame': 'map'}}})
+    params = launch_module.lane_bt_navigator_params(path)
+    assert params['error_code_names'] == ['compute_path_error_code', 'follow_path_error_code',
+                                          'course_position_error_code']
+
+
+def _lane_tree_parts(path):
+    root = ET.parse(path).getroot()
+    tree = root.find('BehaviorTree')
+    (top,) = list(tree)
+    return root, top
+
+
+@pytest.mark.parametrize('path', LANE_TREES, ids=os.path.basename)
+def test_lane_tree_is_guarded_and_follows_the_path_ending_at_the_goal(path):
+    root, top = _lane_tree_parts(path)
+    # The guard is ticked first on every tick and halts the rest when it fails.
+    assert top.tag == 'ReactiveSequence'
+    guard, rest = list(top)
+    assert guard.tag == 'CoursePositionConfirmed'
+    assert guard.get('error_code_id') == '{course_position_error_code}'
+    assert guard.get('error_msg') == '{course_position_error_msg}'
+    assert guard.get('status_topic') == '/course_localizer/status'
+    assert rest.tag == 'RecoveryNode'
+    # Everything that drives or recovers sits below the guard.
+    assert not [n for n in root.iter('CoursePositionConfirmed') if n is not guard]
+    for tag in ('ComputeRoute', 'EndPathAtGoal', 'FollowPath', 'ClearEntireCostmap', 'Wait'):
+        assert list(rest.iter(tag)), tag
+    # The route goes through EndPathAtGoal to FollowPath.
+    (route,) = list(rest.iter('ComputeRoute'))
+    (end,) = list(rest.iter('EndPathAtGoal'))
+    (follow,) = list(rest.iter('FollowPath'))
+    assert end.get('input_path') == route.get('path') == '{route_path}'
+    assert end.get('output_path') == follow.get('path') == '{path}'
+    assert end.get('goal') == route.get('goal') == '{goal}'
+    assert end.get('topic_name') == 'lane_plan'
+    # Both are refreshed only when the goal changes.
+    (updated,) = list(rest.iter('GoalUpdatedController'))
+    assert route in list(updated.iter()) and end in list(updated.iter())
+
+
+def _shape(element):
+    """Tag, attributes and children, without text and layout."""
+    return (element.tag, dict(element.attrib), [_shape(c) for c in element])
+
+
+def test_lane_trees_differ_only_by_backup():
+    forward = ET.parse(LANE_TREES[0]).getroot().find('BehaviorTree')
+    reversible = ET.parse(LANE_TREES[1]).getroot().find('BehaviorTree')
+    backups = list(reversible.iter('BackUp'))
+    assert len(backups) == 1
+    for parent in reversible.iter():
+        if backups[0] in list(parent):
+            parent.remove(backups[0])
+            break
+    assert _shape(reversible) == _shape(forward)
+
+
+@pytest.mark.parametrize('path', LANE_TREES, ids=os.path.basename)
+def test_frenet_copies_keep_the_guard_and_the_path_end(path):
+    through = os.path.join(TREE_DIR, 'navigate_through_poses_forward_only.xml')
+    lane_copy, (through_copy,) = launch_module._trees_for_follow_lane(path, [through])
+    try:
+        _, top = _lane_tree_parts(lane_copy)
+        assert top.tag == 'ReactiveSequence'
+        assert list(top)[0].tag == 'CoursePositionConfirmed'
+        (end,) = list(top.iter('EndPathAtGoal'))
+        (follow,) = list(top.iter('FollowPath'))
+        (selector,) = list(top.iter('ControllerSelector'))
+        assert end.get('output_path') == follow.get('path') == '{path}'
+        assert follow.get('goal_checker_id') == 'lane_goal_checker'
+        assert selector.get('default_controller') == 'FollowLane'
+        assert follow.get('controller_id') == selector.get('selected_controller')
+        through_follow = list(ET.parse(through_copy).getroot().iter('FollowPath'))
+        assert through_follow
+        assert all(n.get('goal_checker_id') == 'general_goal_checker' for n in through_follow)
+    finally:
+        shutil.rmtree(os.path.dirname(lane_copy))

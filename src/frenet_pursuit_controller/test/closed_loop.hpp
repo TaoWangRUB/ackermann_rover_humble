@@ -30,6 +30,9 @@ struct Scenario
   double step_m{0.03};
   double t_max{150.0};
   CollisionFn collides;        ///< in the path frame (here the course frame)
+  /// The path the controller gets, if not the route's own (e.g. cut where the goal is);
+  /// errors are still measured against the route's true centre.
+  std::vector<Point2> path;
 };
 
 struct SimConfig
@@ -129,7 +132,7 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
   Result res;
   const auto truth = hall::trueCentre(sc.route);
   const double route_len = truth.back().s;
-  const auto path = hall::routePath(sc.route);
+  const auto path = sc.path.empty() ? hall::routePath(sc.route) : sc.path;
 
   FrenetPursuitParams cp = cfg.controller;
   cp.control_period_s = 1.0 / cfg.control_rate_hz;

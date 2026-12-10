@@ -1,0 +1,10 @@
+<class_libraries>
+  <library path="ackermann_navigate_to_pose_navigator">
+    <class
+      type="ackermann_nav2_bringup::NavigateToPoseWithErrorMsg"
+      base_class_type="nav2_core::NavigatorBase">
+      <description>Nav2's NavigateToPose navigator that also puts the error message of the
+        failing behaviour tree node into the result (lane sessions)</description>
+    </class>
+  </library>
+</class_libraries>

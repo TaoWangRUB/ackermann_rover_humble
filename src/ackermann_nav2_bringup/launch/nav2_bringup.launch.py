@@ -139,13 +139,14 @@ ARGUMENTS = [
     ),
     DeclareLaunchArgument(
         'lane_controller',
-        default_value='mppi',
+        default_value='frenet',
         choices=['mppi', 'frenet'],
         description=(
-            'Controller of the lane trees (only with route_graph). mppi = as before: the lane '
-            'trees use FollowPath (the controller argument). frenet = FollowLane '
-            '(frenet_pursuit_controller, config/nav2_params_follow_lane.yaml) with its own tight '
-            'goal checker; the free-space trees keep FollowPath'
+            'Controller of the lane trees (only with route_graph; without one it changes '
+            'nothing). frenet (default) = FollowLane (frenet_pursuit_controller, '
+            'config/nav2_params_follow_lane.yaml) with its own tight goal checker; the '
+            'free-space trees keep FollowPath. mppi = the lane trees use FollowPath (the '
+            'controller argument) like the free-space trees'
         ),
     ),
     DeclareLaunchArgument(
@@ -157,6 +158,54 @@ ARGUMENTS = [
         ),
     ),
 ]
+
+
+# Lane goals (route_graph set): the BT node library of the lane trees, the NavigateToPose
+# navigator that puts the reason of a failed goal into the result's error_msg, and the
+# blackboard error code of the course position guard (CoursePositionConfirmed).
+LANE_GOAL_BT_PLUGIN_LIB = 'ackermann_lane_goal_bt_nodes'
+LANE_GOAL_NAVIGATOR = 'ackermann_nav2_bringup::NavigateToPoseWithErrorMsg'
+COURSE_POSITION_ERROR_CODE = 'course_position_error_code'
+# Nav2's own default when the parameter file names none.
+NAV2_DEFAULT_ERROR_CODE_NAMES = ['compute_path_error_code', 'follow_path_error_code']
+
+
+def lane_bt_navigator_params(params_file):
+    """bt_navigator parameters added for lane goals, on top of the parameter file.
+
+    plugin_lib_names gets the lane tree nodes, error_code_names the course position guard's
+    code (the lowest non-zero code of these names becomes the result's error_code), and
+    navigate_to_pose the navigator that also fills error_msg. Lists the file already sets are
+    kept and extended, not replaced.
+    """
+    import yaml
+
+    with open(params_file, 'r') as f:
+        data = yaml.safe_load(f) or {}
+
+    def find_bt_navigator(d):
+        if not isinstance(d, dict):
+            return {}
+        if isinstance(d.get('bt_navigator'), dict):
+            return d['bt_navigator'].get('ros__parameters') or {}
+        for v in d.values():   # under a namespace key
+            found = find_bt_navigator(v)
+            if found:
+                return found
+        return {}
+
+    current = find_bt_navigator(data)
+    plugins = list(current.get('plugin_lib_names') or [])
+    codes = list(current.get('error_code_names') or NAV2_DEFAULT_ERROR_CODE_NAMES)
+    if LANE_GOAL_BT_PLUGIN_LIB not in plugins:
+        plugins.append(LANE_GOAL_BT_PLUGIN_LIB)
+    if COURSE_POSITION_ERROR_CODE not in codes:
+        codes.append(COURSE_POSITION_ERROR_CODE)
+    return {
+        'plugin_lib_names': plugins,
+        'error_code_names': codes,
+        'navigate_to_pose.plugin': LANE_GOAL_NAVIGATOR,
+    }
 
 
 def _trees_for_follow_lane(nav_to_pose_xml, other_xmls):
@@ -242,14 +291,15 @@ def launch_setup(context, *args, **kwargs):
         LaunchConfiguration('navigate_through_poses_bt').perform(context)
         or os.path.join(bt_dir, f'navigate_through_poses_{drive}.xml')
     )
-    # Lane controller: FollowLane for the lane tree, only with lanes. mppi (default) changes
-    # nothing: same trees, same parameters.
+    # Lane controller: FollowLane (frenet, default) for the lane tree, only with lanes. mppi
+    # keeps FollowPath in the lane trees too.
     lane_controller = LaunchConfiguration('lane_controller').perform(context)
     follow_lane = lane_controller == 'frenet' and on_lanes
     follow_lane_info = []
     if lane_controller == 'frenet' and not on_lanes:
         follow_lane_info.append(LogInfo(
-            msg='lane_controller:=frenet ignored: no route_graph (no lanes), FollowPath drives'))
+            msg=f'lane_controller:=frenet only drives lane goals; no route_graph (no lanes), '
+                f'so every goal drives with FollowPath (controller:={controller_type})'))
     if follow_lane:
         if LaunchConfiguration('bt_xml').perform(context):
             raise RuntimeError('lane_controller:=frenet needs the package\'s lane tree; '
@@ -365,8 +415,12 @@ def launch_setup(context, *args, **kwargs):
         'RCUTILS_LOGGING_BUFFERED_STREAM', '1'
     )
 
-    # Drive along the lanes: the route server and the relay that keeps its
-    # route visible to the Control Center (scripts/route_plan_relay.py).
+    # Lane goals: the lane trees' BT nodes (course position guard, path ending at the goal)
+    # and the navigator that reports why a goal failed.
+    lane_navigator_params = lane_bt_navigator_params(params_file) if on_lanes else {}
+
+    # Drive along the lanes: the route server and the relay that keeps the
+    # followed path visible to the Control Center (scripts/route_plan_relay.py).
     route_nodes = []
     if on_lanes:
         route_nodes = [
@@ -380,7 +434,9 @@ def launch_setup(context, *args, **kwargs):
                 parameters=[configured_params, {'graph_filepath': route_graph}],
                 arguments=['--ros-args', '--log-level', log_level],
                 # The route server publishes its path once per request on 'plan'
-                # like the planner server; the relay republishes it there.
+                # like the planner server; kept off /plan, because the lane trees
+                # follow that path cut or extended at the goal (EndPathAtGoal),
+                # published on lane_plan, which the relay republishes on /plan.
                 remappings=remappings + [('plan', 'route_plan')],
             ),
             Node(
@@ -388,7 +444,7 @@ def launch_setup(context, *args, **kwargs):
                 executable='route_plan_relay.py',
                 name='route_plan_relay',
                 output='screen',
-                parameters=[{'use_sim_time': use_sim_time}],
+                parameters=[{'use_sim_time': use_sim_time, 'in_topic': 'lane_plan'}],
             ),
         ]
 
@@ -439,7 +495,7 @@ def launch_setup(context, *args, **kwargs):
                 parameters=[configured_params, {
                     'default_nav_to_pose_bt_xml': bt_xml,
                     'default_nav_through_poses_bt_xml': navigate_through_poses_bt,
-                }],
+                }, lane_navigator_params],
                 arguments=['--ros-args', '--log-level', log_level],
                 remappings=remappings,
             ),

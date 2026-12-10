@@ -7,6 +7,19 @@
   Selected with route_graph set and reversible_drive:=false: a forward-only ESC cannot back up,
   so the recoveries are clearing the costmaps and waiting.
 
+  No lane goal without a confirmed course position: CoursePositionConfirmed
+  (this package's ackermann_lane_goal_bt_nodes, loaded through bt_navigator's
+  plugin_lib_names by nav2_bringup.launch.py) guards the whole tree in a
+  ReactiveSequence, so it is checked on every tick. A goal sent while the
+  position on the course (/course_localizer/status) is not confirmed fails at
+  once, before any route, motion or recovery; a drive whose position stops
+  being confirmed is halted (the controller and any running recovery are
+  cancelled) and the goal fails. No retry: the guard is outside the
+  RecoveryNode. The NavigateToPose result then carries error code 91
+  (position unconfirmed), 92 (unknown) or 93 (no status, or none for more
+  than max_age_s) and the reason as error_msg (course_position_error_code /
+  _msg; error codes below 100 belong to no Nav2 action).
+
   A failed FollowPath is not retried on the same path (unlike in the free-space
   trees): the controller aborted with "Resulting plan has 0 poses in it" when it
   was retried on a route the rover had left (sim, 2026-12-09). The failure goes
@@ -23,8 +36,14 @@
   after the recovery). The graph is in the course frame, so the path is in
   that frame; the controller transforms it each cycle.
 
-  The route ends at the node nearest to the goal pose, not at the pose itself:
-  a goal off the lanes ends the drive on the lane next to it.
+  The route ends at the graph node nearest the goal; EndPathAtGoal (same
+  library, run with every new route) makes the path end at the goal's
+  projection on the lane: cut on the route's last 0.6 m, or extended straight
+  by at most 0.3 m. So the stop no longer depends on which node was nearest
+  (goal_cross lies midway between two nodes 0.24 m apart). A goal off the lanes
+  (more than 0.5 m from the route's tail) keeps the route's end: the drive ends
+  on the lane next to it. The path it outputs is the one FollowPath drives, and
+  it is published on lane_plan (route_plan_relay shows it as /plan).
   Error codes of ComputeRoute (nav2_msgs/action/ComputeRoute): 400 unknown,
   401 TF error (course frame not yet known), 403 no node found, 404 timed
   out. Those are retried after the recovery; 402 no graph, 405 no route,
@@ -34,30 +53,36 @@
 -->
 <root BTCPP_format="4" main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <RecoveryNode number_of_retries="6" name="NavigateRecovery">
-      <PipelineSequence name="NavigateOnLanes">
-        <ControllerSelector selected_controller="{selected_controller}" default_controller="FollowPath" topic_name="controller_selector"/>
-        <GoalUpdatedController>
-          <ComputeRoute use_poses="true" goal="{goal}" path="{path}" route="{route}" error_code_id="{compute_path_error_code}"/>
-        </GoalUpdatedController>
-        <FollowPath path="{path}" controller_id="{selected_controller}" error_code_id="{follow_path_error_code}"/>
-      </PipelineSequence>
-      <Sequence>
-        <Fallback>
-          <WouldAControllerRecoveryHelp error_code="{follow_path_error_code}"/>
-          <AreErrorCodesPresent error_code="{compute_path_error_code}" error_codes_to_check="400;401;403;404"/>
-        </Fallback>
-        <ReactiveFallback name="RecoveryFallback">
-          <GoalUpdated/>
-          <RoundRobin name="RecoveryActions">
-            <Sequence name="ClearingActions">
-              <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
-              <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
+    <ReactiveSequence name="LaneGoalNeedsConfirmedCoursePosition">
+      <CoursePositionConfirmed status_topic="/course_localizer/status" max_age_s="3.0" error_code_id="{course_position_error_code}" error_msg="{course_position_error_msg}"/>
+      <RecoveryNode number_of_retries="6" name="NavigateRecovery">
+        <PipelineSequence name="NavigateOnLanes">
+          <ControllerSelector selected_controller="{selected_controller}" default_controller="FollowPath" topic_name="controller_selector"/>
+          <GoalUpdatedController>
+            <Sequence name="RouteEndingAtTheGoal">
+              <ComputeRoute use_poses="true" goal="{goal}" path="{route_path}" route="{route}" error_code_id="{compute_path_error_code}"/>
+              <EndPathAtGoal input_path="{route_path}" goal="{goal}" output_path="{path}" tail_m="0.6" max_extension_m="0.3" max_goal_offset_m="0.5" topic_name="lane_plan"/>
             </Sequence>
-            <Wait wait_duration="5.0"/>
-          </RoundRobin>
-        </ReactiveFallback>
-      </Sequence>
-    </RecoveryNode>
+          </GoalUpdatedController>
+          <FollowPath path="{path}" controller_id="{selected_controller}" error_code_id="{follow_path_error_code}"/>
+        </PipelineSequence>
+        <Sequence>
+          <Fallback>
+            <WouldAControllerRecoveryHelp error_code="{follow_path_error_code}"/>
+            <AreErrorCodesPresent error_code="{compute_path_error_code}" error_codes_to_check="400;401;403;404"/>
+          </Fallback>
+          <ReactiveFallback name="RecoveryFallback">
+            <GoalUpdated/>
+            <RoundRobin name="RecoveryActions">
+              <Sequence name="ClearingActions">
+                <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
+                <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
+              </Sequence>
+              <Wait wait_duration="5.0"/>
+            </RoundRobin>
+          </ReactiveFallback>
+        </Sequence>
+      </RecoveryNode>
+    </ReactiveSequence>
   </BehaviorTree>
 </root>

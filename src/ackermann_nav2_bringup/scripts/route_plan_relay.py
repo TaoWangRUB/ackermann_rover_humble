@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Keep the lane route visible as the global plan while a goal is active.
+"""Keep the followed lane path visible as the global plan while a goal is active.
 
-The route server publishes the dense path of a route once, when it computes
-it (once per goal in the on-lanes trees), on route_plan. Consumers of /plan
+The on-lanes trees publish the path FollowPath follows once per route (once per
+goal): the route server's dense path, cut or extended so that it ends at the
+goal (the EndPathAtGoal node), on lane_plan. Consumers of /plan
 (the Control Center's ego view through rover_monitor, RViz) treat a plan that
 is a few seconds old as gone, because the free-space planner replans every
 second. This node republishes the latest route on /plan once a second as long
@@ -22,7 +23,7 @@ ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.ST
 class RoutePlanRelay(Node):
     def __init__(self):
         super().__init__('route_plan_relay')
-        self.declare_parameter('in_topic', 'route_plan')
+        self.declare_parameter('in_topic', 'lane_plan')
         self.declare_parameter('out_topic', 'plan')
         self.declare_parameter('status_topic', 'navigate_to_pose/_action/status')
         self.declare_parameter('rate_hz', 1.0)

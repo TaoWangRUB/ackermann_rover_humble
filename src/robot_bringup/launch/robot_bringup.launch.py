@@ -156,10 +156,11 @@ ARGUMENTS = [
     ),
     DeclareLaunchArgument(
         'lane_controller',
-        default_value='mppi',
+        default_value='frenet',
         choices=['mppi', 'frenet'],
-        description='Controller of the lane trees with a course that has lanes: mppi (as '
-                    'nav2_controller) or frenet (FollowLane, Frenet planner + pure pursuit).'
+        description='Controller of the lane trees with a course that has lanes (no effect '
+                    'without one): frenet (default; FollowLane, Frenet planner + pure pursuit) '
+                    'or mppi (as nav2_controller).'
     ),
     DeclareLaunchArgument(
         'nav2_params_file',
