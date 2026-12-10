@@ -36,8 +36,10 @@ target_include_directories(${PROJECT_NAME}_semantic PUBLIC
   $<INSTALL_INTERFACE:include>)
 ament_target_dependencies(${PROJECT_NAME}_semantic visualization_msgs)
 
-# Filter on course -> map for marker fits and lane poses (no ROS, unit tested).
-add_library(${PROJECT_NAME}_filter STATIC src/course_map_filter.cpp)
+# Filter on course -> map for marker fits and lane poses, the position state
+# machine around it and the remembered pose file (no ROS, unit tested).
+add_library(${PROJECT_NAME}_filter STATIC src/course_map_filter.cpp src/course_position_tracker.cpp
+  src/course_pose_file.cpp)
 set_target_properties(${PROJECT_NAME}_filter PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(${PROJECT_NAME}_filter PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -45,7 +47,7 @@ target_include_directories(${PROJECT_NAME}_filter PUBLIC
 
 # Lane markings: detection in the image, floor points, matching against the
 # map's painted lines (message structs only, no ROS graph; unit tested).
-add_library(${PROJECT_NAME}_lane STATIC src/lane_marking.cpp)
+add_library(${PROJECT_NAME}_lane STATIC src/lane_marking.cpp src/lane_acquire.cpp)
 set_target_properties(${PROJECT_NAME}_lane PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(${PROJECT_NAME}_lane PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -135,6 +137,35 @@ if(BUILD_TESTING)
     target_compile_definitions(test_course_localizer_lane PRIVATE
       COURSE_MAP_COMPONENTS_LIB="$<TARGET_FILE:${PROJECT_NAME}_components>")
   endif()
+
+  # The position state machine and the remembered pose file.
+  ament_add_gtest(test_course_position_tracker test/test_course_position_tracker.cpp)
+  if(TARGET test_course_position_tracker)
+    target_link_libraries(test_course_position_tracker ${PROJECT_NAME}_filter)
+  endif()
+  # The search as wide as the uncertainty, on small made-up maps.
+  ament_add_gtest(test_lane_acquire test/test_lane_acquire.cpp TIMEOUT 120)
+  if(TARGET test_lane_acquire)
+    target_link_libraries(test_lane_acquire ${PROJECT_NAME}_lane)
+    target_compile_definitions(test_lane_acquire PRIVATE COURSE_MAP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  endif()
+  # course_localizer's start without markers (real node, own topics).
+  ament_add_gtest(test_course_localizer_start test/test_course_localizer_start.cpp TIMEOUT 180)
+  if(TARGET test_course_localizer_start)
+    ament_target_dependencies(test_course_localizer_start
+      rclcpp rclcpp_components class_loader std_msgs geometry_msgs visualization_msgs tf2_ros tf2_msgs)
+    target_link_libraries(test_course_localizer_start ${PROJECT_NAME}_filter)
+    add_dependencies(test_course_localizer_start ${PROJECT_NAME}_components)
+    target_compile_definitions(test_course_localizer_start PRIVATE
+      COURSE_MAP_COMPONENTS_LIB="$<TARGET_FILE:${PROJECT_NAME}_components>")
+  endif()
+  # The marker-free start study (synthetic views, D7.3 and D7.4 of the
+  # change): built with the tests, run by hand (see the file).
+  add_executable(study_lane_start test/study_lane_start.cpp)
+  target_link_libraries(study_lane_start ${PROJECT_NAME}_lane ${PROJECT_NAME}_semantic ${PROJECT_NAME}_filter)
+  target_include_directories(study_lane_start PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../realsense_camera_bringup/include)
+  target_compile_options(study_lane_start PRIVATE -O2)
 
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_course_generate test/test_course_generate.py

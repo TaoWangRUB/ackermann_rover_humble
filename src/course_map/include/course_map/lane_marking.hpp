@@ -265,6 +265,9 @@ struct MatchResult
   std::array<std::size_t, kPaintCount> matched_by_paint{};
   double rms_m{0.0};               // RMS of the inliers' residuals
   int rounds{0};
+  bool converged{false};           // the last step was below 0.1 mm and 0.0006 deg
+  double mean_chi2{0.0};           // robust chi-square per matched point at the solution
+  double cov_scale{1.0};           // factor on the inverse information in cov (red * covariance_scale)
   double dx{0.0};                  // pose - initial, course frame
   double dy{0.0};
   double dyaw{0.0};
@@ -273,6 +276,14 @@ struct MatchResult
 
 MatchResult match_to_map(
   const std::vector<FloorPoint> & points, const LineMap & map, const Pose2 & initial,
+  const MatchParams & params);
+
+// The same fit started at `start` (a seed of the search, lane_acquire) while
+// the weak prior, the correction (dx, dy, dyaw) and its limits stay relative
+// to `initial` (the position the stack has). match_to_map(p, m, a, P) is
+// match_to_map_from(p, m, a, a, P).
+MatchResult match_to_map_from(
+  const std::vector<FloorPoint> & points, const LineMap & map, const Pose2 & start, const Pose2 & initial,
   const MatchParams & params);
 
 }  // namespace lane

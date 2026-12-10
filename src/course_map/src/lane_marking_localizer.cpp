@@ -35,6 +35,35 @@
  *       wait for TF) over the last 100 frames.
  * At most max_rate_hz frames per second (by image stamp); the time per
  * frame is logged every stats_period_s.
+ *
+ * Search as wide as the uncertainty (change add-marker-free-course-start,
+ * rules in course_map/lane_acquire.hpp): course_pose_topic (default
+ * /course_localizer/pose; empty = off) gives the covariance of the position
+ * the stack has (the prior pose itself stays TF at the image stamp). No such
+ * message within course_pose_timeout_s, or sigma xy <= acquire_sigma_xy_m and
+ * sigma yaw <= acquire_sigma_yaw_deg (0.02 m, 1 deg): tracking, the single fit
+ * as before. In both, points more than fit_max_x_m (2.3 m) ahead of
+ * base_frame are left out; the fit's covariance comes from its information
+ * without the max(fit_support_min_points, fit_support_share x matched)
+ * points (3, 3 %) that carry the most of its weakest direction (along needs
+ * several points that agree, not one far point on an arc chord), and it is
+ * widened along its weakest direction where the cost profile there is wider
+ * than the fit says (a second minimum close by; lane_acquire.hpp).
+ * Otherwise acquisition: a grid over +-2.5 sigma (at most acquire_max_xy_m,
+ * acquire_max_yaw_deg), the best maxima refined, a pose only when the
+ * solution is unique (stricter: acquire_min_matched_fraction,
+ * acquire_min_points). The status then also has, before detail:
+ * mode=tracking|acquisition;candidates=..;refined=..;best_fraction=..;
+ * second_fraction=..;acquire=ok|ambiguous|no_fit (empty while tracking).
+ *
+ * Diagnosis: frame_dump_file (default empty = off) appends every processed
+ * frame to that file (text, for the offline replay of real frames in
+ * test/study_lane_start.cpp, mode real): a line
+ *   F frame stamp_s now_s prior_x prior_y prior_yaw u_known u_along u_across
+ *     u_yaw u_age_s n_points valid acquisition acquire pose_x pose_y pose_yaw
+ *     cov[9] matched inliers rms_m ms
+ * then n_points lines "p x y paint pixels cxx cxy cyy occluded" (all
+ * detected points in base_frame; occluded 1 = not given to the matcher).
  */
 
 #include <algorithm>
@@ -60,6 +89,7 @@
 #include <tf2_ros/transform_listener.h>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include "course_map/lane_acquire.hpp"
 #include "course_map/lane_marking.hpp"
 
 namespace course_map
@@ -136,6 +166,7 @@ public:
     // launch sets it), 0 for a calibrated camera.
     pixel_offset_ = declare_parameter<double>("pixel_offset_px", 0.0);
     occluder_margin_m_ = declare_parameter<double>("occluder_margin_m", 0.05);
+    const auto dump_path = declare_parameter<std::string>("frame_dump_file", "");
 
     auto & m = match_params_;
     m.gate_m = declare_parameter<double>("gate_m", 0.12);
@@ -162,6 +193,25 @@ public:
     }
     paints_.max_rgb_distance = declare_parameter<double>("paint_max_rgb_distance", 60.0);
 
+    // Search as wide as the uncertainty (lane_acquire.hpp).
+    const auto course_pose_topic = declare_parameter<std::string>("course_pose_topic", "/course_localizer/pose");
+    course_pose_timeout_s_ = declare_parameter<double>("course_pose_timeout_s", 1.0);
+    auto & a = acquire_params_;
+    a.tracking_sigma_xy_m = declare_parameter<double>("acquire_sigma_xy_m", 0.02);
+    a.tracking_sigma_yaw_rad = declare_parameter<double>("acquire_sigma_yaw_deg", 1.0) * kDeg;
+    a.max_xy_m = declare_parameter<double>("acquire_max_xy_m", 0.5);
+    a.max_yaw_rad = declare_parameter<double>("acquire_max_yaw_deg", 25.0) * kDeg;
+    a.min_matched_fraction = declare_parameter<double>("acquire_min_matched_fraction", 0.6);
+    a.min_points = static_cast<std::size_t>(declare_parameter<int64_t>("acquire_min_points", 40));
+    // Along needs support (both branches): the reported covariance without
+    // the max(fit_support_min_points, fit_support_share x matched) points
+    // that carry the most of its weakest direction (0, 0: off).
+    a.support_min_points = static_cast<std::size_t>(
+      std::max<int64_t>(0, declare_parameter<int64_t>("fit_support_min_points", 3)));
+    a.support_share = declare_parameter<double>("fit_support_share", 0.03);
+    // Points farther ahead of base_frame than this are not used (0 = all).
+    a.fit_max_x_m = declare_parameter<double>("fit_max_x_m", 2.3);
+
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
@@ -179,14 +229,43 @@ public:
     image_sub_ = create_subscription<sensor_msgs::msg::Image>(
       image_topic, rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {on_image(*msg);});
+    if (!course_pose_topic.empty()) {
+      course_pose_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        course_pose_topic, rclcpp::QoS(10),
+        [this](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg) {on_course_pose(*msg);});
+    }
     status_timer_ = create_wall_timer(
       std::chrono::duration<double>(std::max(status_period_s, 0.1)), [this]() {publish_status(true);});
+
+    if (!dump_path.empty()) {
+      dump_ = std::fopen(dump_path.c_str(), "a");
+      if (dump_ == nullptr) {
+        RCLCPP_WARN(get_logger(), "frame_dump_file %s: cannot open, no dump", dump_path.c_str());
+      } else {
+        std::fprintf(dump_, "# lane frame dump v1: gate_m %.4f huber_k %.3f inlier_k %.3f sigma_floor_m %.4f "
+          "max_correction_m %.3f track_xy_m %.4f track_yaw_rad %.6f max_xy_m %.3f max_yaw_rad %.5f "
+          "acq_min_fraction %.3f acq_min_points %zu occluder_margin_m %.3f support_min_points %zu support_share "
+          "%.3f fit_max_x_m %.2f\n", match_params_.gate_m,
+          match_params_.huber_k, match_params_.inlier_k, match_params_.sigma_floor_m, match_params_.max_correction_m,
+          a.tracking_sigma_xy_m, a.tracking_sigma_yaw_rad, a.max_xy_m, a.max_yaw_rad, a.min_matched_fraction,
+          a.min_points, occluder_margin_m_, a.support_min_points, a.support_share, a.fit_max_x_m);
+        std::fflush(dump_);
+        RCLCPP_WARN(get_logger(), "DIAGNOSIS frame_dump_file: every frame is appended to %s", dump_path.c_str());
+      }
+    }
 
     detail_ = "waiting for the semantic map on " + map_topic + " and the camera on " + image_topic;
     publish_status(true);
     RCLCPP_INFO(get_logger(), "lines on the floor up to %.2f m ahead (floor %.4f m below %s) from %s, "
       "matched against %s; at most %.1f frames/s", d.max_range_m, -d.floor_z, base_frame_.c_str(),
       image_topic.c_str(), map_topic.c_str(), max_rate_hz_);
+  }
+
+  ~LaneMarkingLocalizer() override
+  {
+    if (dump_ != nullptr) {
+      std::fclose(dump_);
+    }
   }
 
 private:
@@ -198,6 +277,7 @@ private:
     for (const auto & s : segments) {
       ++by_paint[s.paint];
     }
+    field_.build(segments);
     map_.set(std::move(segments), std::max(0.3, match_params_.gate_m));
     occluders_ = lane::occluders_from_semantic_map(msg, course_frame_);
     const std::string left_out =
@@ -206,6 +286,18 @@ private:
       "%zu segments of plates, objects and walls hide the floor behind them",
       map_.size(), by_paint[0], by_paint[1], by_paint[2], course_frame_.c_str(), left_out.c_str(),
       occluders_.size());
+  }
+
+  // The uncertainty of the position the stack has (rover frame).
+  void on_course_pose(const geometry_msgs::msg::PoseWithCovarianceStamped & msg)
+  {
+    const auto & c = msg.pose.covariance;
+    const double h = quat_yaw(msg.pose.pose.orientation), ch = std::cos(h), sh = std::sin(h);
+    const double va = ch * ch * c[0] + 2 * ch * sh * c[1] + sh * sh * c[7];
+    const double vc = sh * sh * c[0] - 2 * ch * sh * c[1] + ch * ch * c[7];
+    course_unc_ = lane::Uncertainty{true, std::sqrt(std::max(0.0, va)), std::sqrt(std::max(0.0, vc)),
+      std::sqrt(std::max(0.0, c[35]))};
+    course_unc_time_ = std::chrono::steady_clock::now();
   }
 
   void on_info(const sensor_msgs::msg::CameraInfo & msg)
@@ -330,7 +422,14 @@ private:
       }
     }
     last_occluded_ = points.size() - used.size();
-    const auto res = lane::match_to_map(used, map_, initial, match_params_);
+    lane::Uncertainty u;
+    const double u_age_s = course_unc_.known ?
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - course_unc_time_).count() : -1.0;
+    if (course_unc_.known && u_age_s <= course_pose_timeout_s_) {
+      u = course_unc_;
+    }
+    last_locate_ = lane::locate(used, map_, field_, initial, u, match_params_, acquire_params_);
+    const auto & res = last_locate_.fit;
     const auto t2 = std::chrono::steady_clock::now();
 
     publish_points(msg.header.stamp, points, occluded, res);
@@ -346,10 +445,36 @@ private:
       detail_ = res.reason;
     }
     const auto t3 = std::chrono::steady_clock::now();
+    if (dump_ != nullptr) {
+      dump_frame(stamp, initial, u, u_age_s, points, occluded, last_locate_,
+        std::chrono::duration<double, std::milli>(t2 - t1).count());
+    }
     record_time(std::chrono::duration<double, std::milli>(t3 - t0).count(),
       std::chrono::duration<double, std::milli>(t1 - t0).count(),
       std::chrono::duration<double, std::milli>(t2 - t1).count(), points.size(), tf_wait_ms);
     publish_status(false);
+  }
+
+  void dump_frame(
+    const rclcpp::Time & stamp, const lane::Pose2 & prior, const lane::Uncertainty & u, double u_age_s,
+    const std::vector<lane::FloorPoint> & pts, const std::vector<uint8_t> & occluded,
+    const lane::LocateResult & lr, double match_ms)
+  {
+    const auto & r = lr.fit;
+    std::fprintf(dump_, "F %zu %.6f %.6f %.6f %.6f %.8f %d %.6f %.6f %.8f %.3f %zu %d %d %s %.6f %.6f %.8f",
+      frames_, stamp.seconds(), now().seconds(), prior.x, prior.y, prior.yaw, u.known ? 1 : 0, u.along, u.across,
+      u.yaw, u_age_s, pts.size(), r.valid ? 1 : 0, lr.acquisition ? 1 : 0,
+      lr.acquire.empty() ? "-" : lr.acquire.c_str(), r.pose.x, r.pose.y, r.pose.yaw);
+    for (const double c : r.cov) {
+      std::fprintf(dump_, " %.6e", c);
+    }
+    std::fprintf(dump_, " %zu %zu %.5f %.3f\n", r.matched, r.inliers, r.rms_m, match_ms);
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+      const auto & q = pts[i];
+      std::fprintf(dump_, "p %.6f %.6f %u %u %.6e %.6e %.6e %u\n", q.x, q.y, static_cast<unsigned>(q.paint),
+        static_cast<unsigned>(q.pixels), q.cxx, q.cxy, q.cyy, static_cast<unsigned>(occluded[i]));
+    }
+    std::fflush(dump_);
   }
 
   void publish_pose(const builtin_interfaces::msg::Time & stamp, const lane::MatchResult & res)
@@ -483,7 +608,13 @@ private:
       << ";sigma_along_m=" << fixed(std::sqrt(std::max(0.0, var_along)), 3)
       << ";sigma_across_m=" << fixed(std::sqrt(std::max(0.0, var_across)), 4)
       << ";sigma_yaw_deg=" << fixed(std::sqrt(std::max(0.0, P[8])) / kDeg, 3)
-      << ";ms_median=" << fixed(med, 2) << ";ms_max=" << fixed(mx, 2)
+      << ";ms_median=" << fixed(med, 2) << ";ms_max=" << fixed(mx, 2);
+    const auto & L = last_locate_;
+    s << ";mode=" << (L.acquisition ? "acquisition" : "tracking") << ";candidates=" << L.candidates
+      << ";refined=" << L.refined << ";best_fraction=" << (L.acquisition ? fixed(L.best_fraction, 2) : std::string())
+      << ";second_fraction=" << (L.acquisition && L.second_fraction >= 0.0 ? fixed(L.second_fraction, 2) :
+      std::string())
+      << ";acquire=" << L.acquire
       << ";detail=" << detail_;
     const std::string text = s.str();
     if (!always && text == last_status_) {
@@ -509,6 +640,13 @@ private:
   lane::LaneDetector detector_;
   bool detector_ready_{false};
   lane::LineMap map_;
+  lane::DistanceField field_;
+  lane::AcquireParams acquire_params_;
+  double course_pose_timeout_s_{1.0};
+  lane::Uncertainty course_unc_;
+  std::chrono::steady_clock::time_point course_unc_time_{};
+  lane::LocateResult last_locate_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr course_pose_sub_;
   std::vector<lane::Segment> occluders_;
   std::size_t last_occluded_{0};
   sensor_msgs::msg::CameraInfo info_;
@@ -538,6 +676,7 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
   rclcpp::TimerBase::SharedPtr status_timer_;
+  std::FILE * dump_{nullptr};
 };
 
 }  // namespace course_map

@@ -220,3 +220,166 @@ TEST(CourseMapFilter, MotionNoiseGrowsWithDistanceAndTurnsAboutTheRover)
   // T itself (at the ref origin, 5 m away) swings by 5 m times the heading.
   EXPECT_NEAR(P[4] - P0[4], o.q_across_per_m * 0.0 + o.q_along_per_m + 25.0 * o.q_yaw_per_m, 1e-12);
 }
+
+// A prior on the rover's pose (change add-marker-free-course-start): the
+// state is prior * q^-1 and its covariance carries the lever arm from the
+// rover to the ref origin, so the rover's own pose has exactly the prior's
+// covariance and a lane pose right after it is weighed against that.
+TEST(CourseMapFilter, PriorThroughTheLeverArm)
+{
+  const Transform2 prior{2.0, 1.0, 30.0 * kDeg};
+  const Mat3 prior_cov = course_map::cov_from_rover_sigmas(0.10, 0.05, 10.0 * kDeg, prior.yaw);
+  const Transform2 q{3.0, -4.0, -20.0 * kDeg};   // ref -> base, 5 m from the ref origin
+  Transform2 T;
+  Mat3 P;
+  course_map::state_from_prior(prior, prior_cov, q, T, P);
+  const Transform2 b = compose(T, q);
+  EXPECT_NEAR(b.x, prior.x, 1e-12);
+  EXPECT_NEAR(b.y, prior.y, 1e-12);
+  EXPECT_NEAR(std::remainder(b.yaw - prior.yaw, 2 * M_PI), 0.0, 1e-12);
+  // The state's position is 5 m of lever arm away: its x, y variance
+  // includes 5 m times the 10 deg yaw sigma.
+  EXPECT_GT(P[0] + P[4], prior_cov[0] + prior_cov[4] + 25.0 * prior_cov[8] * 0.9);
+  // Back to the rover: the prior's covariance exactly.
+  Transform2 b2;
+  Mat3 C;
+  course_map::base_from_state(T, P, q, b2, C);
+  for (int i = 0; i < 9; ++i) {
+    EXPECT_NEAR(C[static_cast<std::size_t>(i)], prior_cov[static_cast<std::size_t>(i)], 1e-12) << i;
+  }
+  const auto s = course_map::rover_sigmas(C, prior.yaw);
+  EXPECT_NEAR(s.along, 0.10, 1e-9);
+  EXPECT_NEAR(s.across, 0.05, 1e-9);
+  EXPECT_NEAR(s.yaw, 10.0 * kDeg, 1e-9);
+  // A lane pose 8 cm across with 5 mm sigma right after the prior: the
+  // innovation is weighed against the prior's 5 cm across (accepted), and
+  // the update moves the rover, not just T about the ref origin.
+  CourseMapFilter f;
+  f.init(T, P, 0.0);
+  const double c = std::cos(prior.yaw), sn = std::sin(prior.yaw);
+  const Transform2 z{prior.x - sn * 0.08, prior.y + c * 0.08, prior.yaw};
+  const auto up = f.update_lane(z, course_map::cov_from_rover_sigmas(0.5, 0.005, 0.2 * kDeg, prior.yaw), q, 0.0);
+  EXPECT_TRUE(up.accepted);
+  EXPECT_NEAR(up.mahalanobis2, 0.08 * 0.08 / (0.05 * 0.05 + 0.005 * 0.005), 0.05);
+  const Transform2 after = compose(f.state(), q);
+  EXPECT_NEAR(-sn * (after.x - prior.x) + c * (after.y - prior.y), 0.08 * 0.05 * 0.05 / (0.05 * 0.05 + 0.005 * 0.005),
+    1e-4);
+}
+
+namespace
+{
+
+// A + eps I positive definite (Sylvester: its leading principal minors > 0).
+bool psd(const Mat3 & A, double eps)
+{
+  const double a = A[0] + eps, e = A[4] + eps, k = A[8] + eps;
+  const double m1 = a;
+  const double m2 = a * e - A[1] * A[3];
+  const double m3 = a * (e * k - A[5] * A[7]) - A[1] * (A[3] * k - A[5] * A[6]) + A[2] * (A[3] * A[7] - e * A[6]);
+  return m1 > 0.0 && m2 > 0.0 && m3 > 0.0;
+}
+
+Mat3 minus(const Mat3 & A, const Mat3 & B)
+{
+  Mat3 r;
+  for (std::size_t i = 0; i < 9; ++i) {
+    r[i] = A[i] - B[i];
+  }
+  return r;
+}
+
+}  // namespace
+
+TEST(CourseMapFilter, TheSameViewIsNeverBelowEitherAndAddsNothingTwice)
+{
+  // A state with correlations (5 m of lever arm) and a lane pose that is
+  // better across and in yaw, worse along: after the same-view fusion the
+  // covariance is below both (in the state space), the state keeps along
+  // and moves across nearly to the pose (variance 100 times the pose's:
+  // gain 99 / 101); the same pose again changes nothing.
+  const Transform2 base{2.0, 1.0, 30.0 * kDeg};
+  const Transform2 q{3.0, -4.0, -20.0 * kDeg};
+  Transform2 T;
+  Mat3 P;
+  course_map::state_from_prior(base, course_map::cov_from_rover_sigmas(0.05, 0.05, 3.0 * kDeg, base.yaw), q, T, P);
+  CourseMapFilter f;
+  f.init(T, P, 0.0);
+  const double c = std::cos(base.yaw), s = std::sin(base.yaw);
+  // 0.15 m along, 0.02 m across off
+  const Transform2 z{base.x + c * 0.15 - s * 0.02, base.y + s * 0.15 + c * 0.02, base.yaw};
+  const Mat3 Rz = course_map::cov_from_rover_sigmas(0.20, 0.005, 0.2 * kDeg, base.yaw);
+  const auto up = f.update_lane(z, Rz, q, 0.0, true);
+  ASSERT_TRUE(up.accepted);
+  EXPECT_TRUE(up.same_view);
+  EXPECT_EQ(up.view_directions, 2);   // across and yaw
+  Transform2 Zs;
+  Mat3 Rs;
+  course_map::state_from_prior(z, Rz, q, Zs, Rs);
+  const Mat3 Pn = f.covariance();
+  EXPECT_TRUE(psd(minus(P, Pn), 1e-12));
+  EXPECT_TRUE(psd(minus(Rs, Pn), 1e-12));
+  Transform2 b;
+  Mat3 C;
+  course_map::base_from_state(f.state(), Pn, q, b, C);
+  const auto sg = course_map::rover_sigmas(C, b.yaw);
+  EXPECT_NEAR(sg.along, 0.05, 0.002);
+  EXPECT_NEAR(sg.across, 0.005, 0.0005);
+  EXPECT_NEAR(sg.yaw, 0.2 * kDeg, 0.02 * kDeg);
+  // along stays (well under a centimetre), across moves to the pose
+  EXPECT_LT(std::abs(c * (b.x - base.x) + s * (b.y - base.y)), 0.01);
+  EXPECT_NEAR(-s * (b.x - base.x) + c * (b.y - base.y), 0.02, 0.002);
+  const Transform2 before = f.state();
+  const auto again = f.update_lane(z, Rz, q, 0.0, true);
+  EXPECT_TRUE(again.accepted);
+  EXPECT_EQ(again.view_directions, 0);
+  EXPECT_NEAR(f.state().x, before.x, 1e-12);
+  EXPECT_NEAR(f.state().y, before.y, 1e-12);
+  EXPECT_NEAR(f.state().yaw, before.yaw, 1e-12);
+}
+
+TEST(CourseMapFilter, TimeDriftOffAddsNothingAndKeepsTheClock)
+{
+  // Phase J: with the time drift off predict adds nothing but advances the
+  // clock; the updates at a later stamp add nothing for the time either;
+  // turned on again only the time after that counts.
+  const FilterOptions o;
+  CourseMapFilter f(o);
+  const Transform2 fit{1.0, -2.0, 0.3};
+  f.update_fit(fit, diag(0.05, 0.05, 1.0 * kDeg), 0.0);
+  ASSERT_TRUE(f.time_drift());
+  f.set_time_drift(false);
+  const Mat3 P0 = f.covariance();
+  f.predict(100.0);
+  for (std::size_t i = 0; i < 9; ++i) {
+    EXPECT_EQ(f.covariance()[i], P0[i]) << i;
+  }
+  f.set_time_drift(true);
+  f.predict(101.0);
+  EXPECT_NEAR(f.covariance()[0], P0[0] + o.q_xy * 1.0, 1e-15);
+  EXPECT_NEAR(f.covariance()[4], P0[4] + o.q_xy * 1.0, 1e-15);
+  EXPECT_NEAR(f.covariance()[8], P0[8] + o.q_yaw * 1.0, 1e-15);
+
+  // Updates at a later stamp with the drift off: the same result as a filter
+  // without time noise.
+  FilterOptions no_time = o;
+  no_time.q_xy = 0.0;
+  no_time.q_yaw = 0.0;
+  CourseMapFilter a(o), b(no_time);
+  a.update_fit(fit, diag(0.05, 0.05, 1.0 * kDeg), 0.0);
+  b.update_fit(fit, diag(0.05, 0.05, 1.0 * kDeg), 0.0);
+  a.set_time_drift(false);
+  const Transform2 q{0.4, -0.2, 0.35};
+  const Transform2 z = compose(compose(fit, q), Transform2{0.0, 0.003, 0.001});
+  const Mat3 Rz = diag(0.5, 0.005, 0.2 * kDeg);
+  const auto ua = a.update_lane(z, Rz, q, 50.0);
+  const auto ub = b.update_lane(z, Rz, q, 50.0);
+  EXPECT_EQ(ua.accepted, ub.accepted);
+  a.update_fit(fit, diag(0.05, 0.05, 1.0 * kDeg), 80.0);
+  b.update_fit(fit, diag(0.05, 0.05, 1.0 * kDeg), 80.0);
+  for (std::size_t i = 0; i < 9; ++i) {
+    EXPECT_DOUBLE_EQ(a.covariance()[i], b.covariance()[i]) << i;
+  }
+  EXPECT_DOUBLE_EQ(a.state().x, b.state().x);
+  EXPECT_DOUBLE_EQ(a.state().y, b.state().y);
+  EXPECT_DOUBLE_EQ(a.state().yaw, b.state().yaw);
+}

@@ -563,9 +563,16 @@ MatchResult match_to_map(
   const std::vector<FloorPoint> & points, const LineMap & map, const Pose2 & initial,
   const MatchParams & P)
 {
+  return match_to_map_from(points, map, initial, initial, P);
+}
+
+MatchResult match_to_map_from(
+  const std::vector<FloorPoint> & points, const LineMap & map, const Pose2 & start, const Pose2 & initial,
+  const MatchParams & P)
+{
   MatchResult res;
   res.points = points.size();
-  res.pose = initial;
+  res.pose = start;
   res.is_matched.assign(points.size(), 0);
   if (map.empty()) {
     res.reason = "no map lines";
@@ -580,7 +587,7 @@ MatchResult match_to_map(
     1.0 / (P.prior_sigma_xy_m * P.prior_sigma_xy_m), 1.0 / (P.prior_sigma_xy_m * P.prior_sigma_xy_m),
     1.0 / (P.prior_sigma_yaw_rad * P.prior_sigma_yaw_rad)};
 
-  Pose2 pose = initial;
+  Pose2 pose = start;
   double Hm[9];
   double chi2 = 0.0;
   double sum_r2 = 0.0;
@@ -663,12 +670,14 @@ MatchResult match_to_map(
     pose.yaw = wrap(pose.yaw + dt);
     ++rounds;
     if (std::hypot(dx, dy) < 1e-4 && std::abs(dt) < 1e-5) {
+      res.converged = true;
       break;
     }
   }
   // Final matching and information at the solution.
   evaluate(g);
   res.rounds = rounds;
+  res.mean_chi2 = matched > 0 ? chi2 / static_cast<double>(matched) : 0.0;
   res.pose = pose;
   res.matched = matched;
   res.inliers = inliers;
@@ -685,6 +694,7 @@ MatchResult match_to_map(
   // Residuals larger than the point model says widen the covariance.
   const double dof = static_cast<double>(matched) - 3.0;
   const double red = dof > 0.0 ? std::max(1.0, chi2 / dof) : 1.0;
+  res.cov_scale = red * P.covariance_scale;
   for (int i = 0; i < 9; ++i) {
     res.cov[static_cast<std::size_t>(i)] = Hi[i] * red * P.covariance_scale;
   }
