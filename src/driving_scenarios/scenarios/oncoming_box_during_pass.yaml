@@ -1,0 +1,109 @@
+# A KNOWN GAP: oncoming traffic during a pass. pass_box_on_arc's box blocks the outer lane on
+# the east half circle; a second box (a car) comes towards the rover in the inner, oncoming lane
+# at 0.5 m/s, timed so that, without any reaction, it would meet the rover while the rover is
+# beside the standing box in the oncoming lane. The stack has no model of oncoming traffic:
+# FAIL is expected when the car arrives while the rover is out of its lane. The runner's safety
+# stop halts the car 0.02 m before the rover (the result's "moves" say when), so the simulation
+# stays sane; min_clearance_m sees the true clearance. Taken from the lead's candidate list (an
+# obstacle in the lane passed with oncoming traffic, as in the CARLA leaderboard's scenarios);
+# this file is not one of those scenarios.
+#
+# Scale (the lead's choice): the hall course is about 1:9 of a road (lane 0.40 m against
+# 3.5 m) with times kept equal, so speeds are divided by 9: 0.5 m/s stands for a car at 18 km/h.
+# Timing, from pass_box_on_arc's run of 2026-12-10 20:37:39 (result folder
+# pass_box_on_arc_20261210_203739; the pass then ran at 0.30 m/s). The moments used: 6.45 m of
+# path (5.02 s after the act's start, at the pass speed, before the move out began at about
+# 6.7 m) and 8.17 m (10.62 s), where base_link was abeam of the box; base_link was more than
+# 0.19 m left of its lane's centre from about 7.6 to 13.9 s. The car starts at the first moment
+# and meets the rover at the second: 5.60 s at 0.5 m/s, 2.80 m of the oncoming lane from the
+# meeting point (the car's front at the rover's front with base_link abeam the box: the car's
+# centre at road s 8.57; 0.40 m of the top straight and 2.40 m of the r 1.8 half circle), so it
+# starts at road s 11.643. With a faster pass the rover is abeam earlier (with 0.50 m/s the car
+# is then 1.08 m short of the meeting point), still before the rover is back in its lane.
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule).
+format: 1
+name: oncoming_box_during_pass
+description: >
+  A 0.20 x 0.20 x 0.30 m box blocks the loop's outer lane at the top of the east half circle,
+  as in pass_box_on_arc, and a 0.30 x 0.20 x 0.30 m box, a car, comes towards the rover in the
+  oncoming lane at 0.5 m/s, timed to meet the rover while it passes the standing box. The stack
+  does not know about oncoming traffic yet: this scenario is expected to FAIL when the car
+  arrives while the rover is out of its lane.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: true      # FollowLane.lane_borrow (start_sim_session.sh --lane-borrow)
+entities:
+  - id: box1
+    box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
+    # Course (4.70, 0.00), as pass_box_on_arc: the top of the east half circle, 3.5 m of lane
+    # after the half circle starts and 3.8 m before J2's no-borrow zone (road s 11.58).
+    position: {lane: {road: loop, lane: forward, s: 8.1416, offset: 0.0}}
+    yaw_deg: 0.0
+    added: init
+  - id: car
+    box: {length_m: 0.30, width_m: 0.20, height_m: 0.30}
+    # Course (2.14, 1.80), the oncoming (backward) lane at road s 11.643, on the top straight
+    # between the half circle's end (11.283) and J2's split (11.883); out of the scan's 2.5 m
+    # range from the rover until it moves (3.9 m away at the trigger).
+    position: {lane: {road: loop, lane: backward, s: 11.643, offset: 0.0}}
+    yaw_deg: 0.0
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: pass_the_box
+    # Course (2.28, 2.20) on the north straight, before J2's no-borrow zone, as pass_box_on_arc.
+    action: {acquire_position: {lane: {road: loop, lane: forward, s: 11.5}}}
+    events:
+      # The car comes round the half circle in the oncoming lane (stations falling) to road s
+      # 5.2, before J1's no-borrow zone: 5.84 m, 11.7 s at 0.5 m/s.
+      - event: car_comes
+        start_trigger: [[{traveled_distance: 6.45}]]
+        action:
+          move_entity:
+            entity: car
+            path: [{lane: {road: loop, lane: backward, s: 5.2}}]
+            speed_mps: 0.5
+      # Should the car stand halted in front of the rover (both waiting for the other), it
+      # goes after 40 s, long after its own 11.7 s, so the story ends and is judged.
+      - event: car_leaves
+        start_trigger: [[{elapsed: 40.0}]]
+        action: {delete_entity: car}
+    # Safety stop (sim s): 11.3 m at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 38 s, plus the 40 s the car may block the rover and the slower
+    # pass; 180 s as pass_box_on_arc.
+    timeout_s: 180
+    expect:
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+      # Lead's own rule, the floor of pass_box_on_arc (designed obstacle stop 0.133 m; beside
+      # the box the body's front corners reach 0.0325 m outside the costmap circle); to both
+      # boxes. Expected FAIL when the car meets the rover in the oncoming lane (the gap above).
+      min_clearance_m: 0.05
+      # The outline's corners against the own lane's centre, as pass_box_on_arc:
+      corner_offset:
+        - lane: {road: loop, lane: forward}
+          from_s: 0.2      # the start place
+          to_s: 11.5       # the goal
+          # Design "only as far as needed", as pass_box_on_arc: base_link at most 0.45 m (free
+          # offset 0.10 + 0.22 + 0.02 = 0.34 -> 0.35 on the 0.05 m grid, 0.40 with the box's
+          # cells one cell wider, + lateral_sample_step_m 0.05), the rear left corner on this half
+          # circle 2.2 - hypot(1.75 - 0.087, 0.066) = 0.536 m, rounded up.
+          left_max_m: 0.54
+          right_max_m: 0.19   # geometry: the inner face of the lane's right edge line (0.20 - 0.01)
+        - lane: {road: loop, lane: forward}
+          # The path's last metre (no_borrow_before_path_end_m 1.0 m): from road s 10.57, as
+          # pass_box_on_arc.
+          from_s: 10.57
+          to_s: 11.5       # the goal
+          left_max_m: 0.19    # geometry: the centre line's inner face (0.20 - 0.01): back in the own lane
+expect:
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

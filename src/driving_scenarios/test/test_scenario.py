@@ -51,13 +51,22 @@ def place_pose(name):
 PACKAGE_FILES = sorted(glob.glob(os.path.join(SCENARIO_DIR, '*.yaml')))
 
 
-LANE_BORROW_SCENARIOS = ('both_lanes_blocked', 'no_pass_in_junction', 'no_pass_near_goal', 'pass_box_on_arc')
+LANE_BORROW_SCENARIOS = ('both_lanes_blocked', 'no_pass_in_junction', 'no_pass_near_goal', 'oncoming_box_during_pass',
+                         'pass_box_at_lane_edge', 'pass_box_on_arc', 'pass_box_on_right_curve', 'pass_box_on_straight')
+# The rover must not pass: following, braking ahead, crossing walkers.
+NO_BORROW_SCENARIOS = ('box_ahead_brakes', 'crossing_box_behind_parked', 'crossing_box_nearside', 'follow_slow_box')
+# The regression set at the real rover's 0.30 m/s; every other scenario drives at the simulator's speed.
+ROVER_SPEED_SCENARIOS = ('drive_and_stop', 'goal_refused_unconfirmed', 'lane_keep_lap', 'stop_for_box',
+                         'stop_for_box_abort', 'stop_on_cancel')
 
 
-def test_the_ten_scenarios_are_there():
+def test_the_scenarios_are_there():
     assert [os.path.basename(f)[:-5] for f in PACKAGE_FILES] == [
-        'both_lanes_blocked', 'drive_and_stop', 'goal_refused_unconfirmed', 'lane_keep_lap', 'no_pass_in_junction',
-        'no_pass_near_goal', 'pass_box_on_arc', 'stop_for_box', 'stop_for_box_abort', 'stop_on_cancel']
+        'both_lanes_blocked', 'box_ahead_brakes', 'box_behind_blind_curve', 'crossing_box_behind_parked',
+        'crossing_box_nearside', 'drive_and_stop', 'follow_slow_box', 'goal_refused_unconfirmed', 'lane_keep_lap',
+        'low_object_in_lane', 'no_pass_in_junction', 'no_pass_near_goal', 'oncoming_box_during_pass', 'park_nose_in',
+        'park_parallel', 'pass_box_at_lane_edge', 'pass_box_on_arc', 'pass_box_on_right_curve', 'pass_box_on_straight',
+        'stop_for_box', 'stop_for_box_abort', 'stop_on_cancel']
     assert scenario_names(SCENARIO_DIR) == [os.path.basename(f)[:-5] for f in PACKAGE_FILES]
 
 
@@ -67,12 +76,15 @@ def test_package_scenario_loads(path):
     assert sc.name == os.path.basename(path)[:-5]
     assert sc.course == 'hall'
     assert sc.session.lane_controller == 'frenet'
-    # The lane-borrow scenarios drive at the simulator's speed (2.0 m/s, the general case); the
-    # six older ones are the regression set at the rover's 0.30 m/s, where their limits are set.
-    assert sc.session.speed_profile == ('sim' if sc.name in LANE_BORROW_SCENARIOS else 'rover')
+    # The six older ones are the regression set at the rover's 0.30 m/s, where their limits are
+    # set; the lane-borrow scenarios and every new one drive at the simulator's speed (2.0 m/s,
+    # the general case).
+    assert sc.session.speed_profile == ('rover' if sc.name in ROVER_SPEED_SCENARIOS else 'sim')
     assert sc.init.position.place == 'start'
-    # The four lane-borrow scenarios need a session with lane borrowing; the others any.
-    assert sc.session.lane_borrow == ('true' if sc.name in LANE_BORROW_SCENARIOS else 'any')
+    # The lane-borrow scenarios need a session with lane borrowing, the following and crossing
+    # ones a session without; the others any.
+    assert sc.session.lane_borrow == ('true' if sc.name in LANE_BORROW_SCENARIOS else
+                                      'false' if sc.name in NO_BORROW_SCENARIOS else 'any')
     if sc.name in LANE_BORROW_SCENARIOS:
         assert sc.entities and all(a.expect.get('corner_offset') for a in sc.story)
     for act in sc.story:

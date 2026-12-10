@@ -1,0 +1,57 @@
+# A KNOWN GAP: a low object in the lane. A light box 0.30 x 0.30 m, 0.08 m high, lies on the
+# outer lane where the rover drives at its top speed. It is below the depth scan's plane (0.221 m
+# above the floor, where /scan is taken for the costmaps) and below the collision monitor's
+# min_height (0.15 m), so the stack cannot see it: the rover drives into it. FAIL is expected
+# today (min_clearance_m); the scenario documents the gap and checks that the rover stays
+# upright (it pushes the light box, static: false, instead of climbing a fixed step).
+# Taken from ISO 3691-4 (driverless industrial trucks, the low test piece on the floor); this
+# file is not that test.
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule).
+format: 1
+name: low_object_in_lane
+description: >
+  A light 0.30 x 0.30 m box, 0.08 m high, lies on the loop's outer lane on the bottom straight.
+  It is lower than anything the rover's sensors look at, so today the rover drives into it and
+  pushes it: this scenario is expected to FAIL on the clearance, and checks that the rover stays
+  upright and still reaches its goal.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: any       # the rover never sees the object, so it never borrows
+entities:
+  - id: low_box
+    box: {length_m: 0.30, width_m: 0.30, height_m: 0.08}
+    # Course (-0.30, -2.20), road s 2.2, before junction J1: the rover reaches its top speed
+    # (2.0 m/s at 3.0 m/s^2 from rest: 0.67 m) after the first metre of the bottom straight.
+    position: {lane: {road: loop, lane: forward, s: 2.2, offset: 0.0}}
+    yaw_deg: 0.0
+    static: false          # a light box the rover can push
+    mass_kg: 0.3           # a light (cardboard) box, much lighter than the rover
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: over_the_object
+    # Course (2.20, -2.20), road s 4.7, the end of the bottom straight past J1 (as stop_for_box).
+    action: {acquire_position: {lane: {road: loop, lane: forward, s: 4.7}}}
+    # Safety stop (sim s): 4.5 m at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 15 s; 120 s leave room for a push that slows it.
+    timeout_s: 120
+    expect:
+      # Expected FAIL today (the gap above). Lead's own rule, the floor of stop_for_box: a rover
+      # that saw the object would stop 0.133 m before it (obstacle_stop_margin_m 0.15 m before
+      # the 0.22 m circle, the circle 0.017 m short of the front).
+      min_clearance_m: 0.05
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+expect:
+  # Lead's own rule: the rover must stay upright, as on the flat hall floor (the runner's
+  # upright check); a climb onto the 0.08 m box would tilt it more.
+  tilt_deg: 5
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)

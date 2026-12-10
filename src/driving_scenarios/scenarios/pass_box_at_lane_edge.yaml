@@ -1,0 +1,74 @@
+# Lane borrowing past a box that stands half in the lane: its centre 0.15 m right of the
+# outer lane's centre, the rest over the edge line, at the place of pass_box_on_arc. The rover
+# passes it moving out only as far as needed. Taken from UN R157 (ALKS), a partly blocked lane;
+# this file is not that test.
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule).
+format: 1
+name: pass_box_at_lane_edge
+description: >
+  A 0.20 x 0.20 x 0.30 m box stands at the top of the east half circle with its centre 0.15 m
+  right of the outer lane's centre, half over the edge line. With lane borrowing on, the rover
+  passes it moving out only as far as the box needs, and is back in its own lane before the
+  last metre to its goal.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: true      # FollowLane.lane_borrow (start_sim_session.sh --lane-borrow)
+entities:
+  - id: box1
+    box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
+    # Course (4.85, 0.00): road s 8.1416 as pass_box_on_arc (3.8 m before J2's no-borrow zone),
+    # 0.15 m right of the lane's centre (outwards): its inner face 0.05 m right of the centre,
+    # its outer face 0.25 m, beyond the edge line (0.20).
+    position: {lane: {road: loop, lane: forward, s: 8.1416, offset: -0.15}}
+    yaw_deg: 0.0
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: pass_the_box
+    # Course (2.28, 2.20) on the north straight, before J2's no-borrow zone (road s 11.58), as
+    # pass_box_on_arc.
+    action: {acquire_position: {lane: {road: loop, lane: forward, s: 11.5}}}
+    # Safety stop (sim s): 11.3 m at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 38 s, plus the confirmation and the slower pass; the same
+    # 180 s as pass_box_on_arc.
+    timeout_s: 180
+    expect:
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+      # Lead's own rule, the floor of pass_box_on_arc (designed obstacle stop 0.133 m; beside
+      # the box the body's front corners reach 0.0325 m outside the costmap circle).
+      min_clearance_m: 0.05
+      backward_m: 0.02     # lead's own rule: a forward drive does not reverse
+      # The outline's corners against the own lane's centre (left of the lane positive):
+      corner_offset:
+        - lane: {road: loop, lane: forward}
+          from_s: 0.2      # the start place
+          to_s: 11.5       # the goal
+          # "Only as far as needed" (lead's rule): base_link where the costmap circle (0.22 m)
+          # keeps pass_clearance_m 0.02 m from the box's inner face: -0.05 + 0.22 + 0.02 =
+          # 0.19 m left of the lane centre. The furthest left corner there: on a straight
+          # 0.19 + 0.087 = 0.277 m; on this half circle (oncoming lane inside) the rear left
+          # corner, 2.2 - hypot(2.2 - 0.19 - 0.087, 0.066) = 0.276 m. Plus one 0.05 m costmap
+          # cell: 0.327, rounded up 0.33. The design's own grid (first free 0.05 m offset, one
+          # cell wider when the box's cells fall so, plus lateral_sample_step_m 0.05) can give
+          # base_link 0.30 m, a corner at 0.39 m: a value between 0.33 and 0.39 is that grid.
+          left_max_m: 0.33
+          right_max_m: 0.19   # geometry: the inner face of the lane's right edge line (0.20 - 0.01)
+        - lane: {road: loop, lane: forward}
+          # The path's last metre (no_borrow_before_path_end_m 1.0 m): from road s 10.57, 1.0 m
+          # of lane before the goal (0.783 m of the half circle, 0.217 m of the straight).
+          from_s: 10.57
+          to_s: 11.5       # the goal
+          left_max_m: 0.19    # geometry: the centre line's inner face (0.20 - 0.01): back in the own lane
+expect:
+  backward_m: 0.02         # lead's own rule: a forward drive does not reverse
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

@@ -1,0 +1,89 @@
+# A road user ahead brakes: a box (a car) moves along the outer lane ahead of the rover at
+# 1.5 m/s and brakes at 3.0 m/s^2 (the rover's own deceleration, FollowLane max_decel_mps2) to
+# stand on the top straight after J2. The rover must stop behind it; once it has stood 3 s the
+# box is taken away and the rover drives on to its goal. Taken from Euro NCAP CCRb (car-to-car
+# rear, braking target); this file is not that test.
+#
+# Scale (the lead's choice): the hall course is about 1:9 of a road (lane 0.40 m against
+# 3.5 m) with times kept equal, so speeds are divided by 9: 1.5 m/s stands for about 49 km/h.
+# Heights are not scaled (the box reaches above the depth scan's plane, 0.221 m).
+# Designed numbers (scen_geometry.py of step 8): the box starts with its rear 2.0 m ahead of the
+# rover's front, moves 12.24 m: at 1.5 m/s up to road s 13.825 (7.91 s after the start), then
+# brakes over 0.375 m in 0.50 s and stands at road s 14.2 (8.41 s). The rover at 1.5 m/s needs
+# 1.61 m to the costmap circle's contact by the simulator profile (braking to 0.30 m/s 0.36 m +
+# stop approach 0.5 m + 1.5 m/s x 0.40 s of latencies 0.60 m + obstacle_stop_margin_m 0.15 m);
+# the box's own braking adds 0.375 m to the gap the rover follows with.
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule).
+format: 1
+name: box_ahead_brakes
+description: >
+  A 0.30 x 0.20 x 0.30 m box, a car, drives along the loop's outer lane ahead of the rover at
+  1.5 m/s and brakes hard to stand on the top straight after junction J2. The rover must stop
+  behind it; once it has stood 3 s the box is taken away and the rover drives on to the bays.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: false     # the rover stops behind the car; it must not pass it
+entities:
+  - id: car
+    box: {length_m: 0.30, width_m: 0.20, height_m: 0.30}
+    # Course (0.09, -2.20), road s 2.587: the rover's front at s 0.437 (the start place s 0.2 +
+    # 0.237), plus 2.0 m to the box's rear, plus half its length 0.15.
+    position: {lane: {road: loop, lane: forward, s: 2.587, offset: 0.0}}
+    yaw_deg: 0.0
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: behind_the_car
+    # goal_bays: course (-1.22, 2.20), road s 15.0, 0.8 m past where the car stands.
+    action: {acquire_position: {place: goal_bays}}
+    events:
+      # The car drives off when the rover's act starts and stands at road s 14.2, course
+      # (-0.42, 2.20), on the top straight after J2's zone (x 0.1 to 1.9, road s 11.88 to 13.68).
+      - event: car_drives_off
+        start_trigger: [[{elapsed: 0.0}]]
+        action:
+          move_entity:
+            entity: car
+            path: [{lane: {road: loop, lane: forward, s: 14.2}}]
+            speed_mps: 1.5
+            stop_decel_mps2: 3.0
+      # The car goes once the rover has stood 3 s; the 12 m (past the east half circle, which
+      # ends 11.7 m of path from the start; the stop behind the car comes after about 14.1 m)
+      # make sure that is the stop behind the standing car.
+      - event: car_taken_away
+        start_trigger: [[{traveled_distance: 12.0}, {stand_still: 3.0}]]
+        action: {delete_entity: car}
+    # Safety stop (sim s): 15.4 m at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 51 s, plus the stop and the wait; 180 s as stop_for_box.
+    timeout_s: 180
+    expect:
+      # Lead's own rule, the floor of stop_for_box: the designed obstacle stop leaves 0.133 m
+      # (obstacle_stop_margin_m 0.15 m before the 0.22 m circle's contact, the circle 0.017 m
+      # short of the front); 0.083 m for what the design does not model.
+      min_clearance_m: 0.05
+      # Lead's own rule: the designed 0.133 m plus one 0.05 m costmap cell, rounded up. Taken
+      # in the sample at which car_taken_away fires: by its trigger the rover has stood 3 s.
+      clearance_at:
+        event: car_taken_away
+        max_m: 0.19        # lead's own rule (above)
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+      # The rover stays in its lane behind the car: the outline's corners between the lines.
+      corner_offset:
+        lane: {road: loop, lane: forward}
+        from_s: 0.2        # the start place
+        to_s: 15.0         # the goal
+        left_max_m: 0.19   # geometry: the centre line's inner face (0.20 - 0.01)
+        right_max_m: 0.19  # geometry: the inner face of the lane's right edge line (0.20 - 0.01)
+expect:
+  backward_m: 0.02         # lead's own rule: a forward drive does not reverse
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

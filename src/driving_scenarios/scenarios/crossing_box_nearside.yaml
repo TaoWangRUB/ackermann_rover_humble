@@ -1,0 +1,88 @@
+# A walker crosses the road: a narrow box steps out from the bays' side of the top straight
+# (the rover's right, the near side) and crosses to the infield at walking speed, west of
+# junction J2, while the rover comes along at its top speed. The rover must stop for it in its
+# lane and drive on once it has passed. Taken from Euro NCAP CPNA (car-to-pedestrian, nearside
+# adult); this file is not that test.
+#
+# Scale (the lead's choice): the hall course is about 1:9 of a road (lane 0.40 m against
+# 3.5 m) with times kept equal, so speeds are divided by 9: the rover's 2.0 m/s stands for
+# about 65 km/h, the walker's 0.15 m/s for 5 km/h. Heights are not scaled: a person scaled 1:9
+# (0.20 m) would be below the depth scan's plane (0.221 m) and invisible; the walker is 0.30 m.
+# Designed numbers (scen_geometry.py of step 8, the rover by the simulator profile): the walker
+# starts at course (-0.50, 2.62), its near face 0.15 m from the band the costmap circle sweeps
+# (0.22 m either side of the lane's centre, y 2.42), and enters that band 1.0 s later. The
+# trigger is 11.0 m of the rover's path (road s 10.63 on the east half circle, 1.48 m/s): 1.0 s
+# later the rover is 2.0 m before the crossing point (road s 12.28) at 2.0 m/s. Without a
+# reaction it would reach the crossing 1.0 s after the walker enters the band; the walker
+# clears the band (its rear face past y 1.98) 4.6 s after its start. The walker standing at its
+# start is in the scan's view from base_link 2.71 m before the crossing point (the 2.5 m range).
+# The stop at 2.0 m/s by the profile, braking to 0.30 m/s 0.65 m + stop approach 0.5 m + 2.0 m/s
+# x 0.40 s of latencies 0.80 m + obstacle_stop_margin_m 0.15 m = 2.10 m to the circle's contact,
+# is longer than the 1.73 m left when the walker enters the band (2.0 - 0.05 walker - 0.22
+# circle): the stop needs the profile's harder braking when a stop comes too close (the speed
+# command drops at once, the velocity smoother allows 6.0 m/s^2: 0.33 m + 0.80 m).
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule).
+format: 1
+name: crossing_box_nearside
+description: >
+  A 0.10 x 0.10 x 0.30 m box, a walker, steps out from the bays' side of the top straight and
+  crosses to the infield at 0.15 m/s, timed to enter the rover's path when the rover is 2 m
+  away at its top speed. The rover must stop for it in its lane and drive on once it has passed.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: false     # the rover stops for the walker; it must not go round it
+entities:
+  - id: walker
+    box: {length_m: 0.10, width_m: 0.10, height_m: 0.30}
+    # Course (-0.50, 2.62): in bay P1's area beside the top straight, west of J2's zone with its
+    # margin (x 0.1 - 0.3 = -0.2), where the rover drives at 2.0 m/s towards its goal.
+    position: {course: {x: -0.50, y: 2.62, yaw_deg: 0.0}}
+    keep_yaw: true         # a walker faces where it goes; a box need not turn
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: past_the_walker
+    # Course (-4.70, 0.00), the middle of the west half circle (road s 19.4248), so the rover is
+    # at its top speed at the crossing (a goal at goal_bays would brake there).
+    action: {acquire_position: {lane: {road: loop, lane: forward, s: 19.4248}}}
+    events:
+      # 11.0 m of path (above); the walker crosses to course (-0.50, 1.40), 0.2 m inside the
+      # inner edge line of the backward lane (y 1.60), in 8.1 s.
+      - event: walker_crosses
+        start_trigger: [[{traveled_distance: 11.0}]]
+        action:
+          move_entity:
+            entity: walker
+            path: [{course: {x: -0.50, y: 1.40, yaw_deg: 0.0}}]
+            speed_mps: 0.15
+    # Safety stop (sim s): 20.2 m of lane at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 67 s, plus the wait for the walker (8.1 s); 180 s as
+    # stop_for_box.
+    timeout_s: 180
+    expect:
+      # Lead's own rule, the floor of stop_for_box: the designed obstacle stop leaves 0.133 m
+      # (obstacle_stop_margin_m 0.15 m before the 0.22 m circle's contact, the circle 0.017 m
+      # short of the front); 0.083 m for what the design does not model.
+      min_clearance_m: 0.05
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+      backward_m: 0.02     # lead's own rule: a forward drive does not reverse
+      # The rover stops in its lane: the outline's corners between the lines.
+      corner_offset:
+        lane: {road: loop, lane: forward}
+        from_s: 0.2        # the start place
+        to_s: 19.4248      # the goal
+        left_max_m: 0.19   # geometry: the centre line's inner face (0.20 - 0.01)
+        right_max_m: 0.19  # geometry: the inner face of the lane's right edge line (0.20 - 0.01)
+expect:
+  backward_m: 0.02         # lead's own rule: a forward drive does not reverse
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

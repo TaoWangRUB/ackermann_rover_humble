@@ -1,0 +1,52 @@
+# Parking parallel: a goal in parallel bay P1 (place park_P1). Taken from ISO 23374-1
+# (automated valet parking: the vehicle parks in a given bay); this file is not that test.
+#
+# A KNOWN GAP: how the stack drives a goal in a bay today (found in ackermann_nav2_bringup,
+# 2026-12-10). A session with a course drives every NavigateToPose goal with the lane tree
+# (navigate_to_pose_on_lanes_reversible.xml; route_graph set, reversible_drive:=true); there is
+# no free-space tree for it. The route server's graph holds the lanes and junction connectors
+# only, no bays (course_map route_graph.py). ComputeRoute ends at the lane node nearest the goal;
+# EndPathAtGoal cuts the path at the goal's projection on the lane, as the goal lies within
+# max_goal_offset_m 0.5 m of it (park_P1's base_link is 0.36 m from the outer lane's centre). So
+# FollowLane drives along the lane and stops beside the bay, 0.36 m from the goal;
+# lane_goal_checker (0.10 m) never holds, the progress checker (0.5 m in 10 s) ends each try,
+# the recovery waits 5 s or backs up 0.30 m (taking turns), and after 6 retries the goal is
+# aborted. FAIL is expected today (goal, stop_error). A parallel park reverses into the bay, so
+# backward_m is not judged here.
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule).
+format: 1
+name: park_parallel
+description: >
+  Drive from the start into parallel bay P1. Today the stack drives goals along the lanes only
+  and stops on the lane beside the bay, so this scenario is expected to FAIL until parking is
+  built.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: any       # no box on the course
+init:
+  position: {place: start}
+story:
+  - act: into_bay_P1
+    # park_P1: base_link at course (-0.19, 2.56), heading -x along the lane (bay P1: x -0.600 to
+    # 0.050, y 2.40 to 2.72; the footprint centred in it).
+    action: {acquire_position: {place: park_P1}}
+    # Safety stop (sim s): the 14.4 m of lane to the bay at the controller's lowest driving
+    # speed (FollowLane min_speed_mps 0.30 m/s) is 48 s, plus 7 tries of 10 s (progress checker)
+    # and their recoveries (5 s wait or a 0.30 m back-up at 0.15 m/s): about 160 s; 300 s.
+    timeout_s: 300
+    expect:
+      goal: succeeded
+      # Geometry of the parallel bays (course file): 0.17 m each end, 0.073 m each side of the
+      # rover's outline; the outline leaves the bay at a heading error of 19.2 deg (turned about
+      # base_link, no offset; scen_geometry.py of step 8).
+      stop_error:
+        along_m: 0.17      # geometry: room at each end of the bay (above)
+        across_m: 0.073    # geometry: room at each side of the bay (above)
+        yaw_deg: 19        # geometry: the outline inside the bay (above), rounded down
+expect:
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)
