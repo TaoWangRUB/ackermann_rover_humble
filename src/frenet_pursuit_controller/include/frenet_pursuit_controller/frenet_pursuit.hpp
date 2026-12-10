@@ -46,17 +46,24 @@
 // Without this the plan on the own end offsets took over (from the held
 // state, at the full target speed) and could leave the road.
 //
-// A pass starts only into space the sensor sees (D15): with a view check from the caller, the
-// confirming plan takes a move out only if every pose of it whose body is outside the own lane,
-// from the rover up to the own lane's first contact plus borrow.view_beyond_contact_m, is in view
-// now. Until then the rover approaches in its lane (the confirming plan is made again at every
-// plan while the lane stays blocked). A borrow in progress is not checked again.
+// A pass leaves the own lane only once the oncoming lane beside the obstacle has been seen (D17):
+// with a view check from the caller (does the seen space cover the footprint at a pose), the
+// move out a plan takes is checked: every pose of it whose body is outside the own lane, from its
+// start up to the own lane's first contact plus borrow.view_beyond_contact_m (the stretch). Seen:
+// the pass runs as it is. Not seen: the same trajectory, but its speed profile stops at the commit
+// point, the last station where the stopped body is still inside the own lane less
+// borrow.view_stop_margin_m (a stop like an obstacle stop: from the profile's v_min, the
+// half-cycle rule, the hold). While the view is pending the held trajectory's stretch is checked
+// against the seen space every cycle and every re-plan's move out again; once it is seen a re-plan
+// follows at once and the pass goes on with its normal profile (a rover that has not stopped yet
+// does not stop). Past that check the pass is not checked again. A rover at the commit point waits
+// there for as long as the lane stays blocked and the stretch unseen.
 //
 // A pass that is blocked before the body left the own lane is given up (D16): during a borrow,
 // when a re-plan finds no valid candidate and the body is still inside the own lane, the borrow
 // ends and the plan is the own lane's (its obstacle stop, at no more than borrow.max_speed_mps); a
-// new pass needs a new confirmation and the view. With the body already outside, the held
-// trajectory rule above applies.
+// new pass needs a new confirmation. This also ends a wait at the commit point when the oncoming
+// lane turns out blocked. With the body already outside, the held trajectory rule above applies.
 //
 // With lane borrowing the planner also keeps a clearance where it can: the
 // caller's band check (the footprint grown by borrow.pass_clearance_m) ranks
@@ -136,6 +143,7 @@ enum class ReplanReason
   kTrackingError,
   kCollision,
   kCycle,
+  kViewCleared,   ///< the held move out's stretch has been seen (D17)
 };
 
 const char * toString(ReplanReason r);
@@ -179,9 +187,13 @@ struct StepResult
   bool own_lane_blocked{false};
   double blocked_for_s{0.0};
   bool borrow_confirmed{false};
-  /// This cycle's confirming plan refused a move out because the oncoming lane beside the
-  /// obstacle is not in view (D15), and the rover stays in its lane.
-  bool waiting_for_view{false};
+  /// D17, with a view check: the held move out's stretch has not been seen, so its speed profile
+  /// stops at the commit point s_commit (NaN otherwise); and whether the rover stands there, held.
+  bool view_pending{false};
+  double s_commit{std::numeric_limits<double>::quiet_NaN()};
+  bool stopped_for_view{false};
+  /// This cycle the pending stretch was seen: the pass goes on with its normal profile.
+  bool view_cleared{false};
   /// This cycle a borrow was given up: blocked before the body left the own lane (D16).
   bool pass_given_up{false};
 };
@@ -211,8 +223,8 @@ public:
   /// One control cycle: pose in the path frame, measured speed and yaw rate. t_s: the time of
   /// this cycle in seconds (for the borrow confirmation); NaN: counted in control periods.
   /// in_band: the footprint grown by borrow.pass_clearance_m touches an obstacle (used only
-  /// with lane borrowing; empty: no band). in_view: the footprint at a pose is in view of the
-  /// sensor now (D15; used with lane borrowing for a new pass only; empty: no view rule).
+  /// with lane borrowing; empty: no band). in_view: the space under the footprint at a pose has
+  /// been seen (D17; used with lane borrowing for the move out of a pass; empty: no view rule).
   StepResult step(
     const Pose2 & pose, double v, double yaw_rate, const CollisionFn & collides,
     double t_s = std::numeric_limits<double>::quiet_NaN(),
@@ -226,6 +238,7 @@ public:
   bool hasTrajectory() const {return held_.valid;}
   const LaneCorridor & corridor() const {return corridor_;}
   bool borrowing() const {return borrowing_;}
+  bool viewPending() const {return view_pending_;}
 
   /// The held trajectory as poses from s_from on, every step metres, up to
   /// the horizon (at least min_length) and at most max_points.
@@ -248,6 +261,9 @@ private:
   bool blocked_{false};
   double blocked_since_s_{0.0};
   double blocked_station_{0.0};
+  // D17: the move out of the borrow has not been seen yet; its stretch ends at view_to_s_.
+  bool view_pending_{false};
+  double view_to_s_{0.0};
   double clock_s_{0.0};   // cycle time when the caller gives none
   Trajectory held_;
   bool new_path_{false};

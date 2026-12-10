@@ -36,7 +36,7 @@ add_library(${PROJECT_NAME}_core STATIC
   src/pure_pursuit.cpp
   src/frenet_pursuit.cpp
   src/control_period.cpp
-  src/scan_view.cpp
+  src/seen_space.cpp
   src/vehicle_model.cpp)
 set_target_properties(${PROJECT_NAME}_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(${PROJECT_NAME}_core PUBLIC

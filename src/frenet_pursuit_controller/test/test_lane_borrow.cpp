@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <functional>
 #include <map>
@@ -120,12 +121,19 @@ struct World
   /// the boxes present are the camera's world); otherwise every box is in it from the start.
   bool camera{false};
   camera::CameraParams camera_params;
-  /// With the camera: the controller gets the camera's view check (D15).
+  /// With the camera: the controller gets the view check of the camera's seen space (D17).
   bool view_rule{false};
+  /// The view comes late: once the rover has stood at the commit point for this long (> 0), the
+  /// camera becomes camera_late.
+  double late_after_stood_s{-1.0};
+  camera::CameraParams camera_late;
   /// The late box appears as soon as a borrow starts (instead of at appear_at_s).
   bool appear_on_borrow_start{false};
-  /// A view check that says "in view" until a borrow has started and "not in view" after it.
+  /// A view check that says "seen" until a borrow has started and "not seen" after it.
   bool view_lost_after_borrow_start{false};
+  /// Diagnostics: called at every plant sample with the controller and the camera (if any).
+  std::function<void(double t, const Pose2 & truth, const FrenetPursuit & ctrl,
+    const camera::CameraModel * cam)> inspect;
 };
 
 struct Pass
@@ -175,11 +183,27 @@ struct Pass
   double s_confirmed{kNaN};
   double s_borrow_start{kNaN};
   double v_borrow_start{kNaN};
-  int view_waits{0};
-  int view_refusals{0};
   int given_up{0};
   double s_given_up{kNaN};
   double max_corner_before_given_up{-1e9};
+  // D17: cycles whose held move out waits for the view (stops at the commit point), plans that
+  // found the stretch seen after waiting, the time stood at the commit point and where (true
+  // pose at the first such cycle, and the largest distance moved from it while still waiting),
+  // the commit point of the first wait, the largest body corner left of the own lane centre while
+  // the view was missing, the true offset and heading against the lane when the view cleared, and
+  // commanded stops (v 0) between the first confirming plan and the first return to the lane.
+  int view_pending_cycles{0};
+  int view_cleared{0};
+  double stood_for_view_s{0.0};
+  double t_first_stood{kNaN};
+  Pose2 stood_pose{kNaN, kNaN, kNaN};
+  double creep_m{0.0};
+  double s_commit{kNaN};
+  double max_corner_view_missing{-1e9};
+  double cleared_d{kNaN};
+  double cleared_heading_deg{kNaN};
+  double cleared_t{kNaN};
+  int zero_v_in_pass{0};
 };
 
 Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1e9)
@@ -240,12 +264,22 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         if (cam->due(t)) {
           cam->scan(t, truth, present);
         }
+        cam->updateSeen();
         if (cycles++ % 2 == 0) {
           cam->updateCostmap();
         }
       };
   }
   bool borrow_seen = false;
+  // D17 bookkeeping: the true pose and its offset and heading against the lane at the last
+  // sample, whether the view is missing now, the time of the previous cycle.
+  Pose2 last_true{0.0, 0.0, 0.0};
+  double last_d = 0.0;
+  double last_dyaw = 0.0;
+  bool view_missing_now = false;
+  double prev_cycle_t = -1.0;
+  bool in_confirmed_pass = false;
+  bool late_switched = false;
   if (world.view_lost_after_borrow_start) {
     sc.in_view = [&borrow_seen](double, double, double) {return !borrow_seen;};
   }
@@ -256,8 +290,52 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
   double prev_ts = -1.0;
   bool appeared = false;
   sc.on_result = [&out, &world, &jump_index, &rebuild, &in_pass, &borrowing_now, &borrow_seen,
-      &appeared, &present](double t, const StepResult & r) {
+      &appeared, &present, &last_true, &last_d, &last_dyaw, &view_missing_now, &prev_cycle_t,
+      &in_confirmed_pass, &late_switched, cam](double t, const StepResult & r) {
       borrowing_now = r.borrowing;
+      const double dt = prev_cycle_t >= 0.0 ? t - prev_cycle_t : 0.0;
+      prev_cycle_t = t;
+      view_missing_now = r.view_pending;
+      out.view_pending_cycles += r.view_pending ? 1 : 0;
+      if (r.view_pending && std::isnan(out.s_commit)) {
+        out.s_commit = r.s_commit;
+      }
+      if (r.view_cleared) {
+        if (out.view_cleared++ == 0) {
+          out.cleared_d = last_d;
+          out.cleared_heading_deg = last_dyaw * 180.0 / M_PI;
+          out.cleared_t = t;
+        }
+      }
+      if (r.stopped_for_view) {
+        if (std::isnan(out.t_first_stood)) {
+          out.t_first_stood = t;
+        }
+        // Where it stands: 1 s after the stop was commanded (the plant has come to rest).
+        if (std::isnan(out.stood_pose.x) && t - out.t_first_stood >= 1.0 - 1e-9) {
+          out.stood_pose = last_true;
+        }
+        out.stood_for_view_s += dt;
+      }
+      if (r.view_pending && !std::isnan(out.stood_pose.x)) {
+        out.creep_m = std::max(out.creep_m,
+            std::hypot(last_true.x - out.stood_pose.x, last_true.y - out.stood_pose.y));
+      }
+      if (cam && world.late_after_stood_s > 0.0 && !late_switched &&
+        out.stood_for_view_s >= world.late_after_stood_s)
+      {
+        cam->setParams(world.camera_late);
+        late_switched = true;
+      }
+      if (r.borrow_confirmed && std::isnan(out.s_confirmed)) {
+        in_confirmed_pass = true;
+      }
+      if (r.back_in_lane) {
+        in_confirmed_pass = false;
+      }
+      if (in_confirmed_pass && r.v <= 0.0) {
+        ++out.zero_v_in_pass;
+      }
       if (r.own_lane_blocked && std::isnan(out.s_first_blocked)) {
         out.s_first_blocked = r.s;
       }
@@ -268,8 +346,6 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         out.s_borrow_start = r.s;
         out.v_borrow_start = r.v;
       }
-      out.view_waits += r.waiting_for_view ? 1 : 0;
-      out.view_refusals += r.plan_stats.move_out_view_refusals;
       if (r.pass_given_up && out.given_up++ == 0) {
         out.s_given_up = r.s;
       }
@@ -330,6 +406,9 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
       hint = nearestTrue(truth, p.x, p.y, hint);
       const auto & tc = truth[hint];
       const double d = signedOffset(tc, p.x, p.y);
+      last_true = p;
+      last_d = d;
+      last_dyaw = normalizeAngle(p.yaw - tc.theta);
       if (d > out.max_d) {
         out.max_d = d;
         out.s_at_max_d = tc.s;
@@ -344,6 +423,9 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         out.min_corner = std::min(out.min_corner, dc);
         if (out.given_up == 0) {
           out.max_corner_before_given_up = std::max(out.max_corner_before_given_up, dc);
+        }
+        if (view_missing_now) {
+          out.max_corner_view_missing = std::max(out.max_corner_view_missing, dc);
         }
       }
       double body_now = 1e9;
@@ -389,6 +471,9 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         appeared = true;
       }
       out.end_s = tc.s;
+      if (world.inspect) {
+        world.inspect(ts, p, ctrl, cam.get());
+      }
     };
   out.r = run(sc, cfg, &out.end);
   return out;
@@ -836,11 +921,11 @@ void lateBoxSweep(
           periodLabel(period, seed).c_str());
         // One line per run, to compare runs between versions of the planner.
         std::printf("[late run] %s: %s, end s %.3f, d max %+.3f, corners %+.3f .. %+.3f, body "
-          "%s, circle %s (%d hits), borrows %d/%d, band counts %d, held %d/%d, ways back "
-          "refused %d\n", trace, p.r.finished ? "goal" : "STOP", p.end_s, p.max_d, p.min_corner,
-          p.max_corner, clearanceText(p.min_body_clearance).c_str(),
+          "%s, circle %s (%d hits), borrows %d/%d, given up %d, band counts %d, held %d/%d, ways "
+          "back refused %d\n", trace, p.r.finished ? "goal" : "STOP", p.end_s, p.max_d,
+          p.min_corner, p.max_corner, clearanceText(p.min_body_clearance).c_str(),
           clearanceText(p.min_circle_clearance).c_str(), p.circle_hits, p.borrow_starts, p.backs,
-          p.band_counted, p.held_kept, p.held_stops, p.way_back_refusals);
+          p.given_up, p.band_counted, p.held_kept, p.held_stops, p.way_back_refusals);
         SCOPED_TRACE(trace);
         if (offRoad(p) || (touches(p) && !touches(v1))) {
           printPass(std::string("[late] ") + trace, p);
@@ -1232,10 +1317,11 @@ TEST(LaneBorrow, BlockedLaneSlowsToTheBorrowSpeed)
   EXPECT_NEAR(t.profile.sStop(), v1.profile.sStop(), 1e-9);
   // On the profile's grid (0.05 m from the start here; between its points v^2 is linear).
   const double dec = cfg.controller.planner.speed.decel_max;
+  const double v_pass = cfg.controller.borrow.max_speed_mps;
   double worst = -1e9;
   for (int k = 0; start.s + 0.05 * k < t.profile.sStop() - 1e-9; ++k) {
     const double x = 0.05 * k;
-    const double bound = std::max(0.30, std::sqrt(std::max(0.0,
+    const double bound = std::max(v_pass, std::sqrt(std::max(0.0,
         start.v * start.v - 2.0 * dec * x)));
     worst = std::max(worst, t.profile.speedAt(start.s + x) - bound);
   }
@@ -1245,7 +1331,9 @@ TEST(LaneBorrow, BlockedLaneSlowsToTheBorrowSpeed)
     t.profile.speedAt(start.s + 1.0), v1.profile.speedAt(start.s + 1.0),
     t.profile.sStop() - start.s, worst);
   EXPECT_LE(worst, 1e-6);
-  EXPECT_NEAR(t.profile.speedAt(start.s + 1.0), 0.30, 1e-6);
+  // Down to the pass speed (0.50 m/s) 0.625 m ahead: (2.0^2 - 0.5^2) / (2 x 3.0).
+  EXPECT_NEAR(t.profile.speedAt(start.s + 1.0), v_pass, 1e-6);
+  EXPECT_NEAR(t.profile.speedAt(start.s + 0.5), 1.0, 1e-6);
   EXPECT_GT(v1.profile.speedAt(start.s + 1.0), 1.0);
 }
 
@@ -1419,6 +1507,73 @@ TEST(LaneBorrow, MoveOutNeedsRoomBeforeTheBox)
       EXPECT_FALSE(ok);
     }
   }
+}
+
+// The move outs at the pass speed (borrow_max_speed_mps 0.50 m/s against the 0.30 m/s before):
+// which lateral lengths stay within D13 (a)'s share of the curvature limit and within the
+// lateral acceleration limit (D10, the candidate's own curvature). Moves from the lane centre
+// (d, d', d'' = 0) to the pass offsets 0.35 to 0.45 m, on a straight, the forward lane's half
+// circle (left curve, r 2.2 m) and the backward lane's (right curve, r 1.8 m); the lateral
+// length S of horizon T as the planner makes it: the distance the capped profile covers in T,
+// at most T x lateral_length_speed_mps (0.30 m/s in the simulator's file; none in the rover's,
+// where the target speed 0.30 m/s is below the cap, so nothing changes there).
+TEST(LaneBorrow, MoveOutLimitsAtThePassSpeed)
+{
+  const PlannerParams pp;
+  const double kmax = pp.max_curvature;
+  const double share = LaneBorrowParams{}.move_out_curvature_share;
+  const double a_max = pp.speed.lateral_accel_max;
+  struct Geometry
+  {
+    const char * name;
+    double kappa;
+  };
+  const Geometry geos[] = {{"straight", 0.0}, {"forward half circle", 1.0 / 2.2},
+    {"backward half circle", -1.0 / 1.8}};
+  int newly_refused = 0;
+  for (const auto & g : geos) {
+    for (const double d_end : {0.35, 0.40, 0.45}) {
+      std::string taken_03, taken_05;
+      for (double T = pp.horizon_min_s; T <= pp.horizon_max_s + 1e-9; T += pp.horizon_step_s) {
+        // The simulator's file: S = min(v T, 0.30 T); the same at both pass speeds.
+        const double S03 = std::max(pp.min_lateral_length_m, std::min(0.30 * T, 0.30 * T));
+        const double S05 = std::max(pp.min_lateral_length_m, std::min(0.50 * T, 0.30 * T));
+        const auto peak = [&](double S) {
+            const QuinticPolynomial q = QuinticPolynomial::fit(0.0, 0.0, 0.0, d_end, 0.0, 0.0, S);
+            RefPoint r;
+            r.kappa = g.kappa;
+            double k = 0.0;
+            for (int i = 0; i <= 200; ++i) {
+              const double x = S * i / 200.0;
+              k = std::max(k, std::fabs(frenetCurvature(r, q.p(x), q.dp(x), q.ddp(x))));
+            }
+            return k;
+          };
+        const double k03 = peak(S03);
+        const double k05 = peak(S05);
+        const bool ok03 = k03 <= share * kmax + 1e-9 && 0.30 * 0.30 * k03 <= a_max;
+        const bool ok05 = k05 <= share * kmax + 1e-9 && 0.50 * 0.50 * k05 <= a_max;
+        char b[32];
+        std::snprintf(b, sizeof(b), " %.2f", S05);
+        if (ok03) {
+          taken_03 += b;
+        }
+        if (ok05) {
+          taken_05 += b;
+        }
+        if (ok03 && !ok05) {
+          ++newly_refused;
+        }
+        std::printf("[pass speed] %-20s d_end %.2f T %.1f S %.2f m: |k| %.2f (%3.0f %% of the "
+          "limit), lateral acceleration %.2f m/s^2 at 0.30 m/s, %.2f at 0.50 m/s: %s / %s\n",
+          g.name, d_end, T, S05, k05, 100 * k05 / kmax, 0.09 * k03, 0.25 * k05,
+          ok03 ? "taken" : "refused", ok05 ? "taken" : "refused");
+      }
+      std::printf("[pass speed] %-20s d_end %.2f: lengths taken at 0.30 m/s:%s | at 0.50 m/s:%s\n",
+        g.name, d_end, taken_03.c_str(), taken_05.c_str());
+    }
+  }
+  EXPECT_EQ(newly_refused, 0);
 }
 
 // Planning time of one re-plan with 143 candidates and both footprints (the circle and the
@@ -1723,8 +1878,9 @@ TEST_F(LaneBorrowSimSpeed, DISABLED_CheckLengthSweep)
 #endif  // NAV2_CONFIG_DIR
 
 // ------------------------------------------------------------------------------------------------
-// The view rule (D15) and giving up a blocked pass (D16), with the camera model (camera_model.hpp):
-// the costmap holds only what the camera has seen, and the same scans answer the view check.
+// The view rule (D17: a memory of seen space and a hold at the commit point) and giving up a
+// blocked pass (D16), with the camera model (camera_model.hpp): the costmap holds only what the
+// camera has seen, and the same scans feed the seen space.
 
 namespace
 {
@@ -1791,36 +1947,57 @@ double gapTo(double s_near, double s)
   return std::isnan(s) ? kNaN : s_near - s;
 }
 
-std::string gapText(double v)
+std::string num(double v, const char * fmt = "%5.2f")
 {
   if (std::isnan(v)) {
     return "  -  ";
   }
-  char b[16];
-  std::snprintf(b, sizeof(b), "%5.2f", v);
+  char b[24];
+  std::snprintf(b, sizeof(b), fmt, v);
   return b;
 }
 
 void printViewRun(const std::string & label, const Pass & p, double s_near)
 {
-  std::printf("%-44s %s | gap to the near face: first blocked %s, confirmed %s, borrow start %s "
-    "m | %d plans waited for the view (%d moves out refused), %d given up | borrows %d/%d | d max "
-    "%+.3f m, corners %+.3f .. %+.3f m (before a give-up %+.3f) | body %s, circle %s (%d hits) | "
-    "end s %.2f\n", label.c_str(), p.r.finished ? "goal" : "STOP",
-    gapText(gapTo(s_near, p.s_first_blocked)).c_str(), gapText(gapTo(s_near, p.s_confirmed)).c_str(),
-    gapText(gapTo(s_near, p.s_borrow_start)).c_str(), p.view_waits, p.view_refusals, p.given_up,
-    p.borrow_starts, p.backs, p.max_d, p.min_corner, p.max_corner, p.max_corner_before_given_up,
+  std::printf("%-46s %s | gap to the near face: first blocked %s, confirmed %s, borrow start %s, "
+    "commit point %s m | view missing %d cycles, max corner then %s m, stood %.2f s (creep %.4f "
+    "m), cleared %d (at d %s m, heading %s deg) | %d given up | borrows %d/%d | d max %+.3f m, "
+    "corners %+.3f .. %+.3f m | body %s, circle %s (%d hits) | v 0 in the pass %d | end s %.2f\n",
+    label.c_str(), p.r.finished ? "goal" : "STOP",
+    num(gapTo(s_near, p.s_first_blocked)).c_str(), num(gapTo(s_near, p.s_confirmed)).c_str(),
+    num(gapTo(s_near, p.s_borrow_start)).c_str(), num(gapTo(s_near, p.s_commit)).c_str(),
+    p.view_pending_cycles, num(p.view_pending_cycles > 0 ? p.max_corner_view_missing : kNaN,
+    "%+.3f").c_str(), p.stood_for_view_s, p.creep_m, p.view_cleared,
+    num(p.cleared_d, "%+.3f").c_str(), num(p.cleared_heading_deg, "%+.1f").c_str(), p.given_up,
+    p.borrow_starts, p.backs, p.max_d, p.min_corner, p.max_corner,
     clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_circle_clearance).c_str(),
-    p.circle_hits, p.end_s);
+    p.circle_hits, p.zero_v_in_pass, p.end_s);
 }
 
-/// Both lanes blocked on the east half circle with the camera model: (1) as before this change
-/// (no view check, no giving up), (2) D15 + D16, (3) D15 alone, (4) D16 alone, and version 1 (no
-/// lane borrowing) with the same camera. Returns how many runs of (1) left the own lane.
+/// Which rule ended a run that did not reach the goal.
+const char * endedBy(const Pass & p)
+{
+  if (p.r.finished) {
+    return "goal";
+  }
+  if (p.given_up > 0) {
+    return "D16 (pass given up)";
+  }
+  if (p.borrow_starts == 0) {
+    return "version 1's stop (no move out)";
+  }
+  if (p.view_pending_cycles > 0 && p.view_cleared == 0) {
+    return "waiting at the commit point (D17)";
+  }
+  return "other";
+}
+
+/// Both lanes blocked on the east half circle with the camera model: (1) without the view rule
+/// and D16 (before both), (2) D17 + D16, (3) D17 alone, (4) D16 alone, and version 1 (no lane
+/// borrowing) with the same camera. Returns how many runs of (1) left the own lane.
 int bothLanesOnTheArcWithTheCamera(
   const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
-  const std::vector<unsigned> & seeds, double stop_grid,
-  const camera::CameraParams & cam = camera::CameraParams())
+  const std::vector<unsigned> & seeds, const camera::CameraParams & cam = camera::CameraParams())
 {
   const Scenario sc = [] {
       Scenario s = halfCircle();
@@ -1830,6 +2007,9 @@ int bothLanesOnTheArcWithTheCamera(
   const double s_near = kArcBoxS - 0.1;
   int old_out = 0;
   int runs = 0;
+  std::map<std::string, int> ended;
+  double corner_max = -1e9;
+  double body_min = 1e9;
   for (const double period : kPeriods) {
     for (const unsigned seed : seeds) {
       const SimConfig base = config(seed, period);
@@ -1838,30 +2018,43 @@ int bothLanesOnTheArcWithTheCamera(
       const Pass old = drive(sc, withoutGiveUp(rules),
           cameraWorld(bothLanesOnTheArc(), false, cam));
       const Pass both = drive(sc, rules, cameraWorld(bothLanesOnTheArc(), true, cam));
-      const Pass d15 = drive(sc, withoutGiveUp(rules), cameraWorld(bothLanesOnTheArc(), true, cam));
+      const Pass d17 = drive(sc, withoutGiveUp(rules), cameraWorld(bothLanesOnTheArc(), true, cam));
       const Pass d16 = drive(sc, rules, cameraWorld(bothLanesOnTheArc(), false, cam));
       const std::string pl = periodLabel(period, seed);
       printViewRun("[" + tag + " both, before] " + pl, old, s_near);
-      printViewRun("[" + tag + " both, D15+D16] " + pl, both, s_near);
-      printViewRun("[" + tag + " both, D15 only] " + pl, d15, s_near);
+      printViewRun("[" + tag + " both, D17+D16] " + pl, both, s_near);
+      printViewRun("[" + tag + " both, D17 only] " + pl, d17, s_near);
       printViewRun("[" + tag + " both, D16 only] " + pl, d16, s_near);
       printViewRun("[" + tag + " both, version 1] " + pl, v1, s_near);
+      std::printf("      D17+D16 ended by %s; version 1 end s %.2f\n", endedBy(both), v1.end_s);
       SCOPED_TRACE(tag + " " + pl);
       ++runs;
+      ++ended[endedBy(both)];
+      corner_max = std::max(corner_max, both.max_corner);
+      body_min = std::min(body_min, both.min_body_clearance);
       old_out += old.max_corner > kCentreLineFace ? 1 : 0;
-      // With the rules: never out of the own lane, the stop of version 1, nothing touched.
-      expectStop(both, v1, period, 0.30, stop_grid);
-      EXPECT_EQ(both.given_up, 0);
-      // Each rule alone keeps the body in the own lane here too.
-      EXPECT_LE(d15.max_corner, kCentreLineFace);
-      EXPECT_EQ(d15.borrow_starts, 0);
+      // With the rules: the body never leaves the own lane, nothing is touched, the rover ends
+      // stopped before its box.
+      EXPECT_FALSE(both.r.finished);
+      EXPECT_LE(both.max_corner, kCentreLineFace);
+      EXPECT_FALSE(touches(both));
+      EXPECT_FALSE(offRoad(both));
+      EXPECT_LT(both.end_s, s_near);
+      expectSafeCommands(both);
+      EXPECT_FALSE(touches(v1));
+      // D16 alone keeps the body in the own lane here too.
       EXPECT_LE(d16.max_corner, kCentreLineFace);
       EXPECT_FALSE(touches(d16));
       EXPECT_FALSE(touches(old));
     }
   }
-  std::printf("[%s both] before this change the body left the own lane in %d of %d runs\n",
-    tag.c_str(), old_out, runs);
+  std::string how;
+  for (const auto & [k, n] : ended) {
+    how += " " + k + ": " + std::to_string(n) + ";";
+  }
+  std::printf("[%s both] D17+D16: %d runs, corners up to %+.3f m, body %s from the boxes; ended "
+    "by%s before both rules the body left the own lane in %d of %d runs\n", tag.c_str(), runs,
+    corner_max, clearanceText(body_min).c_str(), how.c_str(), old_out, runs);
   return old_out;
 }
 
@@ -1873,42 +2066,77 @@ struct ViewPassCase
   double s_near;
   double s_far;
   std::vector<std::vector<Point2>> zones;
+  /// The camera cut so that it cannot see the oncoming lane beside the box: the part of it
+  /// beyond the centre line within 0.6 m of the box's centre (from 0.5 m before the box's near
+  /// face; cut_near), or all of it (cut_all).
+  camera::CutFn cut_near;
+  camera::CutFn cut_all;
+  /// With the nominal camera the stretch comes into view in every run (false: on the forward
+  /// lane's half circle a cell at the oncoming lane's inner edge beside the box may stay unseen,
+  /// Findings 16, and the rover then waits at the commit point).
+  bool always_seen{true};
 };
 
 std::vector<ViewPassCase> viewPassCases()
 {
   return {
-    {"straight", straight(10.0), obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2), 4.9, 5.1, {}},
+    {"straight", straight(10.0), obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2), 4.9, 5.1, {},
+      camera::cutNear(5.0, 0.0, 0.6, [](double, double y) {return y > 0.20;}),
+      camera::cutAbove(0.20)},
     {"forward half circle", halfCircle(), obstacles::box(2.5 + 2.2, 0.0, M_PI / 2.0, 0.2, 0.2),
-      kArcBoxS - 0.1, kArcBoxS + 0.1, hall::noBorrowZones()},
+      kArcBoxS - 0.1, kArcBoxS + 0.1, hall::noBorrowZones(),
+      camera::cutNear(4.7, 0.0, 0.6, [](double x, double y) {
+        return std::hypot(x - 2.5, y) < 2.0;
+      }), camera::cutCircle(2.5, 0.0, 2.0, true), false},
     {"backward half circle", backwardHalfCircle(),
       obstacles::box(2.5 + 1.8, 0.0, M_PI / 2.0, 0.2, 0.2), kBackArcBoxS - 0.1,
-      kBackArcBoxS + 0.1, hall::noBorrowZones()},
+      kBackArcBoxS + 0.1, hall::noBorrowZones(),
+      camera::cutNear(4.3, 0.0, 0.6, [](double x, double y) {
+        return std::hypot(x - 2.5, y) > 2.0;
+      }), camera::cutCircle(2.5, 0.0, 2.0, false)},
   };
 }
 
-/// One box in the own lane with the camera model and the rules, every case, period and seed: a
-/// line per run and a summary per case (the table of the design).
+/// One box in the own lane with the camera model, every case, period and seed, with the view rule
+/// and without it: a line per run and a summary per case (the table of the design). With the rule
+/// every run must pass; where the stretch was seen before the move out (no wait), the commanded
+/// speed never goes to 0 between the confirmation and the end of the pass; while the view is
+/// missing the body stays inside the own lane.
 void viewPasses(
   const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
-  const std::vector<unsigned> & seeds, bool expect_all_pass,
-  const camera::CameraParams & cam = camera::CameraParams())
+  const std::vector<unsigned> & seeds, const camera::CameraParams & cam = camera::CameraParams())
 {
   for (const auto & c : viewPassCases()) {
-    int pass = 0;
-    int runs = 0;
+    int pass = 0, pass_off = 0, runs = 0, waited = 0, stood = 0;
     double conf_min = 1e9, conf_max = -1e9, start_min = 1e9, start_max = -1e9;
-    int waits = 0;
+    double stood_max = 0.0, corner_missing = -1e9, body_min = 1e9, corner_max = -1e9;
+    double cd_min = 1e9, cd_max = -1e9, ch_min = 1e9, ch_max = -1e9;
     for (const double period : kPeriods) {
       for (const unsigned seed : seeds) {
         const SimConfig cfg = withBorrow(config(seed, period), c.zones);
         const Pass p = drive(c.sc, cfg, cameraWorld({c.box}, true, cam), c.s_far);
+        const Pass off = drive(c.sc, cfg, cameraWorld({c.box}, false, cam), c.s_far);
         const std::string pl = periodLabel(period, seed);
         printViewRun("[" + tag + " view pass] " + c.name + " " + pl, p, c.s_near);
+        printViewRun("[" + tag + " no view rule] " + c.name + " " + pl, off, c.s_near);
         SCOPED_TRACE(tag + " " + c.name + " " + pl);
         ++runs;
         pass += p.r.finished ? 1 : 0;
-        waits += p.view_waits;
+        pass_off += off.r.finished ? 1 : 0;
+        waited += p.view_pending_cycles > 0 ? 1 : 0;
+        stood += p.stood_for_view_s > 0.0 ? 1 : 0;
+        stood_max = std::max(stood_max, p.stood_for_view_s);
+        body_min = std::min(body_min, p.min_body_clearance);
+        corner_max = std::max(corner_max, p.max_corner);
+        if (p.view_pending_cycles > 0) {
+          corner_missing = std::max(corner_missing, p.max_corner_view_missing);
+        }
+        if (!std::isnan(p.cleared_d)) {
+          cd_min = std::min(cd_min, p.cleared_d);
+          cd_max = std::max(cd_max, p.cleared_d);
+          ch_min = std::min(ch_min, p.cleared_heading_deg);
+          ch_max = std::max(ch_max, p.cleared_heading_deg);
+        }
         const double gc = gapTo(c.s_near, p.s_confirmed);
         const double gs = gapTo(c.s_near, p.s_borrow_start);
         if (!std::isnan(gc)) {
@@ -1919,162 +2147,214 @@ void viewPasses(
           start_min = std::min(start_min, gs);
           start_max = std::max(start_max, gs);
         }
-        // Always: nothing touched, never off the road, no command reverses, crawls or exceeds
-        // the curvature limit; a run that does not pass stops in its lane.
+        if (c.always_seen) {
+          EXPECT_TRUE(p.r.finished);
+        }
         EXPECT_FALSE(touches(p));
         EXPECT_FALSE(offRoad(p));
         expectSafeCommands(p);
+        EXPECT_GE(p.borrow_starts, 1);
         if (p.r.finished) {
-          EXPECT_GE(p.borrow_starts, 1);
           EXPECT_EQ(p.borrow_starts, p.backs);
         } else {
+          // Waiting at the commit point: the stretch never seen, the body inside the own lane.
+          EXPECT_GT(p.view_pending_cycles, 0);
+          EXPECT_EQ(p.view_cleared, 0);
+          EXPECT_GT(p.stood_for_view_s, 0.0);
           EXPECT_LE(p.max_corner, kCentreLineFace);
-          EXPECT_EQ(p.borrow_starts, 0);
         }
-        if (expect_all_pass) {
-          EXPECT_TRUE(p.r.finished);
+        if (p.view_pending_cycles == 0) {
+          EXPECT_EQ(p.zero_v_in_pass, 0);
+        } else {
+          EXPECT_LE(p.max_corner_view_missing, kCentreLineFace);
         }
+        // Without the rule as before it (unseen space counts as free).
+        EXPECT_FALSE(touches(off));
+        EXPECT_FALSE(offRoad(off));
       }
     }
-    std::printf("[%s view pass] %s: %d of %d pass | gap at the first confirming plan %s..%s m, "
-      "at the borrow start %s..%s m | %d plans waited for the view\n", tag.c_str(),
-      c.name.c_str(), pass, runs, gapText(conf_min > 1e8 ? kNaN : conf_min).c_str(),
-      gapText(conf_max < -1e8 ? kNaN : conf_max).c_str(),
-      gapText(start_min > 1e8 ? kNaN : start_min).c_str(),
-      gapText(start_max < -1e8 ? kNaN : start_max).c_str(), waits);
+    std::printf("[%s view pass] %s: %d of %d pass (without the rule %d) | gap at the first "
+      "confirming plan %s..%s m, at the borrow start %s..%s m | %d waited for the view, %d stood "
+      "at the commit point (up to %.2f s), body corner while the view was missing up to %s m | "
+      "seen at d %s..%s m, heading %s..%s deg | corners up to %+.3f m, body %s\n", tag.c_str(),
+      c.name.c_str(), pass, runs, pass_off, num(conf_min > 1e8 ? kNaN : conf_min).c_str(),
+      num(conf_max < -1e8 ? kNaN : conf_max).c_str(), num(start_min > 1e8 ? kNaN : start_min).c_str(),
+      num(start_max < -1e8 ? kNaN : start_max).c_str(), waited, stood, stood_max,
+      num(corner_missing < -1e8 ? kNaN : corner_missing, "%+.3f").c_str(),
+      num(cd_min > 1e8 ? kNaN : cd_min, "%+.3f").c_str(),
+      num(cd_max < -1e8 ? kNaN : cd_max, "%+.3f").c_str(),
+      num(ch_min > 1e8 ? kNaN : ch_min, "%+.1f").c_str(),
+      num(ch_max < -1e8 ? kNaN : ch_max, "%+.1f").c_str(), corner_max,
+      clearanceText(body_min).c_str());
   }
 }
 
-/// The room a move out needs: base_link on the lane centre at 0.30 m/s (D11's speed), the box
-/// fully in the costmap, a scan of it from the rover's pose; the gaps to the near face (every
-/// 0.05 m from 0.30 to 2.70 m) at which the confirming plan moves out, without and with the view
-/// check. Printed as the ranges of gaps that move out.
-void roomForAMoveOut(const std::string & tag, const SimConfig & base)
+/// The camera cut so that it never sees the oncoming lane beside the box (every case; the cut is
+/// the part beyond the centre line within 0.6 m of the box's centre, or with all the whole
+/// region beyond the centre line: above it on the straight, inside it on the forward lane's half
+/// circle, outside it on the backward lane's): the rover stands at the commit point for 30 s of
+/// model time, its body in the own lane, without creeping, with the state set; with late > 0 the
+/// nominal camera takes over once it has stood that long, and the rover then passes.
+void viewMissing(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  const std::vector<unsigned> & seeds, double late, bool all = false)
 {
   for (const auto & c : viewPassCases()) {
-    const SimConfig cfg = withBorrow(base, c.zones);
-    ReferenceLine ref;
-    ASSERT_EQ(ref.build(hall::routePath(c.sc.route), ReferenceLineParams{}), "");
-    LaneCorridor corridor;
-    corridor.build(ref, cfg.controller.borrow, true);
-    FrenetPlanner planner(cfg.controller.planner);
-    obstacles::Grid grid(-6.0, -6.0, 18.0, 6.0);
-    grid.add(c.box);
-    const CollisionFn circle = [&grid](double x, double y, double) {return grid.circleHits(x, y);};
-    const double band_r = obstacles::kRobotRadius + cfg.controller.borrow.pass_clearance_m;
-    const CollisionFn band = [&grid, band_r](double x, double y, double) {
-        return grid.circleHits(x, y, band_r);
-      };
-    std::string without, with;
-    for (int i = 0; i <= 48; ++i) {
-      const double gap = 0.30 + 0.05 * i;
-      FrenetState start;
-      start.s = c.s_near - gap;
-      start.v = 0.30;
-      PlanStats own;
-      planner.plan(ref, start, 0.30, ref.length(), circle, &own, &corridor, false, band);
-      if (!own.own_lane_blocked) {
-        continue;
-      }
-      const RefPoint rp = ref.at(start.s);
-      camera::CameraModel cam;
-      cam.scan(0.0, {rp.x, rp.y, rp.theta}, {c.box});
-      // Why poses are not in view, and where they lie from base_link (along its heading).
-      std::map<std::string, int> why;
-      double ahead_min = 1e9;
-      double ahead_max = -1e9;
-      const ViewFn in_view = [&](double x, double y, double) {
-          const auto & sp = cam.sensor();
-          const double cs = std::cos(sp.yaw);
-          const double sn = std::sin(sp.yaw);
-          const ScanViewResult v = scanViewOfCircle(cam.rays(),
-              cs * (x - sp.x) + sn * (y - sp.y), -sn * (x - sp.x) + cs * (y - sp.y),
-              cam.params().footprint_radius_m, cam.params().view_max_range_m);
-          if (v != ScanViewResult::kInView) {
-            ++why[toString(v)];
-            const double ahead = std::cos(rp.theta) * (x - rp.x) + std::sin(rp.theta) * (y - rp.y);
-            ahead_min = std::min(ahead_min, ahead);
-            ahead_max = std::max(ahead_max, ahead);
-          }
-          return v == ScanViewResult::kInView;
-        };
-      const double view_to = own.first_contact_s + cfg.controller.borrow.view_beyond_contact_m;
-      const auto moves_out = [&](const ViewFn & v) {
-          const Trajectory t = planner.plan(ref, start, 0.30, ref.length(), circle, nullptr,
-              &corridor, true, band, v, view_to);
-          return !t.obstacle_stop && !corridor.contains(ref, start.s, t.d_end, 0.0, false);
-        };
-      char b[16];
-      std::snprintf(b, sizeof(b), " %.2f", gap);
-      const bool plain = moves_out(ViewFn());
-      if (plain) {
-        without += b;
-      }
-      if (moves_out(in_view)) {
-        with += b;
-      } else if (plain) {
-        std::string reasons;
-        for (const auto & [k, n] : why) {
-          reasons += " " + k + " " + std::to_string(n) + ";";
+    double corner_max = -1e9, creep_max = 0.0, stood_min = 1e9, stood_max = 0.0;
+    double gap_min = 1e9, gap_max = -1e9, body_min = 1e9;
+    int ok = 0, runs = 0;
+    for (const double period : kPeriods) {
+      for (const unsigned seed : seeds) {
+        camera::CameraParams cut;
+        cut.cut = all ? c.cut_all : c.cut_near;
+        World world = cameraWorld({c.box}, true, cut);
+        world.late_after_stood_s = late;
+        Scenario sc = c.sc;
+        sc.t_max = late > 0.0 ? 80.0 : (c.s_near - 1.5) / 0.30 + 45.0;
+        const Pass p = drive(sc, withBorrow(config(seed, period), c.zones), world, c.s_far);
+        const std::string pl = periodLabel(period, seed);
+        printViewRun("[" + tag + (late > 0.0 ? " view late" : " never seen") +
+          (all ? ", all cut] " : "] ") + c.name + " " + pl, p, c.s_near);
+        SCOPED_TRACE(tag + " " + c.name + " " + pl);
+        ++runs;
+        corner_max = std::max(corner_max, p.max_corner_view_missing);
+        creep_max = std::max(creep_max, p.creep_m);
+        stood_min = std::min(stood_min, p.stood_for_view_s);
+        stood_max = std::max(stood_max, p.stood_for_view_s);
+        body_min = std::min(body_min, p.min_body_clearance);
+        const double g = gapTo(c.s_near, p.s_commit);
+        if (!std::isnan(g)) {
+          gap_min = std::min(gap_min, g);
+          gap_max = std::max(gap_max, g);
         }
-        std::printf("[%s room] %s gap %.2f m: moves out refused, first poses not in view %.2f to "
-          "%.2f m ahead of base_link |%s\n", tag.c_str(), c.name.c_str(), gap, ahead_min,
-          ahead_max, reasons.c_str());
+        EXPECT_FALSE(touches(p));
+        EXPECT_FALSE(offRoad(p));
+        expectSafeCommands(p);
+        EXPECT_EQ(p.given_up, 0);
+        EXPECT_GT(p.view_pending_cycles, 0);
+        EXPECT_LE(p.max_corner_view_missing, kCentreLineFace);
+        if (late > 0.0 && all) {
+          // The whole oncoming lane cut until then: the first poses of the move out, beside the
+          // rover by now, were never in the scan and cannot be seen from the commit point.
+          ok += !p.r.finished && p.view_cleared == 0 ? 1 : 0;
+        } else if (late > 0.0 && !c.always_seen && !p.r.finished) {
+          // The forward lane's half circle: the stretch's cells at the oncoming lane's inner edge
+          // stay outside the scan from the commit point (Findings 16): the rover keeps waiting.
+          EXPECT_EQ(p.view_cleared, 0);
+          EXPECT_LE(p.max_corner, kCentreLineFace);
+        } else if (late > 0.0) {
+          EXPECT_GE(p.stood_for_view_s, late - 1e-6);
+          EXPECT_EQ(p.view_cleared, 1);
+          EXPECT_TRUE(p.r.finished);
+          EXPECT_EQ(p.borrow_starts, p.backs);
+          ok += p.r.finished && !touches(p) && !offRoad(p) ? 1 : 0;
+        } else {
+          EXPECT_FALSE(p.r.finished);
+          EXPECT_EQ(p.view_cleared, 0);
+          EXPECT_GE(p.stood_for_view_s, 30.0);
+          EXPECT_LT(p.creep_m, 0.005);
+          EXPECT_LE(p.max_corner, kCentreLineFace);
+          ok += !p.r.finished && p.stood_for_view_s >= 30.0 && p.creep_m < 0.005 &&
+            p.max_corner <= kCentreLineFace ? 1 : 0;
+        }
       }
     }
-    std::printf("[%s room] %s: gaps (m) with a move out, own lane blocked at 0.30 m/s:\n"
-      "      without the view rule:%s\n      with the view rule:   %s\n", tag.c_str(),
-      c.name.c_str(), without.c_str(), with.empty() ? " none" : with.c_str());
+    std::printf("[%s %s%s] %s: %d of %d as required | commit point %s..%s m before the near face | "
+      "stood %.1f..%.1f s, creep up to %.4f m | body corner while the view was missing up to %s m "
+      "| body %s from the box\n", tag.c_str(), late > 0.0 ? "view late" : "never seen",
+      all ? ", all cut" : "",
+      c.name.c_str(), ok, runs, num(gap_min > 1e8 ? kNaN : gap_min).c_str(),
+      num(gap_max < -1e8 ? kNaN : gap_max).c_str(), stood_min, stood_max, creep_max,
+      num(corner_max < -1e8 ? kNaN : corner_max, "%+.3f").c_str(), clearanceText(body_min).c_str());
   }
 }
 
 }  // namespace
 
-// The geometry of the view check (scan_view.hpp) on a hand-made scan.
-TEST(LaneBorrowView, ScanViewOfACircle)
+// The seen space (seen_space.hpp): the conventions of a ray, the footprint, the memory and the
+// window, and the time one scan takes to mark (640 rays that see nothing within 2.5 m, the most
+// cells a scan of the camera can mark).
+TEST(LaneBorrowView, SeenSpaceMarksAndForgets)
 {
+  using frenet_pursuit_controller::SeenSpace;
+  SeenSpace g(0.05, 160);
   ScanRays scan;
   scan.angle_min = -40.0 * M_PI / 180.0;
   scan.angle_increment = 80.0 * M_PI / 180.0 / 639.0;
+  scan.range_min = 0.1;
+  scan.range_max = 20.0;
   scan.ranges.assign(640, std::numeric_limits<float>::infinity());
-  const double r = 0.22;
-  EXPECT_EQ(scanViewOfCircle(scan, 1.0, 0.0, r, 2.5), ScanViewResult::kInView);
-  EXPECT_EQ(scanViewOfCircle(scan, 2.6, 0.0, r, 2.5), ScanViewResult::kTooFar);
-  EXPECT_EQ(scanViewOfCircle(scan, 0.1, 0.05, r, 2.5), ScanViewResult::kSensorInside);
-  // Bearing 30 deg at 1.0 m: half angle 12.7 deg, the interval ends at 42.7 deg.
-  EXPECT_EQ(scanViewOfCircle(scan, std::cos(0.5236), std::sin(0.5236), r, 2.5),
-    ScanViewResult::kOutsideAngles);
-  // A ray towards the circle ends 0.5 m out (the near edge at 0.78 m): blocked; at 0.80 m it
-  // reaches; NaN does not.
-  const int mid = 320;
-  scan.ranges[mid] = 0.5f;
-  EXPECT_EQ(scanViewOfCircle(scan, 1.0, 0.0, r, 2.5), ScanViewResult::kBlocked);
-  scan.ranges[mid] = 0.80f;
-  EXPECT_EQ(scanViewOfCircle(scan, 1.0, 0.0, r, 2.5), ScanViewResult::kInView);
-  scan.ranges[mid] = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_EQ(scanViewOfCircle(scan, 1.0, 0.0, r, 2.5), ScanViewResult::kNaNRay);
-  // A ray outside the bearing interval does not matter.
-  scan.ranges[mid] = 0.5f;
-  EXPECT_EQ(scanViewOfCircle(scan, 1.0, 0.45, r, 2.5), ScanViewResult::kInView);
-  // The same scan with a negative increment (angles from left to right).
-  ScanRays rev = scan;
-  rev.angle_min = 40.0 * M_PI / 180.0;
-  rev.angle_increment = -scan.angle_increment;
-  std::reverse(rev.ranges.begin(), rev.ranges.end());
-  EXPECT_EQ(scanViewOfCircle(rev, 1.0, 0.0, r, 2.5), ScanViewResult::kBlocked);
-  EXPECT_EQ(scanViewOfCircle(rev, 1.0, 0.45, r, 2.5), ScanViewResult::kInView);
-  ScanRays none;
-  EXPECT_EQ(scanViewOfCircle(none, 1.0, 0.0, r, 2.5), ScanViewResult::kNoScan);
+  // Nothing in range: every ray up to 2.5 m.
+  EXPECT_GT(g.markScan(scan, 0.025, 0.025, 0.0, 2.5, 10.0), 0);
+  EXPECT_TRUE(g.seen(0.025, 0.025, 10.0, 30.0));   // the sensor's own cell
+  EXPECT_TRUE(g.seen(1.0, 0.025, 10.0, 30.0));
+  EXPECT_TRUE(g.seen(2.49, 0.03, 10.0, 30.0));
+  EXPECT_FALSE(g.seen(2.60, 0.03, 10.0, 30.0));    // beyond the maximum range
+  EXPECT_FALSE(g.seen(-0.3, 0.025, 10.0, 30.0));   // behind the sensor
+  EXPECT_FALSE(g.seen(0.5, 1.0, 10.0, 30.0));      // outside the angles (63 degrees)
+  // The memory: seen for 30 s, then not.
+  EXPECT_TRUE(g.seen(1.0, 0.025, 40.0, 30.0));
+  EXPECT_FALSE(g.seen(1.0, 0.025, 40.1, 30.0));
+  // A hit: up to it, its cell included, nothing behind it; NaN, -inf and a return nearer than
+  // range_min mark nothing; a return beyond range_max counts as nothing in range.
+  SeenSpace h(0.05, 160);
+  ScanRays one = scan;
+  one.ranges.assign(640, std::numeric_limits<float>::quiet_NaN());
+  one.ranges[320] = 1.0f;   // 0.06 degrees left of ahead
+  h.markScan(one, 0.025, 0.025, 0.0, 2.5, 0.0);
+  EXPECT_TRUE(h.seen(0.9, 0.025, 0.0, 30.0));
+  EXPECT_TRUE(h.seen(1.02, 0.026, 0.0, 30.0));    // the hit's cell (x 1.00 .. 1.05)
+  EXPECT_FALSE(h.seen(1.10, 0.026, 0.0, 30.0));   // behind the hit
+  EXPECT_FALSE(h.seen(0.5, 0.3, 0.0, 30.0));      // a NaN ray's way
+  SeenSpace k(0.05, 160);
+  ScanRays odd = one;
+  odd.ranges[320] = -std::numeric_limits<float>::infinity();
+  odd.ranges[0] = 0.05f;                           // nearer than range_min
+  odd.ranges[639] = 25.0f;                         // beyond range_max: nothing in range
+  k.markScan(odd, 0.025, 0.025, 0.0, 2.5, 0.0);
+  EXPECT_FALSE(k.seen(0.5, 0.025, 0.0, 30.0));
+  EXPECT_FALSE(k.seen(0.06, -0.03, 0.0, 30.0));
+  EXPECT_TRUE(k.seen(2.4 * std::cos(0.698), 2.4 * std::sin(0.698), 0.0, 30.0));
+  // A sensor whose range_max is shorter than the maximum range marks only up to it.
+  SeenSpace m(0.05, 160);
+  ScanRays shortr = scan;
+  shortr.range_max = 1.0;
+  m.markScan(shortr, 0.025, 0.025, 0.0, 2.5, 0.0);
+  EXPECT_TRUE(m.seen(0.95, 0.025, 0.0, 30.0));
+  EXPECT_FALSE(m.seen(1.2, 0.025, 0.0, 30.0));
+  // The footprint: every cell the circle overlaps; a circle 0.10 m further needs more cells.
+  SeenSpace f(0.05, 160);
+  f.markCircle(5.0, 5.0, 0.22, 0.0);
+  EXPECT_TRUE(f.circleSeen(5.0, 5.0, 0.22, 0.0, 30.0));
+  EXPECT_FALSE(f.circleSeen(5.1, 5.0, 0.22, 0.0, 30.0));
+  EXPECT_TRUE(f.circleSeen(5.02, 5.0, 0.15, 0.0, 30.0));
+  // The window: a cell 160 cells (8 m) away takes the slot; the first is no longer seen.
+  f.markCircle(13.0, 5.0, 0.22, 1.0);
+  EXPECT_FALSE(f.circleSeen(5.0, 5.0, 0.22, 1.0, 30.0));
+  EXPECT_TRUE(f.circleSeen(13.0, 5.0, 0.22, 1.0, 30.0));
+  // The cost of one scan of the camera that sees nothing within 2.5 m (the most cells).
+  SeenSpace bench(0.05, 160);
+  std::vector<double> us;
+  int cells = 0;
+  for (int i = 0; i < 300; ++i) {
+    const double c0 = threadCpuUs();
+    cells = bench.markScan(scan, 0.013 + 0.01 * (i % 5), 0.021, 0.01 * i, 2.5, 0.033 * i);
+    us.push_back(threadCpuUs() - c0);
+  }
+  const Stats st = summarise(us);
+  std::printf("[seen space] one scan of 640 rays to 2.5 m: %d cells, CPU mean %.0f us, p95 %.0f us, "
+    "max %.0f us\n", cells, st.mean, st.p95, st.max);
+  EXPECT_LT(st.mean, 5000.0);
 }
 
-// The rule in the planner: a box blocks the own lane 1.5 m ahead of base_link (rover settings,
-// a move out fits there). With no view check the move out is taken; with a check that sees
-// nothing it is refused and counted, and the plan is the own lane's obstacle stop; with one that
-// sees everything the plan is the same as without; a check that sees nothing only beyond the
-// caller's station changes nothing; one that sees nothing left of +0.30 m before it refuses. A
-// plan that stays in the own lane (a box beside the lane, an in-lane offset clears it) is not
-// checked.
-TEST(LaneBorrowView, MoveOutOnlyIntoSpaceInView)
+// The commit point and the stretch in the planner: a box blocks the own lane 1.5 m ahead of
+// base_link (rover settings), the confirming plan moves out. ownLaneEnd gives the last station
+// with the body inside the own lane (inside there, outside 2 mm further); the stretch's check
+// needs only the poses outside the own lane up to the caller's station: a view that sees
+// everything, or everything but the poses inside the own lane, or everything but beyond the
+// station, passes; one that sees nothing, or nothing beyond the commit point, does not. A plan
+// that stays in the own lane has no commit point.
+TEST(LaneBorrowView, CommitPointOfAMoveOut)
 {
   const SimConfig cfg = withBorrow(measuredPlant(1, 0.1), {});
   PlannerBench b(cfg);
@@ -2086,54 +2366,42 @@ TEST(LaneBorrowView, MoveOutOnlyIntoSpaceInView)
   b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, &own, &b.corridor, false, b.band);
   ASSERT_TRUE(own.own_lane_blocked);
   const double view_to = own.first_contact_s + cfg.controller.borrow.view_beyond_contact_m;
-  const auto plan = [&](const ViewFn & v, PlanStats * st) {
-      return b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, st, &b.corridor, true,
-               b.band, v, view_to);
+  const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, nullptr,
+      &b.corridor, true, b.band);
+  ASSERT_FALSE(b.corridor.contains(b.ref, start.s, t.d_end, 0.0, false));
+  const double edge = b.planner.ownLaneEnd(b.ref, t, start.s, view_to, b.corridor);
+  ASSERT_TRUE(std::isfinite(edge));
+  EXPECT_TRUE(b.corridor.contains(b.ref, edge, t.d(edge), t.dd(edge), false));
+  EXPECT_FALSE(b.corridor.contains(b.ref, edge + 0.002, t.d(edge + 0.002), t.dd(edge + 0.002),
+    false));
+  // The straight bench runs along x from 0: x is the station.
+  const auto seen_if = [](std::function<bool(double)> f) {
+      return ViewFn([f](double x, double, double) {return f(x);});
     };
-  PlanStats s_none, s_blind, s_all, s_beyond, s_left;
-  const Trajectory t_none = plan(ViewFn(), &s_none);
-  const Trajectory t_blind = plan([](double, double, double) {return false;}, &s_blind);
-  const Trajectory t_all = plan([](double, double, double) {return true;}, &s_all);
-  const Trajectory t_beyond = plan([view_to](double x, double, double) {
-        return x <= view_to + 1e-6;
-      }, &s_beyond);
-  const Trajectory t_left = plan([](double, double y, double) {return y < 0.30;}, &s_left);
-  std::printf("[view planner] first contact at %.2f m, view to %.2f m | no check: d_end %+.2f "
-    "(refused %d) | sees nothing: d_end %+.2f, stop %d (refused %d) | sees all: d_end %+.2f T "
-    "%.1f / %.1f | blind beyond: d_end %+.2f | blind left of 0.30: d_end %+.2f (refused %d)\n",
-    own.first_contact_s, view_to, t_none.d_end, s_none.move_out_view_refusals, t_blind.d_end,
-    t_blind.obstacle_stop, s_blind.move_out_view_refusals, t_all.d_end, t_all.T, t_none.T,
-    t_beyond.d_end, t_left.d_end, s_left.move_out_view_refusals);
-  EXPECT_GT(t_none.d_end, kOwnLaneBase);
-  EXPECT_FALSE(t_none.obstacle_stop);
-  EXPECT_EQ(s_none.move_out_view_refusals, 0);
-  EXPECT_TRUE(t_blind.obstacle_stop);
-  EXPECT_TRUE(s_blind.own_offsets_only);
-  EXPECT_GT(s_blind.move_out_view_refusals, 0);
-  EXPECT_NEAR(t_blind.d_end, 0.0, 1e-9);
-  EXPECT_NEAR(t_all.d_end, t_none.d_end, 1e-9);
-  EXPECT_NEAR(t_all.T, t_none.T, 1e-9);
-  EXPECT_EQ(s_all.move_out_view_refusals, 0);
-  EXPECT_NEAR(t_beyond.d_end, t_none.d_end, 1e-9);
-  EXPECT_EQ(s_beyond.move_out_view_refusals, 0);
-  EXPECT_TRUE(t_left.obstacle_stop);
-  EXPECT_GT(s_left.move_out_view_refusals, 0);
-
-  // A box beside the lane: an offset inside the own lane clears it, nothing to check.
-  PlannerBench side(cfg, 0.01);
-  side.grid.add(obstacles::box(start.s + 1.5 + 0.1, -0.21 - 0.1, 0.0, 0.2, 0.2));
-  PlanStats s_side;
-  const Trajectory t_side = side.planner.plan(side.ref, start, 0.30, side.ref.length(),
-      side.circle, &s_side, &side.corridor, true, side.band,
-      [](double, double, double) {return false;}, 1e9);
-  EXPECT_FALSE(t_side.obstacle_stop);
-  EXPECT_LE(t_side.d_end, kOwnLaneBase);
-  EXPECT_EQ(s_side.move_out_view_refusals, 0);
+  const auto check = [&](const ViewFn & v) {
+      return b.planner.inViewOutsideOwnLane(b.ref, t, start.s, view_to, b.corridor, v);
+    };
+  EXPECT_TRUE(check(seen_if([](double) {return true;})));
+  EXPECT_FALSE(check(seen_if([](double) {return false;})));
+  EXPECT_TRUE(check(seen_if([edge](double x) {return x > edge - 0.05;})));
+  EXPECT_TRUE(check(seen_if([view_to](double x) {return x <= view_to + 1e-6;})));
+  EXPECT_FALSE(check(seen_if([edge](double x) {return x < edge + 0.10;})));
+  std::printf("[commit point] move out d_end %+.2f m, S %.2f m: the body leaves the own lane "
+    "%.3f m after the start (base_link at d %+.3f m), the stretch ends %.2f m after it\n",
+    t.d_end, t.S, edge - start.s, t.d(edge), view_to - start.s);
+  // A plan that stays in its own lane.
+  FrenetState free_start = start;
+  free_start.s = 6.0;
+  const Trajectory in_lane = b.planner.plan(b.ref, free_start, 0.30, b.ref.length(), b.circle,
+      nullptr, &b.corridor, true, b.band);
+  EXPECT_TRUE(std::isinf(b.planner.ownLaneEnd(b.ref, in_lane, free_start.s, free_start.s + 2.0,
+    b.corridor)));
 }
 
-// A borrow in progress is not checked again: a view check that sees nothing from the borrow's
-// start on does not stop the pass (the controller passes it to the confirming plan only).
-TEST(LaneBorrowView, BorrowInProgressIsNotChecked)
+// Past the view check a pass is not checked again: a view check that sees everything until the
+// borrow has started and nothing from then on does not stop the pass (its move out was checked
+// in the cycle it started, and seen).
+TEST(LaneBorrowView, BorrowPastTheViewCheckIsNotCheckedAgain)
 {
   const Scenario sc = straight(10.0);
   for (const double period : kPeriods) {
@@ -2147,7 +2415,8 @@ TEST(LaneBorrowView, BorrowInProgressIsNotChecked)
     EXPECT_EQ(p.borrow_starts, 1);
     EXPECT_EQ(p.backs, 1);
     EXPECT_EQ(p.given_up, 0);
-    EXPECT_EQ(p.view_refusals, 0);
+    EXPECT_EQ(p.view_pending_cycles, 0);
+    EXPECT_EQ(p.zero_v_in_pass, 0);
   }
 }
 
@@ -2194,132 +2463,211 @@ TEST(LaneBorrowView, PassBlockedBeforeTheBodyLeftTheLaneIsGivenUp)
 }
 
 // Both lanes blocked on the east half circle (the simulator's both_lanes_blocked) with the camera
-// model, at the rover's settings. At 0.30 m/s the oncoming box is in the costmap before the
-// confirmation, so even before this change no move out started here. The costmap grows by cells
-// as the camera sees more of the boxes, so the stops of the two runs may lie one check step apart.
+// model, at the rover's settings, with the nominal camera and with the one that sees the oncoming
+// box late (+-36.5 degrees).
 TEST(LaneBorrowView, BothLanesBlockedOnTheArcWithTheCamera)
 {
-  bothLanesOnTheArcWithTheCamera("rover", [](unsigned seed, double period) {
-      return measuredPlant(seed, period);
-    }, {1u, 2u, 3u}, measuredPlant(1, 0.1).controller.planner.check_step_m);
+  const auto rover = [](unsigned seed, double period) {return measuredPlant(seed, period);};
+  bothLanesOnTheArcWithTheCamera("rover nominal camera", rover, {1u, 2u, 3u});
+  bothLanesOnTheArcWithTheCamera("rover first-sight camera", rover, {1u, 2u, 3u},
+    simulatorFirstSight());
 }
 
-// One box in the own lane with the camera model and the rules at the rover's settings: straight,
-// the forward lane's half circle (left curve, r 2.2 m), the backward lane's (right curve, r
-// 1.8 m).
+// One box in the own lane with the camera model at the rover's settings: straight, the forward
+// lane's half circle (left curve, r 2.2 m, the case the view rule of D15 could not pass), the
+// backward lane's (right curve, r 1.8 m).
 TEST(LaneBorrowView, SingleBoxPassesWithTheCamera)
 {
-  roomForAMoveOut("rover", measuredPlant(1, 0.1));
   viewPasses("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
-    {1u, 2u, 3u}, false);
+    {1u, 2u, 3u});
 }
 
-// Where the camera can see the oncoming lane beside a box (run by hand with
-// --gtest_also_run_disabled_tests): base_link on the lane centre at a gap before the box's near
-// face, a scan of the box (camera_model.hpp); target poses on the pass offset +0.35 m (the first
-// offset clear of the box with the band) at stations from 0.60 m before the near face up to the
-// near face (the view rule's stretch ends 0.22 m beyond the first contact, about the near face).
-// Per gap: how many targets are in view now, and why the others are not; and how many were in
-// view in at least one scan from 3.0 m on (what a costmap that remembers seen free space would
-// know). With the costmap's circle (0.22 m), and with one cell around the target's centre (0.05 m)
-// for comparison.
-TEST(LaneBorrowView, DISABLED_WhereTheCameraSeesTheOncomingLane)
+// The oncoming lane never comes into view (the camera cut so that it cannot see it): the rover
+// waits at the commit point inside its lane, 30 s of model time, without creeping.
+TEST(LaneBorrowView, OncomingLaneNeverSeenWaitsAtTheLaneEdge)
 {
-  for (const double radius : {0.22, 0.05})
-  for (const auto & c : viewPassCases()) {
-    const auto truth = hall::trueCentre(c.sc.route);
-    const auto at = [&truth](double s) {
-        std::size_t i = 0;
-        while (i + 1 < truth.size() && truth[i + 1].s <= s) {
-          ++i;
-        }
-        return truth[i];
-      };
-    std::vector<Pose2> targets;
-    for (int k = 0; k <= 12; ++k) {
-      const auto t = at(c.s_near - 0.60 + 0.05 * k);
-      targets.push_back({t.x - 0.35 * std::sin(t.theta), t.y + 0.35 * std::cos(t.theta), t.theta});
-    }
-    std::vector<bool> ever(targets.size(), false);
-    std::printf("[where] %s: targets at +0.35 m from %.2f m before the near face to the face\n",
-      c.name.c_str(), 0.60);
-    for (int g = 0; g <= 50; ++g) {
-      const double gap = 3.0 - 0.05 * g;
-      const auto r = at(c.s_near - gap);
-      camera::CameraModel cam;
-      cam.scan(0.0, {r.x, r.y, r.theta}, {c.box});
-      int now = 0;
-      std::map<std::string, int> why;
-      std::string first_fail;
-      for (std::size_t i = 0; i < targets.size(); ++i) {
-        const auto & sp = cam.sensor();
-        const double cs = std::cos(sp.yaw);
-        const double sn = std::sin(sp.yaw);
-        const double sx = cs * (targets[i].x - sp.x) + sn * (targets[i].y - sp.y);
-        const double sy = -sn * (targets[i].x - sp.x) + cs * (targets[i].y - sp.y);
-        const ScanViewResult v = scanViewOfCircle(cam.rays(), sx, sy, radius, 2.5);
-        if (v == ScanViewResult::kInView) {
-          ++now;
-          ever[i] = true;
-        } else {
-          ++why[toString(v)];
-        }
-      }
-      int seen = 0;
-      for (const bool e : ever) {
-        seen += e ? 1 : 0;
-      }
-      std::string reasons;
-      for (const auto & [k, n] : why) {
-        reasons += " " + k + " " + std::to_string(n) + ";";
-      }
-      std::printf("[where r %.2f] %s gap %.2f m: %2d of %zu in view now, %2d seen from 3.0 m on |%s"
-        "\n", radius, c.name.c_str(), gap, now, targets.size(), seen, reasons.c_str());
-    }
-  }
+  viewMissing("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    {1u, 2u, 3u}, -1.0);
+}
+
+// The view comes late: the cut camera until the rover has stood at the commit point for 3 s, then
+// the nominal camera: it stands, then passes.
+TEST(LaneBorrowView, ViewComesLateStandsThenPasses)
+{
+  viewMissing("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    {1u, 2u, 3u}, 3.0);
 }
 
 #ifdef NAV2_CONFIG_DIR
-// The simulator's failure (lead, 2026-12-10) at the simulator's speed profile: before this change
-// the rover moved out towards the oncoming box it had not seen; with D15 and D16 it stops in its
-// lane where version 1 stops.
+// The simulator's failure (lead, 2026-12-10) at the simulator's speed profile: without the rules
+// the rover moved out towards the oncoming box it had not seen (the first-sight camera); with
+// D17 and D16 the body stays in the own lane and the rover stops before its box.
 TEST_F(LaneBorrowSimSpeed, BothLanesBlockedOnTheArcWithTheCamera)
 {
-  // The nominal camera: the oncoming box is seen before the confirmation, so no move out starts
-  // even before this change (documented); the rules change nothing here.
-  bothLanesOnTheArcWithTheCamera("sim nominal camera", simSpeed, {1u, 2u, 3u},
-    simFileParams().planner.check_step_m);
-  // The camera that sees the oncoming box where the simulator did: the failure before this
-  // change, none with the rules.
-  const int out = bothLanesOnTheArcWithTheCamera("sim", simSpeed, {1u, 2u, 3u},
-      simFileParams().planner.check_step_m, simulatorFirstSight());
+  bothLanesOnTheArcWithTheCamera("sim nominal camera", simSpeed, {1u, 2u, 3u});
+  const int out = bothLanesOnTheArcWithTheCamera("sim first-sight camera", simSpeed, {1u, 2u, 3u},
+      simulatorFirstSight());
   EXPECT_GT(out, 0);
-}
-
-// The rules' variant I would propose (run by hand): a pose counts as in view when one of the
-// scans of the last 3 s saw it (what a costmap that keeps seen free space knows), single box at
-// both settings.
-TEST_F(LaneBorrowSimSpeed, DISABLED_SingleBoxPassesWithAViewMemory)
-{
-  camera::CameraParams cam;
-  cam.view_memory_s = 3.0;
-  viewPasses("rover, memory 3 s", [](unsigned seed, double period) {
-      return measuredPlant(seed, period);
-    }, {1u, 2u, 3u}, false, cam);
-  viewPasses("sim, memory 3 s", simSpeed, {1u, 2u, 3u}, false, cam);
-  bothLanesOnTheArcWithTheCamera("sim, memory 3 s", simSpeed, {1u},
-    simFileParams().planner.check_step_m, [] {
-      camera::CameraParams c = simulatorFirstSight();
-      c.view_memory_s = 3.0;
-      return c;
-    }());
 }
 
 TEST_F(LaneBorrowSimSpeed, SingleBoxPassesWithTheCamera)
 {
-  roomForAMoveOut("sim", simSpeed(1, 0.1));
-  viewPasses("sim", simSpeed, {1u, 2u, 3u}, false);
+  viewPasses("sim", simSpeed, {1u, 2u, 3u});
 }
+
+TEST_F(LaneBorrowSimSpeed, OncomingLaneNeverSeenWaitsAtTheLaneEdge)
+{
+  viewMissing("sim", simSpeed, {1u, 2u, 3u}, -1.0);
+}
+
+TEST_F(LaneBorrowSimSpeed, ViewComesLateStandsThenPasses)
+{
+  viewMissing("sim", simSpeed, {1u, 2u, 3u}, 3.0);
+}
+
+// The margin of the commit point (run by hand): the largest body corner left of the own lane's
+// centre while the view is missing (the camera cut, as OncomingLaneNeverSeenWaitsAtTheLaneEdge),
+// for several borrow_view_stop_margin_m, over the periods, three seeds and the plant's spread:
+// the rover's settings on the measured plant and three variants of it, the simulator's profile
+// on its plant and the variants of test_sim_speed. The default is the smallest margin that keeps
+// every corner inside the centre line's inner face (0.19 m).
+TEST_F(LaneBorrowSimSpeed, DISABLED_CommitPointMarginSweep)
+{
+  struct Plant
+  {
+    const char * label;
+    double steer_delay, steer_lag, speed_delay, speed_lag;
+  };
+  const std::vector<Plant> rover_plants = {
+    {"rover as measured", 0.125, 0.105, 0.10, 0.04},
+    {"rover dead times x1.6", 0.20, 0.105, 0.16, 0.04},
+    {"rover steering lag 0.19", 0.125, 0.19, 0.10, 0.04},
+    {"rover speed lag 0.11", 0.125, 0.105, 0.10, 0.11},
+  };
+  const std::vector<Plant> sim_plants = {
+    {"sim as measured", 0.08, 0.14, 0.05, 0.05},
+    {"sim no dead time, lag 0.19", 0.0, 0.19, 0.01, 0.05},
+    {"sim dead times x1.6", 0.13, 0.14, 0.08, 0.05},
+    {"sim steering lag 0.19", 0.08, 0.19, 0.05, 0.05},
+    {"sim speed lag 0.11", 0.08, 0.14, 0.05, 0.11},
+  };
+  for (const double margin : {0.0, 0.02, 0.05, 0.10}) {
+    for (const bool sim : {false, true}) {
+      for (const auto & pl : sim ? sim_plants : rover_plants) {
+        for (const auto & c : viewPassCases()) {
+          double corner = -1e9;
+          double creep = 0.0;
+          double stood_min = 1e9;
+          for (const double period : kPeriods) {
+            for (const unsigned seed : {1u, 2u, 3u}) {
+              SimConfig cfg = sim ? simSpeed(seed, period) : measuredPlant(seed, period);
+              cfg.vehicle.steer_delay_s = pl.steer_delay;
+              cfg.vehicle.steer_lag_s = pl.steer_lag;
+              cfg.vehicle.speed_delay_s = pl.speed_delay;
+              cfg.vehicle.speed_lag_s = pl.speed_lag;
+              cfg = withBorrow(cfg, c.zones);
+              cfg.controller.borrow.view_stop_margin_m = margin;
+              camera::CameraParams cut;
+              cut.cut = c.cut_near;
+              Scenario sc = c.sc;
+              sc.t_max = (c.s_near - 1.5) / 0.30 + 10.0;
+              const Pass p = drive(sc, cfg, cameraWorld({c.box}, true, cut), c.s_far);
+              corner = std::max(corner, p.max_corner_view_missing);
+              creep = std::max(creep, p.creep_m);
+              stood_min = std::min(stood_min, p.stood_for_view_s);
+            }
+          }
+          std::printf("[margin] %.2f m %-28s %-21s: body corner while the view is missing up to "
+            "%+.3f m (line face 0.19), creep up to %.4f m, stood at least %.1f s\n", margin,
+            pl.label, c.name.c_str(), corner, creep, stood_min);
+        }
+      }
+    }
+  }
+}
+
+// Variants (run by hand): (1) the view check counting only the cells whose centre lies in the
+// footprint circle (not the plugin's rule), single box at both settings; (2) the whole oncoming
+// lane cut until the rover has stood 3 s at the commit point, then the nominal camera.
+TEST_F(LaneBorrowSimSpeed, DISABLED_ViewVariants)
+{
+  camera::CameraParams centre_in;
+  centre_in.cells_centre_in = true;
+  viewPasses("rover, cell centres in the circle",
+    [](unsigned seed, double period) {return measuredPlant(seed, period);}, {1u, 2u, 3u},
+    centre_in);
+  viewPasses("sim, cell centres in the circle", simSpeed, {1u, 2u, 3u}, centre_in);
+  viewMissing("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    {1u}, 3.0, true);
+  viewMissing("sim", simSpeed, {1u}, 3.0, true);
+}
+// Diagnostics (run by hand): where the stretch of the held move out is not seen while the rover
+// waits at the commit point (VIEW_CASE, VIEW_PERIOD, VIEW_SEED, VIEW_AT, VIEW_SIM set): the poses outside the own lane up to the box's near face that are
+// not in view, and their unseen cells, from base_link (ahead, left) and from the lane (s, d).
+TEST_F(LaneBorrowSimSpeed, DISABLED_WhereTheStretchIsNotSeen)
+{
+  const auto c = viewPassCases()[std::getenv("VIEW_CASE") ? std::atoi(std::getenv("VIEW_CASE")) : 1];
+  const double period = std::getenv("VIEW_PERIOD") ? std::atof(std::getenv("VIEW_PERIOD")) : 0.025;
+  const unsigned seed = std::getenv("VIEW_SEED") ? std::atoi(std::getenv("VIEW_SEED")) : 2;
+  const double at = std::getenv("VIEW_AT") ? std::atof(std::getenv("VIEW_AT")) : 30.0;
+  World world = cameraWorld({c.box}, true);
+  bool done = false;
+  world.inspect = [&](double t, const Pose2 & p, const FrenetPursuit & ctrl,
+      const camera::CameraModel * cam) {
+      if (done || t < at || !cam || !ctrl.hasTrajectory()) {
+        return;
+      }
+      done = true;
+      const auto & ref = ctrl.reference();
+      const auto & traj = ctrl.trajectory();
+      const auto & cor = ctrl.corridor();
+      const auto pr = ref.project(p.x, p.y, ref.sMin(), ref.sMax());
+      std::printf("[where] t %.2f: base_link s %.3f d %+.3f heading %+.1f deg against the lane, "
+        "view pending %d, stop at %.3f\n", t, pr.s, pr.d,
+        180.0 / M_PI * normalizeAngle(p.yaw - ref.at(pr.s).theta), ctrl.viewPending(),
+        traj.profile.sStop());
+      for (double s = traj.s0; s <= c.s_near + 1e-9; s += 0.05) {
+        if (cor.contains(ref, s, traj.d(s), traj.dd(s), false)) {
+          continue;
+        }
+        const CartesianState q = traj.cartesian(ref, s);
+        if (cam->inView(q.x, q.y, t)) {
+          continue;
+        }
+        std::string cells;
+        int n = 0;
+        const double r = obstacles::kRobotRadius;
+        for (double x = std::floor((q.x - r) / 0.05) * 0.05; x <= q.x + r; x += 0.05) {
+          for (double y = std::floor((q.y - r) / 0.05) * 0.05; y <= q.y + r; y += 0.05) {
+            const double cx = x + 0.025;
+            const double cy = y + 0.025;
+            const double dx = std::max({x - q.x, 0.0, q.x - (x + 0.05)});
+            const double dy = std::max({y - q.y, 0.0, q.y - (y + 0.05)});
+            if (dx * dx + dy * dy >= r * r || cam->seenSpace().seen(cx, cy, t, 30.0)) {
+              continue;
+            }
+            ++n;
+            const double ah = std::cos(p.yaw) * (cx - p.x) + std::sin(p.yaw) * (cy - p.y);
+            const double lf = -std::sin(p.yaw) * (cx - p.x) + std::cos(p.yaw) * (cy - p.y);
+            const auto cp = ref.project(cx, cy, s - 0.5, s + 0.5);
+            char b[96];
+            std::snprintf(b, sizeof(b), " (%.2f ahead %+.2f left | s %.2f d %+.2f)", ah, lf, cp.s,
+              cp.d);
+            cells += b;
+          }
+        }
+        std::printf("[where] pose s %.2f d %+.3f: %d unseen cells:%s\n", s, traj.d(s), n,
+          cells.c_str());
+      }
+    };
+  Scenario sc = c.sc;
+  sc.t_max = at + 0.5;
+  const bool sim = std::getenv("VIEW_SIM") != nullptr;
+  const Pass p = drive(sc, withBorrow(sim ? simSpeed(seed, period) : measuredPlant(seed, period),
+      c.zones), world, c.s_far);
+  printViewRun("[where] " + c.name + " " + periodLabel(period, seed), p, c.s_near);
+}
+
 #endif  // NAV2_CONFIG_DIR
 
 // The default pass_clearance_m covers the largest tracking error measured during the passes

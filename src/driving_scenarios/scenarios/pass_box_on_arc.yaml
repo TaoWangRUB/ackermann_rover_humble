@@ -32,7 +32,10 @@ story:
     action: {acquire_position: {lane: {road: loop, lane: forward, s: 11.5}}}
     # Safety stop (sim s): 11.3 m at the controller's lowest driving speed (FollowLane
     # min_speed_mps 0.30 m/s) is 38 s, plus the 1.0 s confirmation (borrow_confirm_s) and
-    # the slower pass; the same 180 s as stop_for_box.
+    # the pass at borrow_max_speed_mps (0.50 m/s); the same 180 s as stop_for_box. With the
+    # view rule switched on (borrow_view_scan_topic, add-lane-borrow-pass D17; off by default)
+    # the rover may wait at the lane edge here for good (design Findings 16): then the goal
+    # verdict fails by Nav2's progress checker or this time-out, with the body in its lane.
     timeout_s: 180
     expect:
       goal: succeeded

@@ -12,15 +12,18 @@
 // lane (see lane_corridor.hpp). The lane geometry and the junction zones where
 // that is not allowed come as parameters from the launch file, the zones as
 // polygons in the course frame; a path in another frame is driven without
-// leaving its lane. With the view rule (D15, an option, off by default) a pass starts only into
-// space the scan sees: the plugin keeps the newest message of borrow_view_scan_topic (default
-// empty: no view rule; e.g. /scan to switch it on) and tells the
-// planner whether the costmap footprint at a pose is in view of it (scan_view.hpp), with the
-// pose taken into the scan's frame by the transform at the scan's stamp; no scan, a scan older
-// than borrow_view_max_age_s or a failed transform: not in view.
+// leaving its lane. With the view rule (D17; borrow_view_scan_topic, e.g. /scan; empty, the
+// default: no rule) a pass leaves the own lane only once the space it moves into has been seen: the plugin
+// keeps a memory of the space the scans have seen (seen_space.hpp, in the local costmap's frame
+// and cell size): every scan of the topic is queued by the subscription and marked in the next
+// control cycle with the sensor's pose from TF at the scan's stamp (a scan without a transform
+// marks nothing), together with the costmap footprint at the rover's pose at that stamp. The
+// core asks whether the cells under the footprint (its circumscribed circle) at a pose were seen
+// within borrow_view_memory_s; while they are not, the move out stops at the commit point.
 #ifndef FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 #define FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,7 +31,7 @@
 
 #include "frenet_pursuit_controller/control_period.hpp"
 #include "frenet_pursuit_controller/frenet_pursuit.hpp"
-#include "frenet_pursuit_controller/scan_view.hpp"
+#include "frenet_pursuit_controller/seen_space.hpp"
 #include "geometry_msgs/msg/point.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/twist.hpp"
@@ -82,9 +85,11 @@ private:
   void publishTrajectory(const StepResult & result, const rclcpp::Time & stamp);
   /// The footprint at (x, y, yaw) in the path frame touches a lethal cell of the costmap.
   bool touches(double x, double y, double yaw, const std::vector<geometry_msgs::msg::Point> & fp);
-  /// The view check of this cycle (D15): empty without the rule; "never in view" without a usable
-  /// scan or transform.
-  ViewFn viewCheck(const rclcpp::Time & now);
+  /// Marks the scans queued since the last cycle in the seen space (D17).
+  void markQueuedScans();
+  /// The view check of this cycle (D17): empty without the rule; else whether the seen space covers
+  /// the footprint at a pose (path frame, through this cycle's path -> costmap transform).
+  ViewFn viewCheck(double t_now);
 
   rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
   std::string plugin_name_;
@@ -119,21 +124,25 @@ private:
   // The footprint grown by pass_clearance_m (lane borrowing only).
   std::vector<geometry_msgs::msg::Point> band_footprint_;
 
-  // The view rule (D15): the newest scan, kept by the subscription's callback.
+  // The view rule (D17): the scans queued by the subscription's callback, and the seen space they
+  // are marked in (control thread only).
+  struct QueuedScan
+  {
+    sensor_msgs::msg::LaserScan::ConstSharedPtr msg;
+    int tries{0};
+  };
   std::string view_scan_topic_;
   double view_max_range_m_{2.5};
-  double view_max_age_s_{0.5};
+  double view_memory_s_{30.0};
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
   std::mutex scan_mutex_;
-  sensor_msgs::msg::LaserScan::ConstSharedPtr scan_;
-  // This cycle's view context: the scan's rays, path frame -> scan frame, the footprint's
-  // (circumscribed) radius.
-  ScanRays view_rays_;
-  double view_cos_{1.0};
-  double view_sin_{0.0};
-  double view_x_{0.0};
-  double view_y_{0.0};
+  std::deque<QueuedScan> scan_queue_;
+  SeenSpace seen_;
+  // The footprint's circumscribed radius (for a circle footprint its radius).
   double view_radius_{0.22};
+  // Wall time of marking one scan, the last one and the largest (microseconds, for the log).
+  double mark_us_last_{0.0};
+  double mark_us_max_{0.0};
 
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>> trajectory_pub_;
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::Marker>>

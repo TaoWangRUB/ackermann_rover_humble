@@ -42,9 +42,11 @@ car, and it spends the least time in the oncoming lane."
   at the same station within 0.15 m. Until then the rover brakes for the
   stop point as before.
 - **Speed outside the own lane**: every trajectory that leaves the own lane
-  is driven at 0.30 m/s at most and brakes down to it from the start speed.
-  From the first plan that finds the own lane blocked, the rover also slows
-  to 0.30 m/s while it waits for the confirmation.
+  is driven at `borrow_max_speed_mps` (0.50 m/s, the user's pass speed since
+  2026-12-10) at most and brakes down to it from the start speed. From the
+  first plan that finds the own lane blocked, the rover also slows to it
+  while it waits for the confirmation (the rover cruises at 0.30 m/s, below
+  the cap).
 - **Never off the road**: a move-out is taken only if its curvature stays
   within 80 % of the limit (`borrow_move_out_curvature_share`), so steering
   authority is left to correct the tracking error; a box that leaves less
@@ -53,15 +55,18 @@ car, and it spends the least time in the oncoming lane."
   its first pose in contact or out of the corridor). The plan without
   borrowing, when it is the fallback with a corridor, stops before a pose
   that would take the body further out of the corridor than it is.
-- **A pass only into space the camera sees** (D15), an option, off by
-  default (`borrow_view_scan_topic` empty; too strict with the +-40 degree
-  camera on curves): with a scan topic set (e.g. `/scan`), a move out is
-  taken only if the scan sees the oncoming lane at every pose of it
-  outside the own lane, up to just past the obstacle's near face; until then
-  the rover approaches in its lane. **A pass blocked before the body left
-  the lane is given up** (D16, always on): the rover stops in its lane
-  instead of going on out of it.
-- **Parameters** of `FollowLane` (22 new, `config/follow_lane.yaml`);
+- **A pass leaves the lane only once the oncoming lane beside the obstacle
+  has been seen** (D17, replaces D15; an option, off by default:
+  `borrow_view_scan_topic` empty, because on the forward lane's half circles
+  the +-40 degree camera does not see all of it in every run): with a scan
+  topic set (e.g. `/scan`) the controller keeps a memory of the space the
+  scan has seen, and a move out whose space beside the obstacle has not been
+  seen stops at the commit point, the last station with the body still in
+  its own lane, until it is seen. **A pass blocked before the body left the
+  lane is given up** (D16, always on): the rover stops in its lane instead
+  of going on out of it; this also ends a wait at the commit point when the
+  oncoming lane turns out blocked.
+- **Parameters** of `FollowLane` (23 new, `config/follow_lane.yaml`);
   package default `lane_borrow: false`, so the controller behaves exactly as
   before unless it is switched on.
 - **Launch**: a launch argument `lane_borrow` (default false) switches it
@@ -101,7 +106,7 @@ car, and it spends the least time in the oncoming lane."
   `config/nav2_params_follow_lane.yaml`: `lane_borrow: false` with its
   comment, `test/test_nav2_bringup_launch.py`), `src/robot_bringup`
   (`launch/robot_bringup.launch.py`: the `lane_borrow` argument). One new
-  dependency of `frenet_pursuit_controller`: `sensor_msgs` (the scan, D15).
+  dependency of `frenet_pursuit_controller`: `sensor_msgs` (the scan, D17).
 - Without a course with lanes, or with `lane_borrow: false`, nothing changes:
   every earlier test passes with the same numbers.
 - Builds on `add-sim-speed-profile` (obstacle hold, stop approach, lateral

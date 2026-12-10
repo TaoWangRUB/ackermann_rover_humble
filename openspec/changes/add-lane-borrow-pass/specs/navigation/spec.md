@@ -107,11 +107,15 @@ A borrow SHALL start only after the own lane has been blocked in every plan for 
 - **THEN** the plugin SHALL command no turn before 0.95 s and SHALL start the move-out after the confirmation time
 
 ### Requirement: Slow outside the own lane and while it is blocked
-Every trajectory that leaves the own lane, and the way back during a borrow, SHALL have a speed profile capped at `borrow_max_speed_mps` (0.30 m/s) that brakes down to it from the start speed within the maximum deceleration, and the body SHALL be outside the own lane only where the speed is down to that cap. The lateral acceleration check SHALL use the candidate's own curvature. From the first plan that finds the own lane blocked, and for as long as the block lasts, the plan's speed profile SHALL be capped at the smaller of the target speed and `borrow_max_speed_mps`, braking down to it from the start speed at the maximum deceleration.
+Every trajectory that leaves the own lane, and the way back during a borrow, SHALL have a speed profile capped at `borrow_max_speed_mps` (default 0.50 m/s) that brakes down to it from the start speed within the maximum deceleration, and the body SHALL be outside the own lane only where the speed is down to that cap. The lateral acceleration check SHALL use the candidate's own curvature. From the first plan that finds the own lane blocked, and for as long as the block lasts, the plan's speed profile SHALL be capped at the smaller of the target speed and `borrow_max_speed_mps`, braking down to it from the start speed at the maximum deceleration.
 
 #### Scenario: Blocked lane at the simulator's speed
 - **WHEN** a plan starts at 2.0 m/s (deceleration 3.0 m/s^2) and a box blocks the own lane 2.0 m ahead
-- **THEN** the planned speed SHALL be at most 1.0 m/s 0.5 m ahead and at most 0.30 m/s 1.0 m ahead, never above the braking curve, and the stop point SHALL be the one without borrowing
+- **THEN** the planned speed SHALL be at most 1.0 m/s 0.5 m ahead and at most the pass speed (0.50 m/s) 1.0 m ahead, never above the braking curve, and the stop point SHALL be the one without borrowing
+
+#### Scenario: Move outs at the pass speed
+- **WHEN** the move outs to the pass offsets (0.35 to 0.45 m) are checked at 0.50 m/s with the simulator file's lateral lengths, on a straight and on both half circles of the hall
+- **THEN** the same lateral lengths SHALL be within the limits as at 0.30 m/s (the lateral acceleration limit SHALL not refuse a move out within the share of the curvature limit)
 
 ### Requirement: A borrow never leaves the road
 With `lane_borrow` true no trajectory that is executed SHALL take the body further out of the corridor with borrowing allowed (the road) than it is at the plan's start. (a) A candidate that moves out of the own lane (starts in it, ends outside it) SHALL be valid only if its curvature stays within `borrow_move_out_curvature_share` (default 0.8, in (0, 1]) of the curvature limit; a box that leaves less room SHALL be stopped for in the own lane. (b) During a borrow, when the plan finds no valid candidate, the held trajectory SHALL stay the plan if it is free of contact and inside the road at every checked pose over `collision_check_length_m`; otherwise the rover SHALL stop on it `obstacle_stop_margin_m` before the first pose that is not, at most at `borrow_max_speed_mps`. (c) Whenever the plan without borrowing is used with lane borrowing enabled, a pose further out of the road than at the start SHALL count as a collision; if every candidate has one, the rover SHALL stop before it as before an obstacle, and that stop SHALL not count as a blocked own lane.
@@ -132,31 +136,35 @@ With `lane_borrow` true no trajectory that is executed SHALL take the body furth
 - **WHEN** the rover's body is already beyond the corridor at the own lane's edge line and every candidate of the plan without borrowing goes further out
 - **THEN** the plan SHALL stop where the rover stands, marked as a stop for the road's edge and not as a blocked lane
 
-### Requirement: A pass starts only into space the camera sees
-The view rule SHALL be an option, off by default: the default of `borrow_view_scan_topic` SHALL be empty (no rule), because with the depth camera's +-40 degrees no pass starts on the forward lane's half circles (0 of 12 in the closed loop) and passes on the backward lane's half circles drop to 8 and 10 of 12. With `lane_borrow` true and `borrow_view_scan_topic` not empty (for example `/scan`), a candidate that moves out of the own lane (starts in it, ends outside it) SHALL be valid only if every checked pose of it whose body is outside the own lane, from its start up to the own lane's first contact plus `borrow_view_beyond_contact_m` (default 0.22 m), is in view of the newest scan. A pose SHALL be in view when, for the costmap's footprint at that pose (a circle, for a polygon its circumscribed circle), the whole bearing interval of the circle seen from the sensor lies inside the scan's angle range, no ray in it is NaN, each ray's range is at least the distance to the circle's near edge (+inf reaches), the circle's centre is at most `borrow_view_max_range_m` (default 2.5 m) from the sensor, and the scan is at most `borrow_view_max_age_s` (default 0.5 s, node clock) old; the pose SHALL be taken into the scan's frame with the transform at the scan's stamp. No scan, an old scan or a failed transform SHALL count as not in view. Until a move out is in view the rover SHALL approach in its lane at the blocked lane's speed, and the confirming plan SHALL be made again at every plan while the lane stays blocked; one INFO line, throttled, SHALL say that the oncoming lane beside the obstacle is not in view yet. A borrow in progress SHALL not be checked again. `PlanStats` SHALL count the moves out refused for the view. An empty `borrow_view_scan_topic` (the default) SHALL switch the rule off.
+### Requirement: A pass leaves the own lane only once the oncoming lane beside the obstacle has been seen
+The view rule SHALL be an option, off by default: the default of `borrow_view_scan_topic` SHALL be empty (no rule; unseen space counts as free), because with the depth camera's +-40 degrees a box on the forward lane's half circles is not passed in every run (10 of 12 at the rover's settings, 4 of 12 at the simulator's profile in the closed loop; the others wait at the lane edge). With `lane_borrow` true and `borrow_view_scan_topic` set (for example `/scan`), the controller SHALL keep a memory of the space the scan has seen: a grid in the local costmap's frame and cell size holding for each cell the time it was last seen; every scan SHALL mark the cells along each ray from the sensor up to the ray's range, at most `borrow_view_max_range_m` (default 2.5 m), with the sensor's pose from TF at the scan's stamp (a scan without a transform SHALL mark nothing); NaN, -inf and returns nearer than the scan's minimum range SHALL mark nothing, +inf SHALL mark up to the maximum, the cell of a hit SHALL count as seen and nothing behind it; the cells under the costmap footprint where the rover stood SHALL count as seen; a cell SHALL count as seen for `borrow_view_memory_s` (default 30 s). A pose SHALL be in view when every cell under the costmap footprint's circle (for a polygon its circumscribed circle) at that pose counts as seen. The stretch of a move out SHALL be every checked pose of it whose body is outside the own lane, from its start up to the own lane's first contact plus `borrow_view_beyond_contact_m` (default 0.22 m). The planner's choice SHALL not depend on the view. If the stretch of the chosen move out is in view, the pass SHALL run without a stop; if not, the same trajectory SHALL be taken with its speed profile stopping at the commit point, the last station at which the stopped body is still inside the own lane less `borrow_view_stop_margin_m` (default 0.0 m), built like an obstacle stop. While the view is missing, the held stretch SHALL be checked against the seen space every cycle and every move out planned meanwhile SHALL be checked; once the stretch is in view a re-plan SHALL follow at once and the pass SHALL go on with its normal profile, and a pass past this check SHALL not be checked again. A rover at the commit point SHALL stand there while the lane stays blocked and the stretch is not in view, with one INFO line, throttled. Nonsense values of the parameters SHALL be refused at configure.
 
-#### Scenario: Both lanes blocked, the oncoming box not yet seen
-- **WHEN** the view rule is on, boxes block both lanes side by side on the east half circle, the costmap holds only what the camera has seen, the camera sees the oncoming box only after the confirmation, at the simulator's speed profile
-- **THEN** no move out SHALL start, the body SHALL stay in the own lane and the rover SHALL stop before the own box where it stops without lane borrowing
+#### Scenario: Stretch seen on the approach
+- **WHEN** the view rule is on and one box blocks the own lane on a straight or on the backward lane's half circle, the costmap and the seen space fed by the same camera model, at the rover's settings or the simulator's profile and control periods 0.025 to 0.1 s
+- **THEN** the rover SHALL pass in every run, and where the stretch was seen before the move out the commanded speed SHALL never be 0 between the confirmation and the end of the pass
 
-#### Scenario: Move out refused for the view
-- **WHEN** a box blocks the own lane, a move out fits, and the view check sees nothing (or nothing left of the oncoming lane's near half before the first contact)
-- **THEN** the plan SHALL be the own lane's obstacle stop and the refusals SHALL be counted; with a check that sees everything, or none, the plan SHALL be the same move out as without the rule
+#### Scenario: The oncoming lane never seen
+- **WHEN** the view rule is on and the camera cannot see the oncoming lane beside the box
+- **THEN** the rover SHALL stand at the commit point for 30 s of model time with its body inside the own lane, without creeping, and the waiting state SHALL be set
 
-#### Scenario: Borrow in progress
-- **WHEN** the view check sees nothing from the moment a borrow has started
-- **THEN** the pass SHALL complete as without the rule
+#### Scenario: The view comes late
+- **WHEN** the camera cannot see the oncoming lane beside the box until the rover has stood at the commit point for 3 s, and then can
+- **THEN** the rover SHALL stand, then pass, without contact and on the road
 
-#### Scenario: Scan in the plugin
-- **WHEN** the view rule is on and the plugin drives past a box in its lane with a real costmap and no scan, or a scan that does not cover the oncoming lane beside the box
-- **THEN** the rover SHALL stop before the box in its lane and log that the oncoming lane is not in view yet; with a scan that covers it, the rover SHALL pass
+#### Scenario: Both lanes blocked, the oncoming box seen late
+- **WHEN** the view rule is on and boxes block both lanes side by side on the east half circle, with the nominal camera or one that sees the oncoming box only after the confirmation
+- **THEN** no body corner SHALL cross the centre line, nothing SHALL be touched, and the rover SHALL end stopped before its box (the pass given up, or no move out)
 
-#### Scenario: Box on the forward lane's half circle with the camera
-- **WHEN** the view rule is on, a box blocks the forward lane (radius 2.2 m, the oncoming lane inside) at the middle of a hall half circle and the scan covers +-40 degrees from 0.198 m ahead of base_link
-- **THEN** the rover SHALL stop before the box in its lane, because the oncoming lane beside the box lies outside the scan at every distance within the marking range
+#### Scenario: Box on the forward lane's half circle
+- **WHEN** the view rule is on and a box blocks the forward lane at the middle of a hall half circle
+- **THEN** the rover SHALL either pass or wait at the commit point with its body inside the own lane, never touching the box or leaving the road
+
+#### Scenario: Plugin with scans
+- **WHEN** the view rule is on and the plugin drives past a box with a real costmap and no scan, or scans that do not cover the oncoming lane beside the box
+- **THEN** the rover SHALL stop at the lane edge before the box with its body inside the own lane and log that it waits at the lane edge; with the camera's scans it SHALL pass
 
 ### Requirement: A pass blocked before the body left the lane is given up
-During a borrow, when no candidate is valid and the body (the corridor's own-lane test on the measured pose) is still inside the own lane, the borrow SHALL end, the plan SHALL be the own lane's (its obstacle stop at no more than `borrow_max_speed_mps`), and a new pass SHALL need a new confirmation and, with the view rule on, the view; one INFO line SHALL say that the pass was given up. With the body already outside the own lane the held trajectory rule of "A borrow never leaves the road" SHALL apply unchanged.
+During a borrow, when no candidate is valid and the body (the corridor's own-lane test on the measured pose) is still inside the own lane, the borrow SHALL end, the plan SHALL be the own lane's (its obstacle stop at no more than `borrow_max_speed_mps`), and a new pass SHALL need a new confirmation; this SHALL also end a wait for the view at the commit point; one INFO line SHALL say that the pass was given up. With the body already outside the own lane the held trajectory rule of "A borrow never leaves the road" SHALL apply unchanged.
 
 #### Scenario: Box appears in the oncoming lane as the move out starts
 - **WHEN** a box appears in the oncoming lane beside the box being passed in the cycle the move out starts

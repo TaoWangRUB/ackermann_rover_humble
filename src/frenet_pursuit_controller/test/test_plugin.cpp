@@ -165,7 +165,7 @@ protected:
 
 // Lane borrowing as the launch file sets it for a course: the lane geometry and the zones' frame
 // (no zones here). zones_frame: "course" is the path's frame. scan_topic: the view rule's scan
-// (D15); empty (the default, and the tests of the rules before it): no view rule.
+// (D17); empty (the tests of the rules before it): no view rule.
 std::vector<rclcpp::Parameter> borrowParams(
   const std::string & zones_frame, const std::string & scan_topic = "")
 {
@@ -286,6 +286,7 @@ struct Drive
   double end_x{0.0};
   double end_v{0.0};
   double min_body_clearance{1e9};
+  double max_corner{-1e9};  // left-most body corner (course y, the lane centre at y 0)
   int lethal_footprints{0};
   int band_footprints{0};   // true poses where the band (footprint + pass_clearance_m) touches
   int stops{0};
@@ -469,6 +470,9 @@ Drive driveByTheBox(
       }
       out.min_body_clearance = std::min(out.min_body_clearance,
         obstacles::distance(obstacles::body({x, y, yaw}), box));
+      for (const auto & c : obstacles::body({x, y, yaw}).corners()) {
+        out.max_corner = std::max(out.max_corner, c.y);
+      }
       if (y > out.max_y) {
         out.max_y = y;
         out.x_at_max_y = x;
@@ -691,8 +695,9 @@ namespace
 {
 
 /// Publishes the view rule's scan as the plugin's node receives it: the camera model's scan of
-/// the box from the rover's course pose (or a scan made by hand), the camera's transform odom ->
-/// view_test_camera at the scan's stamp, then spins the plugin's node until the message is there.
+/// the box from the rover's course pose (or a scan made by hand), the transforms odom ->
+/// view_test_camera and odom -> base_link at the scan's stamp, then spins the plugin's node until
+/// the message is there (the plugin marks it in its next cycle).
 class ScanFeeder
 {
 public:
@@ -725,14 +730,18 @@ public:
     const rclcpp::Time now = node_->now();
     cam_.scan(0.0, {x, y, yaw}, {obstacles::box(3.1, 0.0, 0.0, 0.2, 0.2)});
     const auto & sensor = cam_.sensor();
-    geometry_msgs::msg::TransformStamped t;
-    t.header.frame_id = "odom";
-    t.header.stamp = now;
-    t.child_frame_id = "view_test_camera";
-    courseToOdom(sensor.x, sensor.y, t.transform.translation.x, t.transform.translation.y);
-    t.transform.rotation.z = std::sin(0.5 * (sensor.yaw + kYaw));
-    t.transform.rotation.w = std::cos(0.5 * (sensor.yaw + kYaw));
-    tf_->setTransform(t, "test", false);
+    const auto frame = [this, &now](const char * child, double cx, double cy, double cyaw) {
+        geometry_msgs::msg::TransformStamped t;
+        t.header.frame_id = "odom";
+        t.header.stamp = now;
+        t.child_frame_id = child;
+        courseToOdom(cx, cy, t.transform.translation.x, t.transform.translation.y);
+        t.transform.rotation.z = std::sin(0.5 * (cyaw + kYaw));
+        t.transform.rotation.w = std::cos(0.5 * (cyaw + kYaw));
+        tf_->setTransform(t, "test", false);
+      };
+    frame("view_test_camera", sensor.x, sensor.y, sensor.yaw);
+    frame("base_link", x, y, yaw);
     sensor_msgs::msg::LaserScan msg;
     msg.header.frame_id = "view_test_camera";
     msg.header.stamp = now;
@@ -816,11 +825,19 @@ private:
 
 void printViewDrive(const char * label, const Drive & d, const LogCapture & log)
 {
-  std::printf("[plugin view] %s: y max %.3f m at x %.2f, back within 2 cm at x %.2f, end x %.2f, "
-    "end v %.2f, body clearance %.3f m, lethal footprints %d, stopped cycles %d; log lines: "
-    "%d 'not in view yet', %d 'passing through'\n", label, d.max_y, d.x_at_max_y, d.back_at_x,
-    d.end_x, d.end_v, d.min_body_clearance, d.lethal_footprints, d.stops,
-    log.count("not in view yet"), log.count("passing through the oncoming lane"));
+  std::printf("[plugin view] %s: y max %.3f m at x %.2f, body corner up to %+.3f m, back within "
+    "2 cm at x %.2f, end x %.2f, end v %.2f, body clearance %.3f m, lethal footprints %d, stopped "
+    "cycles %d; log lines: %d 'waiting at the lane edge', %d 'moving out up to the lane edge', %d "
+    "'has been seen', %d 'passing through'\n", label, d.max_y, d.x_at_max_y, d.max_corner,
+    d.back_at_x, d.end_x, d.end_v, d.min_body_clearance, d.lethal_footprints, d.stops,
+    log.count("waiting at the lane edge"), log.count("moving out up to the lane edge"),
+    log.count("has been seen"), log.count("passing through the oncoming lane"));
+  for (const auto & l : LogCapture::lines()) {
+    if (l.find("lane edge") != std::string::npos || l.find("has been seen") != std::string::npos) {
+      std::printf("      log: %s\n", l.c_str());
+      break;
+    }
+  }
 }
 
 /// The plugin's INFO lines are throttled to 2 s per call site over the whole process (the node
@@ -832,9 +849,10 @@ void waitOutTheLogThrottle()
 
 }  // namespace
 
-// The view rule with a real costmap and a published scan. No scan at all: the oncoming lane
-// beside the box is never in view, so the rover stops before the box in its lane, and says why.
-TEST_F(PluginBorrowViewTest, NoScanNoPass)
+// The view rule (D17) with a real costmap and published scans. No scan at all: nothing has been
+// seen, so the rover moves out only up to the commit point and waits there, its body inside the
+// own lane, before the box, and says why.
+TEST_F(PluginBorrowViewTest, NoScanHoldsAtTheLaneEdge)
 {
   waitOutTheLogThrottle();
   ctrl_->setPlan(straightPath(8.0));
@@ -842,34 +860,37 @@ TEST_F(PluginBorrowViewTest, NoScanNoPass)
   ScanFeeder feed(node_, tf_, ScanFeeder::Mode::kNone);
   const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0, std::ref(feed));
   printViewDrive("no scan", d, log);
-  EXPECT_LE(d.max_y, 0.083);
+  EXPECT_LE(d.max_corner, 0.19);
   EXPECT_DOUBLE_EQ(d.end_v, 0.0);
   EXPECT_LT(d.end_x + 0.237, 3.0);
   EXPECT_EQ(d.lethal_footprints, 0);
-  EXPECT_GE(log.count("not in view yet"), 1);
-  EXPECT_EQ(log.count("passing through the oncoming lane"), 0);
+  EXPECT_GE(log.count("moving out up to the lane edge"), 1);
+  EXPECT_GE(log.count("waiting at the lane edge"), 1);
+  EXPECT_EQ(log.count("has been seen"), 0);
 }
 
-// The camera's scan of the box from the rover (the scan covers the oncoming lane beside it): the
-// rover passes as without the view rule.
-TEST_F(PluginBorrowViewTest, ScanCoveringTheStretchPasses)
+// The camera's scans of the box from the rover (they cover the oncoming lane beside it on the
+// approach): the rover passes as without the view rule, without waiting.
+TEST_F(PluginBorrowViewTest, CameraScansPass)
 {
+  waitOutTheLogThrottle();
   ctrl_->setPlan(straightPath(8.0));
   LogCapture log;
   ScanFeeder feed(node_, tf_, ScanFeeder::Mode::kCamera);
   ASSERT_TRUE(feed.matched());
   const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0, std::ref(feed));
-  printViewDrive("camera scan", d, log);
+  printViewDrive("camera scans", d, log);
   EXPECT_GT(d.end_x, 6.0);
   EXPECT_GT(d.max_y, 0.25);
   EXPECT_LE(d.max_y, 0.483);
   EXPECT_EQ(d.lethal_footprints, 0);
-  EXPECT_EQ(log.count("not in view yet"), 0);
+  EXPECT_EQ(log.count("waiting at the lane edge"), 0);
+  EXPECT_GE(log.count("passing through the oncoming lane"), 1);
 }
 
-// The same scan cut to +-10 degrees: it never covers the oncoming lane beside the box, so no
-// pass; the INFO line says the rover waits for the view.
-TEST_F(PluginBorrowViewTest, ScanNotCoveringTheStretchNoPass)
+// The same scans cut to +-10 degrees: they never cover the oncoming lane beside the box, so the
+// rover waits at the lane edge inside its lane.
+TEST_F(PluginBorrowViewTest, NarrowScansHoldAtTheLaneEdge)
 {
   waitOutTheLogThrottle();
   ctrl_->setPlan(straightPath(8.0));
@@ -877,11 +898,11 @@ TEST_F(PluginBorrowViewTest, ScanNotCoveringTheStretchNoPass)
   ScanFeeder feed(node_, tf_, ScanFeeder::Mode::kNarrow);
   ASSERT_TRUE(feed.matched());
   const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0, std::ref(feed));
-  printViewDrive("narrow scan", d, log);
-  EXPECT_LE(d.max_y, 0.083);
+  printViewDrive("narrow scans", d, log);
+  EXPECT_LE(d.max_corner, 0.19);
   EXPECT_DOUBLE_EQ(d.end_v, 0.0);
   EXPECT_LT(d.end_x + 0.237, 3.0);
   EXPECT_EQ(d.lethal_footprints, 0);
-  EXPECT_GE(log.count("not in view yet"), 1);
-  EXPECT_EQ(log.count("passing through the oncoming lane"), 0);
+  EXPECT_GE(log.count("waiting at the lane edge"), 1);
+  EXPECT_EQ(log.count("has been seen"), 0);
 }

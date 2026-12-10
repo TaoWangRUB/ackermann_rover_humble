@@ -63,9 +63,9 @@ struct LaneBorrowParams
   double confirm_s{1.0};
   /// ... with the first contact staying within this of the same station.
   double confirm_station_tolerance_m{0.15};
-  /// Speed cap of every trajectory that leaves the own lane, and of the stop while the own
-  /// lane is blocked.
-  double max_speed_mps{0.30};
+  /// Speed cap of every trajectory that leaves the own lane, and of the approach while the own
+  /// lane is blocked (the user's pass speed, 0.50 m/s; a rover cruising slower keeps its speed).
+  double max_speed_mps{0.50};
   /// A move out of the own lane is taken only if its curvature stays within this share of the
   /// planner's curvature limit. The rest is steering authority to correct the tracking error
   /// while the rover moves out; a box that leaves less room is stopped for in the lane.
@@ -73,10 +73,13 @@ struct LaneBorrowParams
   /// Clearance the planner keeps where it can: the footprint grown by this is the band whose
   /// poses rank the candidates free of contact (the caller makes the band check).
   double pass_clearance_m{0.02};
-  /// View rule (D15), used when the caller gives a view check: a move out of the own lane is
-  /// taken only if every pose of it whose body is outside the own lane, from its start up to the
-  /// own lane's first contact plus this, is in view of the sensor at that moment.
+  /// View rule (D17), used when the caller gives a view check (seen space): the stretch of a
+  /// move out that must have been seen is every pose of it whose body is outside the own lane,
+  /// from its start up to the own lane's first contact plus this.
   double view_beyond_contact_m{0.22};
+  /// While that stretch has not been seen, the move out's speed profile stops at the commit
+  /// point: the last station where the stopped body is still inside the own lane, less this.
+  double view_stop_margin_m{0.0};
   /// D16: during a borrow, when no candidate is valid and the body is still inside the own lane,
   /// the borrow ends and the rover stops in its lane (a new pass needs a new confirmation). Only
   /// the tests that show the case without D16 turn it off; not a parameter of the plugin.

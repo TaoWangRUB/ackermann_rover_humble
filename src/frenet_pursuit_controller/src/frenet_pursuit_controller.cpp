@@ -1,9 +1,12 @@
 #include "frenet_pursuit_controller/frenet_pursuit_controller.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nav2_costmap_2d/cost_values.hpp"
@@ -186,16 +189,24 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
     throw std::runtime_error("FrenetPursuitController: " + p + "borrow_move_out_curvature_share "
             "must be in (0, 1]");
   }
-  // The view rule (D15): a pass starts only into space this scan sees. Off by default (empty):
-  // too strict with the +-40 degree camera on curves (no pass on left curves), kept as an option.
+  // The view rule (D17): a pass leaves the own lane only once this scan has seen the space it
+  // moves into (a memory of seen space); until then it stops at the commit point. Empty (the
+  // default): no rule. Not on by default: on the forward lane's half circles the oncoming lane's
+  // inner edge beside the obstacle stays outside the +-40 degree scan in some runs, and the rover
+  // then waits at the commit point (design D17, Findings 16).
   view_scan_topic_ = declareAndGet(node, p + "borrow_view_scan_topic", std::string(""));
   view_max_range_m_ = declareAndGet(node, p + "borrow_view_max_range_m", 2.5);
-  view_max_age_s_ = declareAndGet(node, p + "borrow_view_max_age_s", 0.5);
+  view_memory_s_ = declareAndGet(node, p + "borrow_view_memory_s", 30.0);
   lb.view_beyond_contact_m = declareAndGet(node, p + "borrow_view_beyond_contact_m",
       lb.view_beyond_contact_m);
-  if (!(view_max_range_m_ > 0.0) || !(view_max_age_s_ > 0.0) || lb.view_beyond_contact_m < 0.0) {
+  lb.view_stop_margin_m = declareAndGet(node, p + "borrow_view_stop_margin_m",
+      lb.view_stop_margin_m);
+  if (!(view_max_range_m_ > 0.0) || !(view_memory_s_ > 0.0) || !(lb.view_beyond_contact_m >= 0.0) ||
+    !(lb.view_stop_margin_m >= 0.0))
+  {
     throw std::runtime_error("FrenetPursuitController: " + p + "borrow_view_max_range_m and "
-            "borrow_view_max_age_s must be positive, borrow_view_beyond_contact_m not negative");
+            "borrow_view_memory_s must be positive, borrow_view_beyond_contact_m and "
+            "borrow_view_stop_margin_m not negative");
   }
   const std::string zones = declareAndGet(node, p + "no_borrow_zones", std::string(""));
   zones_frame_ = declareAndGet(node, p + "no_borrow_zones_frame", std::string(""));
@@ -280,14 +291,16 @@ void FrenetPursuitController::configure(
         "through the oncoming lane; end offsets inside the own lane only", plugin_name_.c_str(),
         zones_frame_.empty() ? "not given (no_borrow_zones_frame is empty)" : "unreadable");
     } else {
-      char view[256];
+      char view[320];
       if (view_scan_topic_.empty()) {
         std::snprintf(view, sizeof(view), "no view rule (borrow_view_scan_topic is empty): "
           "space the costmap has no mark in counts as free");
       } else {
-        std::snprintf(view, sizeof(view), "moving out only into space the scan '%s' sees (up to "
-          "%.2f m, scans up to %.2f s old, %.2f m beyond the first contact)",
-          view_scan_topic_.c_str(), view_max_range_m_, view_max_age_s_, lb.view_beyond_contact_m);
+        std::snprintf(view, sizeof(view), "leaving the lane only once the scan '%s' has seen the "
+          "oncoming lane beside the obstacle (up to %.2f m from the sensor, seen within the last "
+          "%.1f s, up to %.2f m beyond the first contact), else waiting at the lane edge (%.2f m "
+          "before it)", view_scan_topic_.c_str(), view_max_range_m_, view_memory_s_,
+          lb.view_beyond_contact_m, lb.view_stop_margin_m);
       }
       RCLCPP_INFO(logger_, "%s: passes a blocked lane through the oncoming lane (on the %s) "
         "after %.2f s blocked at the same station (+-%.2f m), at %.2f m/s at most, moving out "
@@ -304,65 +317,97 @@ void FrenetPursuitController::configure(
     }
   }
 
-  // The newest scan for the view rule; only with lane borrowing.
+  // The seen space for the view rule, in the local costmap's frame and cell size, as wide as the
+  // costmap (all memory allocated here); the scans' subscription only with lane borrowing.
   scan_sub_.reset();
   {
     std::lock_guard<std::mutex> lock(scan_mutex_);
-    scan_.reset();
+    scan_queue_.clear();
   }
+  const auto * cm = costmap_ros_->getCostmap();
+  const int cells = static_cast<int>(std::max(cm->getSizeInCellsX(), cm->getSizeInCellsY()));
+  seen_.configure(cm->getResolution() > 0.0 ? cm->getResolution() : 0.05,
+    cells > 0 ? cells : 160);
+  mark_us_last_ = 0.0;
+  mark_us_max_ = 0.0;
   if (lb.enabled && !view_scan_topic_.empty()) {
     scan_sub_ = node->create_subscription<sensor_msgs::msg::LaserScan>(view_scan_topic_,
         rclcpp::SensorDataQoS(),
         [this](sensor_msgs::msg::LaserScan::ConstSharedPtr msg) {
           std::lock_guard<std::mutex> lock(scan_mutex_);
-          scan_ = std::move(msg);
+          scan_queue_.push_back({std::move(msg), 0});
+          // A bounded queue (the control loop drains it every cycle).
+          while (scan_queue_.size() > 64) {
+            scan_queue_.pop_front();
+          }
         });
   }
 }
 
-ViewFn FrenetPursuitController::viewCheck(const rclcpp::Time & now)
+void FrenetPursuitController::markQueuedScans()
 {
-  if (!params_.borrow.enabled || view_scan_topic_.empty()) {
-    return ViewFn();
-  }
-  const ViewFn never = [](double, double, double) {return false;};
-  sensor_msgs::msg::LaserScan::ConstSharedPtr scan;
+  std::deque<QueuedScan> todo;
   {
     std::lock_guard<std::mutex> lock(scan_mutex_);
-    scan = scan_;
+    todo.swap(scan_queue_);
   }
-  if (!scan) {
-    return never;
+  if (todo.empty()) {
+    return;
   }
-  const rclcpp::Time stamp(scan->header.stamp, now.get_clock_type());
-  if ((now - stamp).seconds() > view_max_age_s_) {
-    return never;
-  }
-  try {
-    // The pose into the scan's frame as it was when the scan was taken.
-    const auto t = tf_->lookupTransform(scan->header.frame_id, path_frame_,
-        tf2_ros::fromMsg(scan->header.stamp));
-    view_x_ = t.transform.translation.x;
-    view_y_ = t.transform.translation.y;
-    const double yaw = yawOf(t.transform.rotation);
-    view_cos_ = std::cos(yaw);
-    view_sin_ = std::sin(yaw);
-  } catch (const tf2::TransformException &) {
-    return never;
-  }
-  view_rays_.angle_min = scan->angle_min;
-  view_rays_.angle_increment = scan->angle_increment;
-  view_rays_.ranges = scan->ranges;
   // The footprint's circumscribed circle around base_link (for a circle footprint its radius).
   double max_dist = 0.0;
   for (const auto & q : costmap_ros_->getRobotFootprint()) {
     max_dist = std::max(max_dist, std::hypot(q.x, q.y));
   }
   view_radius_ = max_dist;
-  return [this](double x, double y, double) {
-           const double sx = view_x_ + view_cos_ * x - view_sin_ * y;
-           const double sy = view_y_ + view_sin_ * x + view_cos_ * y;
-           return scanSeesCircle(view_rays_, sx, sy, view_radius_, view_max_range_m_);
+  const std::string frame = costmap_ros_->getGlobalFrameID();
+  const std::string base = costmap_ros_->getBaseFrameID();
+  std::deque<QueuedScan> retry;
+  for (auto & q : todo) {
+    const auto & m = *q.msg;
+    try {
+      // The sensor and the rover where they were when the scan was taken.
+      const auto stamp = tf2_ros::fromMsg(m.header.stamp);
+      const auto sensor = tf_->lookupTransform(frame, m.header.frame_id, stamp);
+      const auto rover = tf_->lookupTransform(frame, base, stamp);
+      const auto t0 = std::chrono::steady_clock::now();
+      ScanRays rays;
+      rays.angle_min = m.angle_min;
+      rays.angle_increment = m.angle_increment;
+      rays.range_min = m.range_min;
+      rays.range_max = m.range_max > 0.0f ? m.range_max : std::numeric_limits<double>::infinity();
+      rays.ranges = m.ranges;
+      const double t = rclcpp::Time(m.header.stamp, clock_->get_clock_type()).seconds();
+      seen_.markScan(rays, sensor.transform.translation.x, sensor.transform.translation.y,
+        yawOf(sensor.transform.rotation), view_max_range_m_, t);
+      seen_.markCircle(rover.transform.translation.x, rover.transform.translation.y, view_radius_,
+        t);
+      mark_us_last_ = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - t0).count();
+      mark_us_max_ = std::max(mark_us_max_, mark_us_last_);
+    } catch (const tf2::TransformException &) {
+      // TF may not have reached the scan's stamp yet: tried again in the next cycles, then
+      // dropped (a scan without a transform marks nothing).
+      if (++q.tries < 3) {
+        retry.push_back(q);
+      }
+    }
+  }
+  if (!retry.empty()) {
+    std::lock_guard<std::mutex> lock(scan_mutex_);
+    scan_queue_.insert(scan_queue_.begin(), retry.begin(), retry.end());
+  }
+}
+
+ViewFn FrenetPursuitController::viewCheck(double t_now)
+{
+  if (!params_.borrow.enabled || view_scan_topic_.empty()) {
+    return ViewFn();
+  }
+  return [this, t_now](double x, double y, double) {
+           const double wx = tf_x_ + tf_cos_ * x - tf_sin_ * y;
+           const double wy = tf_y_ + tf_sin_ * x + tf_cos_ * y;
+           return seen_.circleSeen(wx, wy, view_radius_, t_now, view_memory_s_);
          };
 }
 
@@ -373,7 +418,7 @@ void FrenetPursuitController::cleanup()
   scan_sub_.reset();
   {
     std::lock_guard<std::mutex> lock(scan_mutex_);
-    scan_.reset();
+    scan_queue_.clear();
   }
   std::lock_guard<std::mutex> lock(mutex_);
   core_.reset();
@@ -491,11 +536,12 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
   }
   const Pose2 p{in_path.pose.position.x, in_path.pose.position.y, yawOf(in_path.pose.orientation)};
 
-  // Collision checks: path frame -> costmap frame.
+  // Collision checks and the view rule's seen space: path frame -> costmap frame.
   CollisionFn collides_fn;
   CollisionFn in_band_fn;
   std::unique_ptr<std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t>> costmap_lock;
-  if (collision_check_) {
+  const bool view_rule = params_.borrow.enabled && !view_scan_topic_.empty();
+  if (collision_check_ || view_rule) {
     try {
       const auto t = tf_->lookupTransform(costmap_ros_->getGlobalFrameID(), path_frame_,
           tf2::TimePointZero);
@@ -504,40 +550,47 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
       tf_yaw_ = yawOf(t.transform.rotation);
       tf_cos_ = std::cos(tf_yaw_);
       tf_sin_ = std::sin(tf_yaw_);
-      collision_checker_.setCostmap(costmap_ros_->getCostmap());
-      footprint_ = costmap_ros_->getRobotFootprint();
-      costmap_lock = std::make_unique<std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t>>(
-        *(costmap_ros_->getCostmap()->getMutex()));
-      collides_fn = [this](double x, double y, double yaw) {
-          return touches(x, y, yaw, footprint_);
-        };
-      const double clearance = params_.borrow.pass_clearance_m;
-      if (params_.borrow.enabled && clearance > 0.0) {
-        // The band: a circular footprint grown in radius, a polygon padded as the costmap pads.
-        band_footprint_ = footprint_;
-        if (costmap_ros_->getUseRadius()) {
-          for (auto & q : band_footprint_) {
-            const double r = std::hypot(q.x, q.y);
-            if (r > 1e-9) {
-              q.x *= (r + clearance) / r;
-              q.y *= (r + clearance) / r;
-            }
-          }
-        } else {
-          nav2_costmap_2d::padFootprint(band_footprint_, clearance);
-        }
-        in_band_fn = [this](double x, double y, double yaw) {
-            return touches(x, y, yaw, band_footprint_);
-          };
-      }
     } catch (const tf2::TransformException & ex) {
       FPC_THROW_TF_ERROR(std::string("FrenetPursuitController: no transform from ") +
         path_frame_ + " to " + costmap_ros_->getGlobalFrameID() + ": " + ex.what());
     }
   }
+  if (collision_check_) {
+    collision_checker_.setCostmap(costmap_ros_->getCostmap());
+    footprint_ = costmap_ros_->getRobotFootprint();
+    costmap_lock = std::make_unique<std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t>>(
+      *(costmap_ros_->getCostmap()->getMutex()));
+    collides_fn = [this](double x, double y, double yaw) {
+        return touches(x, y, yaw, footprint_);
+      };
+    const double clearance = params_.borrow.pass_clearance_m;
+    if (params_.borrow.enabled && clearance > 0.0) {
+      // The band: a circular footprint grown in radius, a polygon padded as the costmap pads.
+      band_footprint_ = footprint_;
+      if (costmap_ros_->getUseRadius()) {
+        for (auto & q : band_footprint_) {
+          const double r = std::hypot(q.x, q.y);
+          if (r > 1e-9) {
+            q.x *= (r + clearance) / r;
+            q.y *= (r + clearance) / r;
+          }
+        }
+      } else {
+        nav2_costmap_2d::padFootprint(band_footprint_, clearance);
+      }
+      in_band_fn = [this](double x, double y, double yaw) {
+          return touches(x, y, yaw, band_footprint_);
+        };
+    }
+  }
 
-  // The borrow confirmation counts on the node clock (sim time in a simulation).
-  const ViewFn in_view_fn = viewCheck(clock_->now());
+  // The view rule: the scans since the last cycle into the seen space, then its check. The
+  // borrow confirmation and the seen space's memory count on the node clock (sim time in a
+  // simulation).
+  if (view_rule) {
+    markQueuedScans();
+  }
+  const ViewFn in_view_fn = viewCheck(t_call);
   const StepResult r = core_.step(p, velocity.linear.x, velocity.angular.z, collides_fn, t_call,
       in_band_fn, in_view_fn);
   costmap_lock.reset();
@@ -572,10 +625,10 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
         std::snprintf(way_back, sizeof(way_back), ", %d ways back refused inside the clearance",
           r.plan_stats.way_back_band_refusals);
       }
-      char view[64] = "";
-      if (r.plan_stats.move_out_view_refusals > 0) {
-        std::snprintf(view, sizeof(view), ", %d moves out refused, not in view",
-          r.plan_stats.move_out_view_refusals);
+      char view[96] = "";
+      if (r.view_pending) {
+        std::snprintf(view, sizeof(view), ", oncoming lane not seen yet: stop at the lane edge "
+          "%.2f m", r.s_commit);
       }
       std::snprintf(corridor, sizeof(corridor), ", corridor at the rover %+.3f..%+.3f m, %d "
         "evaluated%s%s%s%s", r.corridor_min, r.corridor_max, r.plan_stats.evaluated,
@@ -594,13 +647,23 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
       plugin_name_.c_str(), r.plan_stats.first_contact_s, r.blocked_for_s);
   }
   if (r.borrow_started) {
+    char pending[160] = "";
+    if (r.view_pending) {
+      std::snprintf(pending, sizeof(pending), "; the oncoming lane beside the obstacle has not "
+        "been seen yet: moving out up to the lane edge only, at %.2f m", r.s_commit);
+    }
     RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000, "%s: lane blocked, passing through the oncoming "
-      "lane: end offset %+.2f m from the lane centre, at %.2f m along the path",
-      plugin_name_.c_str(), r.d_end, r.s);
+      "lane: end offset %+.2f m from the lane centre, at %.2f m along the path%s",
+      plugin_name_.c_str(), r.d_end, r.s, pending);
   }
-  if (r.waiting_for_view) {
-    RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000, "%s: lane blocked, the oncoming lane beside the "
-      "obstacle is not in view yet", plugin_name_.c_str());
+  if (r.stopped_for_view) {
+    RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000, "%s: lane blocked, waiting at the lane edge: the "
+      "oncoming lane beside the obstacle has not been seen yet (seen space: one scan marked in "
+      "%.0f us, at most %.0f us)", plugin_name_.c_str(), mark_us_last_, mark_us_max_);
+  }
+  if (r.view_cleared) {
+    RCLCPP_INFO(logger_, "%s: the oncoming lane beside the obstacle has been seen: passing, at "
+      "%.2f m along the path", plugin_name_.c_str(), r.s);
   }
   if (r.pass_given_up) {
     RCLCPP_INFO(logger_, "%s: pass given up: the oncoming lane is blocked, stopping in the own "

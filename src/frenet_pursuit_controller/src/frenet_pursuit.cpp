@@ -41,6 +41,7 @@ const char * toString(ReplanReason r)
     case ReplanReason::kTrackingError: return "tracking_error";
     case ReplanReason::kCollision: return "collision";
     case ReplanReason::kCycle: return "cycle";
+    case ReplanReason::kViewCleared: return "view_cleared";
   }
   return "?";
 }
@@ -85,6 +86,7 @@ std::string FrenetPursuit::setPath(const std::vector<Point2> & points, bool borr
   borrow_on_path_ = borrow_on_path;
   corridor_.build(ref_, params_.borrow, borrow_on_path_);
   blocked_ = false;  // its station was on the old path
+  view_pending_ = false;
   held_ = Trajectory{};
   new_path_ = true;
   located_ = false;
@@ -118,6 +120,7 @@ void FrenetPursuit::reset()
   borrow_on_path_ = true;
   borrowing_ = false;
   blocked_ = false;
+  view_pending_ = false;
   clock_s_ = 0.0;
   held_ = Trajectory{};
   new_path_ = false;
@@ -228,6 +231,12 @@ StepResult FrenetPursuit::step(
         reason = ReplanReason::kCollision;
       }
     }
+    // D17: the held move out waits for its stretch to be seen; once it is, re-plan at once.
+    if (reason == ReplanReason::kNone && view_pending_ && in_view && corridor_.active() &&
+      planner_.inViewOutsideOwnLane(ref_, held_, held_.s0, view_to_s_, corridor_, in_view))
+    {
+      reason = ReplanReason::kViewCleared;
+    }
   }
 
   if (reason != ReplanReason::kNone) {
@@ -265,6 +274,7 @@ StepResult FrenetPursuit::step(
       // confirmation, counted from this plan on below.
       borrowing_ = false;
       blocked_ = false;
+      view_pending_ = false;
       r.pass_given_up = true;
     } else if (borrowing_ && corridor != nullptr && stats.own_offsets_only && held_.valid) {
       // No valid candidate during a borrow: the held trajectory stays the plan while it is free
@@ -281,8 +291,13 @@ StepResult FrenetPursuit::step(
         r.held_kept = true;
       } else {
         planned = held_;
-        const double s_stop = std::max(proj.s,
+        double s_stop = std::max(proj.s,
             std::min(ref_.length(), sb - params_.planner.obstacle_stop_margin_m));
+        if (held_.view_stop) {
+          // Still waiting for the view (D17): not beyond the commit point.
+          s_stop = std::min(s_stop, held_.profile.sStop());
+        }
+        planned.view_stop = false;
         planned.profile.build(ref_, proj.s, start.v, targetSpeed(), s_stop,
             params_.planner.speed);
         planned.profile.capFromStart(std::min(targetSpeed(), params_.borrow.max_speed_mps),
@@ -306,12 +321,9 @@ StepResult FrenetPursuit::step(
         } else if (now - blocked_since_s_ >= b.confirm_s - 1e-6) {
           // Blocked at the same station in every plan for long enough: the oncoming lane may
           // be used from this plan on.
-          // With a view check, a move out only into space the sensor sees now, up to the first
-          // contact plus view_beyond_contact_m (D15).
           PlanStats again;
           held_ = planner_.plan(ref_, start, targetSpeed(), ref_.length(), collides, &again,
-              corridor, true, in_band, in_view,
-              stats.first_contact_s + params_.borrow.view_beyond_contact_m);
+              corridor, true, in_band);
           again.collision_checks += stats.collision_checks;
           again.band_checks += stats.band_checks;
           again.own_lane_blocked = true;
@@ -342,9 +354,35 @@ StepResult FrenetPursuit::step(
         borrowing_ = true;
         blocked_ = false;
         r.borrow_started = true;
+        // D17: its move out must have been seen up to the obstacle (the own lane's first contact
+        // in the confirming plan) plus view_beyond_contact_m.
+        view_pending_ = static_cast<bool>(in_view);
+        view_to_s_ = (std::isnan(r.plan_stats.first_contact_s) ?
+          start.s + params_.planner.collision_check_length_m : r.plan_stats.first_contact_s) +
+          params_.borrow.view_beyond_contact_m;
       }
-      r.waiting_for_view = r.borrow_confirmed && !r.borrow_started &&
-        r.plan_stats.move_out_view_refusals > 0;
+      if (!in_view) {
+        view_pending_ = false;
+      }
+      // D17: every move out planned while the view is pending is checked; seen, the pass goes on
+      // as planned, else the same trajectory stops at the commit point.
+      if (view_pending_ && borrowing_ && !stats.own_offsets_only &&
+        !corridor_.contains(ref_, proj.s, held_.d_end, 0.0, false))
+      {
+        if (planner_.inViewOutsideOwnLane(ref_, held_, held_.s0, view_to_s_, corridor_, in_view)) {
+          view_pending_ = false;
+          r.view_cleared = !r.borrow_started;
+        } else {
+          const double s_edge = planner_.ownLaneEnd(ref_, held_, held_.s0, view_to_s_, corridor_);
+          const double s_commit = std::max(start.s,
+              std::min(ref_.length(), s_edge - params_.borrow.view_stop_margin_m));
+          held_.profile.build(ref_, start.s, start.v, targetSpeed(), s_commit,
+            params_.planner.speed);
+          held_.profile.capFromStart(std::min(targetSpeed(), params_.borrow.max_speed_mps),
+            params_.planner.speed.decel_max);
+          held_.view_stop = true;
+        }
+      }
     }
     r.plan_time_us = microsSince(tp);
   }
@@ -364,8 +402,15 @@ StepResult FrenetPursuit::step(
       }
     }
   }
+  if (!borrowing_) {
+    view_pending_ = false;
+  }
   r.borrowing = borrowing_;
   r.d_end = held_.d_end;
+  r.view_pending = view_pending_ && held_.view_stop;
+  if (held_.view_stop) {
+    r.s_commit = held_.profile.sStop();
+  }
 
   // Track the held trajectory.
   r.pursuit = purePursuit(ref_, held_, pose, v, yaw_rate, proj.s, params_.pursuit);
@@ -384,9 +429,11 @@ StepResult FrenetPursuit::step(
   // The predicted pose already includes the travel during the latency; stop
   // when it is within half a cycle's travel of the stop.
   const double half_cycle = 0.5 * std::max(std::max(0.0, v), v_min) * dt;
-  // Stopped for an obstacle (see the top of frenet_pursuit.hpp): the hold ends when the way is
-  // free or the stop point has moved on.
-  if (obstacle_hold_ && (!held_.obstacle_stop ||
+  // Stopped for an obstacle (see the top of frenet_pursuit.hpp), or at the commit point for the
+  // view (D17, held the same way): the hold ends when the way is free (a plan without such a
+  // stop) or the stop point has moved on.
+  const bool held_stop_point = held_.obstacle_stop || held_.view_stop;
+  if (obstacle_hold_ && (!held_stop_point ||
     s_stop > obstacle_hold_s_ + params_.obstacle_restart_distance_m))
   {
     obstacle_hold_ = false;
@@ -395,11 +442,13 @@ StepResult FrenetPursuit::step(
     v_cmd = 0.0;
   } else if (obstacle_hold_) {
     v_cmd = 0.0;
-    r.stopping_for_obstacle = true;
+    r.stopping_for_obstacle = held_.obstacle_stop;
+    r.stopped_for_view = held_.view_stop;
   } else if (r.remaining <= half_cycle) {
     v_cmd = 0.0;
-    if (held_.obstacle_stop) {
-      r.stopping_for_obstacle = true;
+    if (held_stop_point) {
+      r.stopping_for_obstacle = held_.obstacle_stop;
+      r.stopped_for_view = held_.view_stop;
       obstacle_hold_ = true;
       obstacle_hold_s_ = s_stop;
     } else {

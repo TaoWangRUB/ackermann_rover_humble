@@ -59,8 +59,9 @@ controller_server:
       stop_approach_m: 0.5
       obstacle_stop_margin_m: 0.15
       # The trajectory is checked against the local costmap far enough to stop from the top
-      # speed before an obstacle that has just appeared, and for a lane change (brake to
-      # 0.30 m/s, confirm, move out over about 1.05 m: 2.1-2.2 m at 2.0 m/s):
+      # speed before an obstacle that has just appeared, and for a lane change (brake to the
+      # pass speed borrow_max_speed_mps 0.50 m/s, confirm, move out over about 1.05 m; the closed
+      # loop needs 1.6 m of checked length for it, add-lane-borrow-pass design, Approach budget):
       #   (v^2 - v_min^2) / (2 decel) + approach + v * (speed latency + one control period
       #   + one costmap update) + margin
       #   = (4.0 - 0.09) / 6.0 + 0.5 + 2.0 * (0.10 + 0.10 + 0.20) + 0.15 = 2.10 m

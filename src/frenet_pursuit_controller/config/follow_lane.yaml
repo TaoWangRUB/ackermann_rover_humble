@@ -111,9 +111,10 @@ controller_server:
       borrow_confirm_station_tolerance_m: 0.15  # ... with the first contact within this of the
                                     # same station; one free plan starts the count again. Until
                                     # then the rover approaches and brakes for the stop
-      borrow_max_speed_mps: 0.30    # speed cap of a trajectory outside the own lane, and of the
-                                    # approach while the own lane is blocked; the rover brakes
-                                    # down to it (max_decel_mps2) from the first blocked plan on
+      borrow_max_speed_mps: 0.50    # speed cap of a trajectory outside the own lane, and of the
+                                    # approach while the own lane is blocked (the pass speed); the
+                                    # rover brakes down to it (max_decel_mps2) from the first
+                                    # blocked plan on; a slower target speed is kept
       borrow_move_out_curvature_share: 0.8  # a move out of the own lane only within this share
                                     # of the curvature limit (1 / min_turning_radius_m); the rest
                                     # is steering authority to correct the tracking error. A box
@@ -122,24 +123,40 @@ controller_server:
                                     # (the footprint grown by this; a circle in radius): the
                                     # largest tracking error in a pass plus what the footprint
                                     # can cut between two check poses, see the change's design
-      borrow_view_scan_topic: ""    # "" = no view rule (default; unseen space counts as free).
-                                    # Off because it is too strict with the +-40 degree camera on
-                                    # curves (no pass on left curves); kept as an option, a
-                                    # commit-point variant with a memory of seen space is open.
-                                    # With a topic (e.g. "/scan") a pass starts only into space
-                                    # this scan sees now: every pose of the move out whose body
-                                    # is outside the own lane, up to the own lane's first contact
-                                    # + borrow_view_beyond_contact_m, needs every ray towards the
-                                    # costmap footprint there (its circumscribed circle) to reach
-                                    # the circle's near edge, none NaN, the circle inside the
-                                    # scan's angles. Until then the rover approaches in its lane.
-                                    # No scan, an old scan or no transform: no pass
-      borrow_view_max_range_m: 2.5  # the footprint's centre at most this far from the sensor (the
-                                    # local costmap's obstacle_max_range: where it stops marking)
-      borrow_view_max_age_s: 0.5    # a scan older than this (node clock) counts as no scan
-      borrow_view_beyond_contact_m: 0.22  # the view is needed up to the own lane's first contact
-                                    # plus this (the costmap circle's radius: base_link abreast
-                                    # of the obstacle's near face)
+      borrow_view_scan_topic: ""    # the view rule (D17); "" = none (the default: unseen space
+                                    # counts as free; not on by default because on the forward
+                                    # lane's half circles the oncoming lane's inner edge beside
+                                    # the obstacle stays outside the +-40 degree scan in some
+                                    # runs, and the rover then waits at the lane edge; see the
+                                    # change's design). With a topic (e.g. "/scan") a pass
+                                    # leaves the own lane only once this scan has
+                                    # seen the space it moves into: every pose of the move out
+                                    # whose body is outside the own lane, up to the own lane's
+                                    # first contact + borrow_view_beyond_contact_m, needs every
+                                    # cell under the costmap footprint there (its circumscribed
+                                    # circle) seen within borrow_view_memory_s. Until then the
+                                    # same move out stops at the commit point (the last station
+                                    # with the stopped body inside the own lane, less
+                                    # borrow_view_stop_margin_m) and the rover waits there while
+                                    # the lane stays blocked. Seen space: a grid in the local
+                                    # costmap's frame and cell size, every scan marking the cells
+                                    # along its rays up to the hit (its cell included) or up to
+                                    # borrow_view_max_range_m (+inf), with the sensor pose from TF
+                                    # at the scan's stamp, and the footprint where the rover stood
+                                    # then; NaN, -inf and returns nearer than range_min mark
+                                    # nothing, a scan without a transform marks nothing
+      borrow_view_max_range_m: 2.5  # rays mark at most this far from the sensor (the local
+                                    # costmap's obstacle_max_range: beyond it an obstacle would not
+                                    # be in the costmap, so the space does not count as seen)
+      borrow_view_memory_s: 30.0    # a cell counts as seen this long after a scan saw it (static
+                                    # world, longer than a wait at the lane edge should last; does
+                                    # not cover something that enters seen space from outside the
+                                    # camera's view)
+      borrow_view_beyond_contact_m: 0.22  # the stretch that must have been seen ends this far
+                                    # beyond the own lane's first contact (the costmap circle's
+                                    # radius: base_link abreast of the obstacle's near face)
+      borrow_view_stop_margin_m: 0.0  # the commit point lies this far before the last station
+                                    # with the stopped body inside the own lane
       no_borrow_zones: ""           # polygons [[[x, y], [x, y], ...], ...] where the oncoming lane
                                     # is never used (junctions; the launch file computes them
                                     # from the lane map)

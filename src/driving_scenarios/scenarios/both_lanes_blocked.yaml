@@ -35,7 +35,11 @@ story:
     events:
       # The boxes go once the rover has stood 3 s; the 5 m make sure that is the stop before
       # them (geometry: the stop before the boxes comes after about 7.8 m of path from the
-      # start, 4.8 m of straight and 3.3 m of the half circle less the stop's 0.32 m).
+      # start, 4.8 m of straight and 3.3 m of the half circle less the stop's 0.32 m). With the
+      # view rule switched on (add-lane-borrow-pass D17, off by default) a stand of 3 s at the
+      # lane edge, about 1.0-1.2 m before the boxes, would fire them too; in the closed loop the
+      # rover never stood there with this camera (the oncoming box is seen on the way to the
+      # lane edge and the pass is given up, D16).
       - event: own_box_taken_away
         start_trigger: [[{traveled_distance: 5.0}, {stand_still: 3.0}]]
         action: {delete_entity: box_own}

@@ -1,5 +1,6 @@
 // A camera model for the closed-loop tests of lane borrowing: the costmap the controller reads
-// holds only what the depth camera has seen, and the same scans answer the view rule (D15).
+// holds only what the depth camera has seen, and the same scans feed the view rule's seen space
+// (D17, seen_space.hpp).
 //
 // The simulator's sensor chain (2026-12-10): the depth camera 0.198 m ahead of base_link (30 Hz,
 // near clip 0.3 m), depthimage_to_laserscan to /scan (-39.9 .. +40.0 degrees, 640 rays), the
@@ -9,19 +10,23 @@
 // nearest box on a ray hides those behind it); a ray that hits nothing is +inf, a hit nearer than
 // the near clip gives no depth (NaN), as the camera returns none there; the costmap update
 // (called by the harness) marks the cell of every hit of the newest scan within mark_range_m of
-// the sensor. Marks stay once made (the boxes do not move; nothing clears them). The view check
-// is the plugin's: the costmap circle at the pose, taken into the newest scan's sensor frame,
-// against that scan (scan_view.hpp), not older than max_age_s.
+// the sensor. Marks stay once made (the boxes do not move; nothing clears them). The seen space is
+// the plugin's: every scan, queued, is marked at the next control cycle (updateSeen) with the
+// sensor's pose and the footprint circle where base_link stood when it was taken; the view check
+// asks whether the cells under the footprint circle at a pose were seen within view_memory_s.
+// A cut (a region the camera cannot see into) turns every ray that would enter it before its hit
+// into NaN: the camera "cut so that it cannot see" the oncoming lane.
 #ifndef FRENET_PURSUIT_CONTROLLER__TEST__CAMERA_MODEL_HPP_
 #define FRENET_PURSUIT_CONTROLLER__TEST__CAMERA_MODEL_HPP_
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <utility>
 #include <vector>
 
-#include "frenet_pursuit_controller/scan_view.hpp"
+#include "frenet_pursuit_controller/seen_space.hpp"
 #include "obstacles.hpp"
 
 namespace camera
@@ -29,6 +34,9 @@ namespace camera
 
 using frenet_pursuit_controller::Pose2;
 using frenet_pursuit_controller::ScanRays;
+
+/// Distance along the ray (ox, oy) + t (dx, dy), t >= 0, at which it enters a region, or +inf.
+using CutFn = std::function<double (double ox, double oy, double dx, double dy)>;
 
 struct CameraParams
 {
@@ -39,14 +47,18 @@ struct CameraParams
   double near_m{0.3};
   double mark_range_m{2.5};
   double scan_period_s{1.0 / 30.0};
-  /// The view check (the plugin's parameters).
+  /// The seen space (the plugin's parameters): rays mark up to view_max_range_m, a cell counts as
+  /// seen for view_memory_s, the footprint's circle, the costmap's cell size and window.
   double view_max_range_m{2.5};
-  double view_max_age_s{0.5};
+  double view_memory_s{30.0};
   double footprint_radius_m{obstacles::kRobotRadius};
-  /// A variant of the view check (not the plugin's): a pose also counts as in view when it was in
-  /// view of one of the scans of the last view_memory_s (one kept every 0.2 s), what a costmap
-  /// that keeps seen free space would know. 0: the newest scan only (the rule as built).
-  double view_memory_s{0.0};
+  double resolution_m{0.05};
+  int window_cells{160};
+  /// A region the camera cannot see into (empty: none).
+  CutFn cut;
+  /// A variant of the view check (not the plugin's): a cell counts as under the footprint only if
+  /// its centre lies inside the circle (the plugin: every cell the circle overlaps).
+  bool cells_centre_in{false};
 };
 
 /// Distance along the ray (ox, oy) + t (dx, dy), t >= 0, to the rectangle, or +inf.
@@ -85,13 +97,74 @@ inline double rayToRect(double ox, double oy, double dx, double dy, const obstac
   return t0;
 }
 
+/// Cuts: the half plane y > y0 (the oncoming lane of a lane along x at y0 - 0.2 and beyond).
+inline CutFn cutAbove(double y0)
+{
+  return [y0](double, double oy, double, double dy) {
+           if (oy > y0) {
+             return 0.0;
+           }
+           return dy > 1e-12 ? (y0 - oy) / dy : std::numeric_limits<double>::infinity();
+         };
+}
+
+/// Cuts: inside (inside true) or outside the circle of radius r around (cx, cy).
+inline CutFn cutCircle(double cx, double cy, double r, bool inside)
+{
+  return [cx, cy, r, inside](double ox, double oy, double dx, double dy) {
+           const double px = ox - cx;
+           const double py = oy - cy;
+           const double c = px * px + py * py - r * r;   // < 0: the origin is inside the circle
+           if ((c < 0.0) == inside) {
+             return 0.0;
+           }
+           const double b = px * dx + py * dy;
+           const double disc = b * b - c;
+           if (disc < 0.0) {
+             return std::numeric_limits<double>::infinity();
+           }
+           const double q = std::sqrt(disc);
+           // Entering the inside: the nearer root ahead; leaving it (outside region): the far root.
+           const double t = inside ? -b - q : -b + q;
+           return t >= 0.0 ? t : std::numeric_limits<double>::infinity();
+         };
+}
+
+/// Cuts: the part of a region (beyond: true where a point lies in it) within radius r of (cx, cy),
+/// found along the ray every 0.01 m inside that circle (e.g. the oncoming lane beside an
+/// obstacle).
+inline CutFn cutNear(double cx, double cy, double r, std::function<bool(double, double)> beyond)
+{
+  return [cx, cy, r, beyond](double ox, double oy, double dx, double dy) {
+           const double px = ox - cx;
+           const double py = oy - cy;
+           const double b = px * dx + py * dy;
+           const double c = px * px + py * py - r * r;
+           const double disc = b * b - c;
+           if (disc < 0.0) {
+             return std::numeric_limits<double>::infinity();
+           }
+           const double q = std::sqrt(disc);
+           const double t0 = std::max(0.0, -b - q);
+           const double t1 = -b + q;
+           for (double t = t0; t <= t1; t += 0.01) {
+             if (beyond(ox + t * dx, oy + t * dy)) {
+               return t;
+             }
+           }
+           return std::numeric_limits<double>::infinity();
+         };
+}
+
 class CameraModel
 {
 public:
   explicit CameraModel(const CameraParams & p = CameraParams())
-  : p_(p), seen_(-6.0, -6.0, 18.0, 6.0) {}
+  : p_(p), costmap_(-6.0, -6.0, 18.0, 6.0), seen_(p.resolution_m, p.window_cells) {}
 
   const CameraParams & params() const {return p_;}
+  /// Another camera from now on (the seen space and the costmap's marks stay).
+  void setParams(const CameraParams & p) {p_ = p;}
 
   /// A new scan is due at plant time t.
   bool due(double t) const {return t >= next_scan_ - 1e-9;}
@@ -99,28 +172,18 @@ public:
   /// Takes a scan from the true pose of base_link at time t against the boxes present.
   void scan(double t, const Pose2 & base, const std::vector<obstacles::Rect> & boxes)
   {
-    if (have_scan_) {
-      scan_t_prev_ = scan_t_;
-      sensor_prev_ = sensor_;
-    }
     sensor_ = {base.x + p_.ahead_m * std::cos(base.yaw), base.y + p_.ahead_m * std::sin(base.yaw),
       base.yaw};
-    scan_t_ = t;
     // The next scan one period after the one due now (the first: one period after t).
     next_scan_ = next_scan_ < t - p_.scan_period_s ? t + p_.scan_period_s :
       next_scan_ + p_.scan_period_s;
     if (next_scan_ <= t + 1e-9) {
       next_scan_ = t + p_.scan_period_s;
     }
-    if (p_.view_memory_s > 0.0 && have_scan_ && t - kept_t_ >= 0.2 - 1e-9) {
-      kept_.push_back({scan_t_prev_, sensor_prev_, rays_});
-      kept_t_ = t;
-      while (!kept_.empty() && t - kept_.front().t > p_.view_memory_s) {
-        kept_.erase(kept_.begin());
-      }
-    }
     rays_.angle_min = p_.angle_min_rad;
     rays_.angle_increment = (p_.angle_max_rad - p_.angle_min_rad) / (p_.rays - 1);
+    rays_.range_min = 0.1;
+    rays_.range_max = 20.0;
     rays_.ranges.assign(static_cast<std::size_t>(p_.rays), 0.0f);
     hits_.clear();
     for (int i = 0; i < p_.rays; ++i) {
@@ -132,7 +195,9 @@ public:
         best = std::min(best, rayToRect(sensor_.x, sensor_.y, dx, dy, b));
       }
       float r = std::numeric_limits<float>::infinity();
-      if (best < p_.near_m) {
+      const double cut = p_.cut ? p_.cut(sensor_.x, sensor_.y, dx, dy) :
+        std::numeric_limits<double>::infinity();
+      if (best < p_.near_m || (cut < best && cut < p_.view_max_range_m)) {
         r = std::numeric_limits<float>::quiet_NaN();
       } else if (std::isfinite(best)) {
         r = static_cast<float>(best);
@@ -143,6 +208,7 @@ public:
       }
       rays_.ranges[static_cast<std::size_t>(i)] = r;
     }
+    queued_.push_back({t, sensor_, base, rays_});
     have_scan_ = true;
   }
 
@@ -150,27 +216,44 @@ public:
   void updateCostmap()
   {
     for (const auto & h : hits_) {
-      seen_.markPoint(h.x, h.y);
+      costmap_.markPoint(h.x, h.y);
     }
   }
 
-  const obstacles::Grid & costmap() const {return seen_;}
+  /// The control cycle marks the scans queued since the last one in the seen space (as the
+  /// plugin does); returns the number of scans marked.
+  int updateSeen()
+  {
+    const int n = static_cast<int>(queued_.size());
+    for (const auto & q : queued_) {
+      seen_.markScan(q.rays, q.sensor.x, q.sensor.y, q.sensor.yaw, p_.view_max_range_m, q.t);
+      seen_.markCircle(q.base.x, q.base.y, p_.footprint_radius_m, q.t);
+    }
+    queued_.clear();
+    return n;
+  }
 
-  /// The view rule's check at time now: the footprint circle at (x, y) in the newest scan.
+  const obstacles::Grid & costmap() const {return costmap_;}
+  const frenet_pursuit_controller::SeenSpace & seenSpace() const {return seen_;}
+
+  /// The view rule's check at time now: the cells under the footprint circle at (x, y) were seen.
   bool inView(double x, double y, double now) const
   {
-    if (!have_scan_ || now - scan_t_ > p_.view_max_age_s) {
-      return false;
+    if (!p_.cells_centre_in) {
+      return seen_.circleSeen(x, y, p_.footprint_radius_m, now, p_.view_memory_s);
     }
-    if (sees(sensor_, rays_, x, y)) {
-      return true;
-    }
-    for (const auto & k : kept_) {
-      if (now - k.t <= p_.view_memory_s && sees(k.sensor, k.rays, x, y)) {
-        return true;
+    const double res = p_.resolution_m;
+    const double r = p_.footprint_radius_m;
+    for (double cx = (std::floor((x - r) / res) + 0.5) * res; cx <= x + r; cx += res) {
+      for (double cy = (std::floor((y - r) / res) + 0.5) * res; cy <= y + r; cy += res) {
+        if ((cx - x) * (cx - x) + (cy - y) * (cy - y) <= r * r &&
+          !seen_.seen(cx, cy, now, p_.view_memory_s))
+        {
+          return false;
+        }
       }
     }
-    return false;
+    return true;
   }
 
   /// The newest scan and its sensor pose (for benches).
@@ -178,32 +261,20 @@ public:
   const Pose2 & sensor() const {return sensor_;}
 
 private:
-  struct Kept
+  struct Queued
   {
     double t;
     Pose2 sensor;
+    Pose2 base;
     ScanRays rays;
   };
 
-  bool sees(const Pose2 & sensor, const ScanRays & rays, double x, double y) const
-  {
-    const double c = std::cos(sensor.yaw);
-    const double s = std::sin(sensor.yaw);
-    const double sx = c * (x - sensor.x) + s * (y - sensor.y);
-    const double sy = -s * (x - sensor.x) + c * (y - sensor.y);
-    return frenet_pursuit_controller::scanSeesCircle(rays, sx, sy, p_.footprint_radius_m,
-             p_.view_max_range_m);
-  }
-
   CameraParams p_;
-  std::vector<Kept> kept_;
-  double kept_t_{-1e9};
-  double scan_t_prev_{-1e9};
-  Pose2 sensor_prev_{0.0, 0.0, 0.0};
-  obstacles::Grid seen_;
+  obstacles::Grid costmap_;
+  frenet_pursuit_controller::SeenSpace seen_;
+  std::vector<Queued> queued_;
   ScanRays rays_;
   Pose2 sensor_{0.0, 0.0, 0.0};
-  double scan_t_{-1e9};
   double next_scan_{-1e9};
   bool have_scan_{false};
   std::vector<frenet_pursuit_controller::Point2> hits_;
