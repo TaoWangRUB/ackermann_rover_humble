@@ -44,6 +44,26 @@
 #                       lane_controller): mppi (default, as before) or frenet
 #                       (FollowLane: Frenet planner + pure pursuit, with a
 #                       tight goal checker). Free-space goals keep MPPI.
+#   --course-start markers|place:NAME|pose:X,Y,YAW_DEG|remembered|auto
+#                       where the first course position comes from
+#                       (robot_bringup course_start, default markers): a
+#                       place or pose is unconfirmed until the painted lines
+#                       back it; remembered = the pose file of the last run.
+#   --course-markers on|off
+#                       off: no marker detection at all, the lines alone
+#                       (robot_bringup course_markers:=false). Default on.
+#   --course-pose-file PATH
+#                       remembered position, a path in the container
+#                       (robot_bringup course_pose_file; default with
+#                       remembered/auto: ~/.ros/course_map/<course>.pose.yaml).
+#   --start-pose-error ALONG,ACROSS,YAW_DEG
+#                       TEST SETTING: the start position is off by this, as
+#                       for a rover put down carelessly (robot_bringup
+#                       course_start_error). Default off.
+#   --lane-frame-dump PATH
+#                       DIAGNOSIS: lane_marking_localizer appends every frame
+#                       (points, prior, uncertainty, result) to PATH in the
+#                       container (robot_bringup lane_frame_dump). Default off.
 #   --gui               Gazebo with its window (default: headless, the
 #                       Control Center is the view).
 #   --domain N          ROS domain of the session (default 78).
@@ -95,6 +115,11 @@ SURVEY_ERROR=""
 ODOM_DRIFT=""
 LANE_CONTROLLER="mppi"
 MARKERS_FIRST_ONLY="false"
+COURSE_START=""
+COURSE_MARKERS="on"
+COURSE_POSE_FILE=""
+START_POSE_ERROR=""
+LANE_FRAME_DUMP=""
 GUI="false"
 DOMAIN="78"
 STAGE_TIMEOUT="300"
@@ -115,6 +140,16 @@ while [[ $# -gt 0 ]]; do
         --sim-odom-drift=*) ODOM_DRIFT="${1#--sim-odom-drift=}"; shift ;;
         --lane-controller)   need_value "$@"; LANE_CONTROLLER="$2"; shift 2 ;;
         --lane-controller=*) LANE_CONTROLLER="${1#--lane-controller=}"; shift ;;
+        --course-start)   need_value "$@"; COURSE_START="$2"; shift 2 ;;
+        --course-start=*) COURSE_START="${1#--course-start=}"; shift ;;
+        --course-markers)   need_value "$@"; COURSE_MARKERS="$2"; shift 2 ;;
+        --course-markers=*) COURSE_MARKERS="${1#--course-markers=}"; shift ;;
+        --course-pose-file)   need_value "$@"; COURSE_POSE_FILE="$2"; shift 2 ;;
+        --course-pose-file=*) COURSE_POSE_FILE="${1#--course-pose-file=}"; shift ;;
+        --start-pose-error)   need_value "$@"; START_POSE_ERROR="$2"; shift 2 ;;
+        --start-pose-error=*) START_POSE_ERROR="${1#--start-pose-error=}"; shift ;;
+        --lane-frame-dump)   need_value "$@"; LANE_FRAME_DUMP="$2"; shift 2 ;;
+        --lane-frame-dump=*) LANE_FRAME_DUMP="${1#--lane-frame-dump=}"; shift ;;
         --gui)       GUI="true"; shift ;;
         --domain)    need_value "$@"; DOMAIN="$2"; shift 2 ;;
         --domain=*)  DOMAIN="${1#--domain=}"; shift ;;
@@ -135,6 +170,13 @@ done
     || { echo "ERROR: --sim-odom-drift must be SCALE,YAW_DEG_PER_M, e.g. 1.02,0.3" >&2; exit 2; }
 [[ "${LANE_CONTROLLER}" == "mppi" || "${LANE_CONTROLLER}" == "frenet" ]] \
     || { echo "ERROR: --lane-controller must be mppi or frenet" >&2; exit 2; }
+NUM='-?[0-9]*\.?[0-9]+'
+[[ -z "${COURSE_START}" || "${COURSE_START}" =~ ^(markers|remembered|auto|place:[A-Za-z0-9_]+|pose:${NUM},${NUM},${NUM})$ ]] \
+    || { echo "ERROR: --course-start must be markers, place:NAME, pose:X,Y,YAW_DEG, remembered or auto" >&2; exit 2; }
+[[ "${COURSE_MARKERS}" == "on" || "${COURSE_MARKERS}" == "off" ]] \
+    || { echo "ERROR: --course-markers must be on or off" >&2; exit 2; }
+[[ -z "${START_POSE_ERROR}" || "${START_POSE_ERROR}" =~ ^${NUM},${NUM},${NUM}$ ]] \
+    || { echo "ERROR: --start-pose-error must be ALONG,ACROSS,YAW_DEG, e.g. 0.10,0.08,8" >&2; exit 2; }
 
 NAME="sim_session_${DOMAIN}"
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/${NAME}"
@@ -284,6 +326,26 @@ if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
     if [[ "${MARKERS_FIRST_ONLY}" == "true" ]]; then
         COURSE_ARGS+=" course_markers_first_only:=true"
         COURSE_LABEL+=", TEST SETTING markers: first fit only"
+    fi
+    if [[ -n "${COURSE_START}" ]]; then
+        COURSE_ARGS+=" course_start:=${COURSE_START}"
+        COURSE_LABEL+=", course start ${COURSE_START}"
+    fi
+    if [[ "${COURSE_MARKERS}" == "off" ]]; then
+        COURSE_ARGS+=" course_markers:=false"
+        COURSE_LABEL+=", markers off"
+    fi
+    if [[ -n "${COURSE_POSE_FILE}" ]]; then
+        COURSE_ARGS+=" course_pose_file:=${COURSE_POSE_FILE}"
+        COURSE_LABEL+=", pose file ${COURSE_POSE_FILE}"
+    fi
+    if [[ -n "${START_POSE_ERROR}" ]]; then
+        COURSE_ARGS+=" course_start_error:=${START_POSE_ERROR}"
+        COURSE_LABEL+=", TEST SETTING start pose error ${START_POSE_ERROR}"
+    fi
+    if [[ -n "${LANE_FRAME_DUMP}" ]]; then
+        COURSE_ARGS+=" lane_frame_dump:=${LANE_FRAME_DUMP}"
+        COURSE_LABEL+=", DIAGNOSIS lane frame dump ${LANE_FRAME_DUMP}"
     fi
 fi
 
@@ -455,7 +517,29 @@ in_ct "deadline=\$((SECONDS + ${STAGE_TIMEOUT}));
 stage_done "6 Nav2 active"
 
 if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
-    if in_ct "timeout 15 ros2 run tf2_ros tf2_echo course map 2>/dev/null | grep -qm1 Translation"; then
+    # With a start position other than the markers the localizer's status
+    # says what is true (course -> map is published from the start, before
+    # the lane lines back it); with markers only, course -> map means two
+    # markers were seen.
+    COURSE_POS=""
+    if [[ "${COURSE_MARKERS}" == "off" || ( -n "${COURSE_START}" && "${COURSE_START}" != "markers" ) ]]; then
+        COURSE_POS="$(in_ct "timeout 15 ros2 topic echo --once --full-length --qos-durability transient_local \
+            --qos-reliability reliable /course_localizer/status std_msgs/msg/String 2>/dev/null" \
+            | tr -d '\n ' | grep -o 'position=[a-z]*;source=[a-z_]*' | head -1)"
+    fi
+    if [[ -n "${COURSE_POS}" ]]; then
+        pos="${COURSE_POS%%;*}"; pos="${pos#position=}"
+        src="${COURSE_POS##*source=}"
+        case "${pos}" in
+            confirmed)   if [[ "${src}" == "markers" ]]; then
+                             log "course position confirmed by a marker fit"
+                         else
+                             log "course position confirmed by the lane lines (start: ${src:-none})"
+                         fi ;;
+            unconfirmed) log "course position from the start (${src:-none}), not yet confirmed by the lane lines" ;;
+            *)           log "WARNING: course position unknown (start: ${src:-none}): see /course_localizer/status" ;;
+        esac
+    elif in_ct "timeout 15 ros2 run tf2_ros tf2_echo course map 2>/dev/null | grep -qm1 Translation"; then
         log "course -> map is known (two markers seen)"
     else
         log "course -> map not known yet: it comes once two markers are seen"
