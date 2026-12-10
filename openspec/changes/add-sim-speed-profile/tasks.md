@@ -1,7 +1,7 @@
 # Simulator speed profile: task tracker
 
 Worktree `.worktrees/step7`, branch `wip/step7-sim-speed` (uncommitted, for review). See
-`design.md` for the decisions S1 to S12 and the numbers.
+`design.md` for the decisions S1 to S15 and the numbers.
 
 ## Implementation, without the simulator
 
@@ -62,6 +62,7 @@ Worktree `.worktrees/step7`, branch `wip/step7-sim-speed` (uncommitted, for revi
   under load, the rover's and the proposed rates in sim time, reaction to a box that appears 1.4
   and 2.0 m ahead (18 runs, no hit). Rates unchanged (lead).
 - [ ] 2.13 Why more controller cycles per metre track worse in the simulator (S14: cause open).
-  In the model: reproduce it; a pose prediction from the commands in flight against today's over
-  the robustness map (kept only if it widens the delay window); the lane controller at its
-  period on the node clock as the simple alternative. Then the simulator laps again.
+  Tried in the model (S15, 2026-12-11): the effect does not reproduce with the chain options
+  taken from the measurements; a pose prediction from the steering commands in flight does not
+  widen the delay window and is not kept; the lane controller computing every 0.1 s of model time
+  is not better either. The model lacks what causes it; open.

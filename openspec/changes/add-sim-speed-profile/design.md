@@ -342,12 +342,99 @@ Decisions (lead):
 - On the rover the loops run on real time, so load there does not raise the cycles per metre
   (it lengthens cycles and drops camera frames instead); the rover's rates are the best case
   measured here (V1). The effect is the simulator's, from running slower than real time.
-- Open: a pose prediction from the steering commands in flight (S4 names it) is being tried in
-  the model. It is kept only if it widens the delay window of the robustness map (dead times
-  x1.6, steering lag 0.25 s) without losing elsewhere; an earlier law change did not pass that
-  bar (S12). The simple alternative for the simulator: the lane controller computing at its
-  period on the node clock and holding its command in between, so the simulator's loop is the
-  rover's whatever the RTF.
+- A pose prediction from the steering commands in flight (S4 names it) was tried in the model and
+  dropped (S15): it does not widen the delay window. The lane controller computing at its period
+  on the node clock was not better in the model either, and the model does not show the rate
+  effect at all, so the cause stays open.
+
+### S15. Pure pursuit predicting from the steering commands in flight (model only; not kept)
+
+Tried on branch `wip/steer-predict` (lead's gates of 2026-12-11). Built: a ROS-free predictor
+(`frenet_pursuit_controller/steer_prediction.hpp`) that keeps the steering commands sent and a
+model of the drive's steering (dead time, then a first-order lag) and integrates the kinematic
+bicycle from the pose's stamp to `latency_s` after the cycle with the steering angle the model
+gives at each instant; the model's state is either the commands alone (a Smith predictor) or
+pulled toward the angle measured from the yaw rate (`steer_correction_time_s`). Plugin parameter
+`pose_prediction` (`measured_yaw_rate`, the default and today's, or `steering_commands`) with
+`drive_steer_dead_time_s`, `drive_steer_lag_s`, `steer_correction_time_s`,
+`steer_correction_min_speed_mps`. The speed prediction is unchanged. The closed-loop model got
+plant options for the simulator's chain: odometry at 25 Hz of sim time (40 ms transform interval,
+S14) and 20 ms late, noise 0.06 rad/s on the measured yaw rate, commands reaching the drive only at
+the collision monitor's 25 Hz ticks (half a tick taken from the measured dead times), and a gate
+that lets the controller compute only every 0.1 s of model time; and the steering reversals per
+metre counted as the simulator's analysis counts them. Measured plant 0.08 + 0.14 s, the
+controller's model of the drive at the measured values throughout (wrong for the variants).
+
+G1, the rate effect (`SimSpeed.DISABLED_PeriodSweep`, lap and junction routes A and B, seeds 1
+and 2): not reproduced. Today's prediction stays at 5.6-6.0 / 2.3-3.2 cm (max / 95 %) over the
+periods 0.0125-0.1 s in every chain option and their combination (spread of the 95 % value
+0.1-0.6 cm), while the reversals per metre follow the cycles per metre as in the simulator
+(ideal chain 36.6 / 16.8 / 10.7 / 7.2 / 2.8 per m at 0.0125 / 0.025 / 0.037 / 0.05 / 0.1 s; with
+odometry at 25 Hz they saturate at about 10 per m). In the model, more reversals per metre do not
+cost tracking; what turns them into deviation in the simulator is not known. The change does not
+address the rate effect.
+
+| Today, chain | 0.0125 s | 0.025 s | 0.037 s | 0.05 s | 0.1 s |
+|---|---|---|---|---|---|
+| ideal | 5.9 / 3.0 / 36.6 | 5.8 / 2.8 / 16.8 | 5.8 / 2.5 / 10.7 | 5.8 / 2.7 / 7.2 | 5.6 / 2.5 / 2.8 |
+| odometry 25 Hz | 5.8 / 2.5 / 10.0 | 5.8 / 2.5 / 9.7 | 5.8 / 2.6 / 9.5 | 5.7 / 2.5 / 7.3 | 5.6 / 2.5 / 2.7 |
+| all options | 5.9 / 2.6 / 10.3 | 5.8 / 2.5 / 10.2 | 5.7 / 2.8 / 9.5 | 5.8 / 2.6 / 7.4 | 5.6 / 3.1 / 2.8 |
+| commands 0.11 s, ideal | 6.8 / 3.2 / 36.8 | 6.8 / 3.3 / 16.2 | 6.7 / 3.1 / 10.4 | 6.5 / 3.1 / 7.4 | 6.8 / 3.4 / 3.0 |
+
+(max cm / 95 % cm / reversals per m.) Horizons 0.15-0.22 s weave (8-10 cm max, 4-9 cm at 95 %);
+0.08 s leaves 4.0 cm at 95 % at 0.1 s.
+
+G2, the delay window (`SimSpeed.DISABLED_DelayWindow`; lap, junctions A and B, 12 m straight,
+periods 0.025-0.1 s, seeds 1 and 2; worst max / 95 % in cm; look-ahead cap 0.6 m, ideal chain):
+
+| Prediction | as measured | dead x0.6 | dead x1.6 | steering lag 0.25 | speed lag 0.25 | steering dead 0.20 |
+|---|---|---|---|---|---|---|
+| today (yaw rate, 0.10 s) | 5.8 / 2.8 | 7.3 / 5.5 | 6.4 / 4.5 | 11.8 / 7.6 | 6.2 / 3.6 | 28.9 / 16.8 |
+| today + pose age (G3) | 5.8 / 2.8 | 7.3 / 5.5 | 6.4 / 4.5 | 11.8 / 7.6 | 6.2 / 3.6 | 28.9 / 16.8 |
+| today, gate 0.1 s (G4) | 6.3 / 3.2 | 5.8 / 3.0 | 14.5 / 9.7 | 12.0 / 10.2 | 6.6 / 5.1 | 33.7 / 24.2 |
+| commands 0.08 s | 6.5 / 4.0 | 6.6 / 3.9 | 13.1 / 8.2 | 18.3 / 11.4 | 8.2 / 5.7 | 27.7 / 18.0 |
+| commands 0.11 s | 6.8 / 3.4 | 8.8 / 7.9 | 6.9 / 4.9 | 13.6 / 7.9 | 9.0 / 5.6 | 17.6 / 11.1 |
+| commands 0.11 s, correction 0.1 s | 6.4 / 3.2 | 8.2 / 7.5 | 6.6 / 5.2 | 13.9 / 7.8 | 7.8 / 4.8 | 19.1 / 11.1 |
+| commands 0.15 s, correction 0.1 s | 9.0 / 6.5 | 11.4 / 5.5 | 6.7 / 4.0 | 11.7 / 7.1 | 9.1 / 7.4 | 12.7 / 8.9 |
+| commands 0.22 s, correction 0.1 s | 8.7 / 6.4 | 9.4 / 7.9 | 8.7 / 5.0 | 10.5 / 6.8 | 11.8 / 10.0 | 9.0 / 5.6 |
+
+With the drive as measured now (0.08 + 0.14 s) today's prediction fails the goal (8.9 / 5.0 cm)
+only for a steering lag of 0.25 s, and for a steering dead time of 0.20 s (x1.6 of the 0.30 m/s
+plant the map of S4 was made with; x1.6 of today's plant, 0.128 s, holds at 6.4 / 4.5). No horizon
+of the new prediction is better there and at most 0.5 cm worse elsewhere: the horizons that halve
+the excess at 0.20 s dead time (0.11 s with correction: 19.1 / 11.1 against 28.9 / 16.8) do not
+help a lag of 0.25 s and cost 0.9 / 2.0 cm at dead times x0.6; the horizons that bring 0.20 s
+inside the goal (0.22 s) cost 2.9 / 3.6 cm with the measured drive. Like `latency_s` today, the
+horizon must match the drive's delay; predicting from the commands does not widen the window. The
+same holds with all chain options on (dead x1.6 today 15.4 / 9.8, commands 0.11 s with correction
+6.8 / 5.0; but dead x0.6 6.1 / 2.9 against 8.3 / 5.7) and with look-ahead caps of 0.7, 0.8 and
+1.0 m (no cap gives a row that passes). **G2 fails.**
+
+G3, the parts: the pose age alone (today's prediction from the pose's stamp) changes nothing
+without stale odometry; with all chain options it helps a lag of 0.25 s (9.9 / 6.6 against
+13.6 / 10.5) and costs 1.6 / 1.1 cm at dead times x0.6 and 1.6 / 1.1 cm at x1.6: it does not pass
+on its own. The yaw-rate correction moves the new prediction by a few millimetres either way.
+
+G4, the gate (compute every 0.1 s of model time, hold between): reversals per metre flat
+(2.1-3.2 per m at every period and chain option) but not the best tracking: 3.6 / 3.2 / 3.1 / 3.0
+/ 2.5 cm at 95 % over the periods against today's 3.0 / 2.8 / 2.5 / 2.7 / 2.5, and outside the
+window worse (dead x1.6
+14.5 / 9.7; all chain options as measured 16.4 / 11.3).
+
+Robustness of the new prediction (`SimSpeed.DISABLED_PredictionRobustness`, horizon 0.11 s,
+model of the drive +-30 % in dead time and lag, the plant variants of S13): worse than today in
+every variant, by up to 5.4 cm at 95 % (no dead time with a lag of 0.19 s, model lag -30 %); with
+the correction up to 3.0 cm (steering lag 0.19 s, both -30 %).
+
+Decision (lead, 2026-12-11): the predictor is dropped, as S12 was; nothing of it is merged, the
+plugin and the simulator file keep today's prediction. The branch `wip/steer-predict` is the record. Worth keeping on
+their own, test-only: the closed-loop model's chain options (odometry rate and delay, monitor
+ticks, compute gate) and the reversal count, for the next attempt at the rate effect. Commands
+(test binary `test_sim_speed`, `--gtest_also_run_disabled_tests`):
+`--gtest_filter=SimSpeed.DISABLED_PeriodSweep` with `STEER_SWEEP_CORRECTION=0.1`;
+`SimSpeed.DISABLED_DelayWindow` with `STEER_SWEEP_HORIZONS=0.08,0.11,0.15,0.19,0.22
+STEER_SWEEP_CORRECTION=0.1 STEER_G2_CHAIN=ideal|all STEER_G2_LA_MAX=0.6,0.7,0.8,1.0`;
+`SimSpeed.DISABLED_PredictionRobustness` with `STEER_ROBUST_HORIZON=0.11`.
 
 ## Risks / Trade-offs
 
