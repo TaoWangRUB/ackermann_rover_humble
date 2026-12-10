@@ -4,8 +4,10 @@ Pure Python on the lane map (course_map.geometry.lane_map, or lane_map.json):
 for a pose in the course frame, find the lane or junction connector the
 vehicle is on (nearest centre line among those it is heading along, so the
 opposite lane is not taken for it), and the sideways distance to that centre
-line. Each sample is classed as straight, curve or junction. scripts/lane_deviation.py
-feeds it Gazebo's true pose.
+line. Each sample is classed as straight, curve or junction. Also where a pose
+stopped relative to a goal (along and across the goal heading).
+scripts/lane_deviation.py feeds it Gazebo's true pose of the rover's base_link
+(the rear axle centre).
 """
 
 import math
@@ -78,6 +80,29 @@ class LaneModel:
         else:
             section = 'curve' if p.curvature[i] > CURVE_CURVATURE else 'straight'
         return {'piece': p.id, 'section': section, 'offset': off, 'distance': d}
+
+
+def compose(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    """Planar pose b given in frame a, in a's parent frame: (x, y, yaw)."""
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], _wrap(a[2] + b[2])
+
+
+def to_frame(frame: Tuple[float, float, float], x: float, y: float, yaw: float) -> Tuple[float, float, float]:
+    """Pose (x, y, yaw) of the parent frame, in frame (frame = its pose in the parent)."""
+    dx, dy = x - frame[0], y - frame[1]
+    c, s = math.cos(frame[2]), math.sin(frame[2])
+    return c * dx + s * dy, -s * dx + c * dy, _wrap(yaw - frame[2])
+
+
+def stop_error(x: float, y: float, yaw: float, gx: float, gy: float, gyaw: float) -> Tuple[float, float, float]:
+    """Where a pose stopped relative to a goal pose: (along, across, yaw difference).
+
+    along = distance past the goal along the goal heading (negative: short of it), across =
+    sideways from the goal, left of its heading positive, yaw difference = yaw - goal yaw in
+    (-pi, pi]. Both poses in the same frame (the course frame here).
+    """
+    return to_frame((gx, gy, gyaw), x, y, yaw)
 
 
 def percentile(values: List[float], q: float) -> float:

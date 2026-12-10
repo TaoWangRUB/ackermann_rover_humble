@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Measure how far the rover really is from the lane centre.
+"""Measure how far the rover really is from the lane centre, and where it stopped.
 
-Samples Gazebo's true pose of the rover, converts it to the course frame (the
-course's sim.world_pose), finds the lane or junction connector the rover is
-on in the session's lane map and prints, per section type (straight, curve,
-junction), the mean, 95 % and maximum sideways deviation from the lane centre.
+Samples Gazebo's true pose of the rover's base_link, the rear axle centre (the
+point the controllers steer and the goal checkers test; in the rover model it
+is the model frame, so the model's pose; the script reads the link's offset in
+the model from pose/info once and applies it if it is not zero), converts it
+to the course frame (the course's sim.world_pose), finds the lane or junction
+connector the rover is on in the session's lane map and prints, per section
+type (straight, curve, junction), the mean, 95 % and maximum sideways
+deviation of base_link from the lane centre. With --goal it also prints where
+base_link stopped relative to the goal: along and across the goal heading and
+the heading difference, from the last pose when the script ends.
 
 Needs the Gazebo Python bindings (gz.transport13, gz.msgs10), i.e. run it in
 the container with the session's Gazebo environment:
@@ -23,8 +29,12 @@ the container with the session's Gazebo environment:
   --cc URL          also compare the Control Center's estimated course position
                     (GET /api/ego, semanticMapPose) with the true pose
   --csv FILE        write every sample: time, course x y yaw, piece, section, offset, estimate error
+  --goal X Y YAW_DEG   goal pose in the course frame: print the stop error at the end
+                    (stop_error_along_m: past the goal positive; stop_error_across_m: left
+                    of the goal heading positive; stop_error_yaw_deg: rover - goal)
+  --base-link NAME  link whose pose is measured (default: <model>/base_link)
 
-Prints one table at the end and a line "RESULT {json}".
+Prints one table at the end and a line "RESULT {json}" (pose: base_link's).
 """
 import argparse
 import glob
@@ -38,7 +48,8 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from course_map.lane_deviation import LaneModel, percentile, summarise  # noqa: E402
+from course_map.lane_deviation import (  # noqa: E402
+    LaneModel, compose, percentile, stop_error, summarise, to_frame)
 
 MIN_SPEED = 0.05   # m/s
 
@@ -48,10 +59,7 @@ def quat_yaw(q):
 
 
 def to_course(wp, x, y, yaw):
-    wx, wy, wyaw = wp
-    dx, dy = x - wx, y - wy
-    c, s = math.cos(-wyaw), math.sin(-wyaw)
-    return c * dx - s * dy, s * dx + c * dy, math.atan2(math.sin(yaw - wyaw), math.cos(yaw - wyaw))
+    return to_frame(wp, x, y, yaw)
 
 
 def main():
@@ -66,7 +74,10 @@ def main():
     ap.add_argument('--all', action='store_true')
     ap.add_argument('--cc')
     ap.add_argument('--csv')
+    ap.add_argument('--goal', nargs=3, type=float, metavar=('X', 'Y', 'YAW_DEG'))
+    ap.add_argument('--base-link')
     a = ap.parse_args()
+    base_link_name = a.base_link or f'{a.model}/base_link'
 
     path = a.lane_map
     if not path:
@@ -91,14 +102,24 @@ def main():
 
     lock = threading.Lock()
     latest = {}
+    # base_link in the model frame, from the link's entry in pose/info (links are given
+    # relative to their model); read once.
+    link = {'offset': None, 'messages': 0}
 
     def on_pose(msg):
+        model_pose = None
         for p in msg.pose:
             if p.name == a.model:
+                model_pose = (p.position.x, p.position.y, quat_yaw(p.orientation))
+            elif link['offset'] is None and p.name == base_link_name:
                 with lock:
-                    latest.update(x=p.position.x, y=p.position.y, yaw=quat_yaw(p.orientation),
-                                  sim_t=msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9)
-                return
+                    link['offset'] = (p.position.x, p.position.y, quat_yaw(p.orientation))
+        with lock:
+            link['messages'] += 1
+        if model_pose is None:
+            return
+        with lock:
+            latest.update(model=model_pose, sim_t=msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9)
 
     node = GzNode()
     node.subscribe(Pose_V, f'/world/{a.world}/pose/info', on_pose)
@@ -115,13 +136,19 @@ def main():
     n_all = n_off = 0
     path_len = 0.0
     t_end = time.time() + a.seconds if a.seconds else None
+    def base_in_course(p):
+        """base_link's course pose from a sample (the model pose, with the link offset if any)."""
+        off = link['offset']
+        x, y, yaw = compose(p['model'], off) if off is not None else p['model']
+        return to_course(wp, x, y, yaw)
+
     while not stop.is_set() and (t_end is None or time.time() < t_end):
         time.sleep(1.0 / a.hz)
         with lock:
             p = dict(latest)
         if not p:
             continue
-        cx, cy, cyaw = to_course(wp, p['x'], p['y'], p['yaw'])
+        cx, cy, cyaw = base_in_course(p)
         speed = 0.0
         if prev is not None and p['sim_t'] > prev['sim_t']:
             speed = math.hypot(cx - prev['cx'], cy - prev['cy']) / (p['sim_t'] - prev['sim_t'])
@@ -153,9 +180,34 @@ def main():
 
     summ = summarise(devs)
     allv = [abs(v) for v in sum(devs.values(), [])]
-    out = {'lane_map': path, 'samples': n_all, 'counted': len(allv), 'travelled_m': round(path_len, 2),
+    off = link['offset']
+    out = {'pose': 'base_link (rear axle centre)', 'base_link': base_link_name,
+           'base_link_offset': None if off is None else [round(off[0], 4), round(off[1], 4),
+                                                         round(math.degrees(off[2]), 3)],
+           'lane_map': path, 'samples': n_all, 'counted': len(allv), 'travelled_m': round(path_len, 2),
            'sections': {k: {m: (round(v, 4) if isinstance(v, float) else v) for m, v in s.items()}
                         for k, s in summ.items()}}
+    if off is None:
+        print(f'{base_link_name} not in pose/info ({link["messages"]} messages): the model pose is '
+              'taken (the rover model frame is base_link)', flush=True)
+    elif any(abs(v) > 1e-6 for v in off):
+        print(f'{base_link_name} is offset in the model by ({off[0]:.4f}, {off[1]:.4f}, '
+              f'{math.degrees(off[2]):.2f} deg): applied', flush=True)
+    if a.goal:
+        with lock:
+            p = dict(latest)
+        if p:
+            sx, sy, syaw = base_in_course(p)
+            gx, gy, gyaw = a.goal[0], a.goal[1], math.radians(a.goal[2])
+            along, across, dyaw = stop_error(sx, sy, syaw, gx, gy, gyaw)
+            out.update(goal=[gx, gy, a.goal[2]], stop_pose=[round(sx, 4), round(sy, 4), round(math.degrees(syaw), 2)],
+                       stop_error_along_m=round(along, 4), stop_error_across_m=round(across, 4),
+                       stop_error_yaw_deg=round(math.degrees(dyaw), 2))
+            print(f'stop at course ({sx:.3f}, {sy:.3f}, {math.degrees(syaw):.1f} deg) vs goal ({gx:.3f}, '
+                  f'{gy:.3f}, {a.goal[2]:.1f} deg): along {along:+.3f} m (past the goal +), across '
+                  f'{across:+.3f} m (left +), heading {math.degrees(dyaw):+.1f} deg', flush=True)
+        else:
+            print('no pose received: no stop error', flush=True)
     if allv:
         out['all'] = {'n': len(allv), 'mean': round(sum(allv) / len(allv), 4),
                       'p95': round(percentile(allv, 0.95), 4), 'max': round(max(allv), 4)}

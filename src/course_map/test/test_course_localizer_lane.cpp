@@ -5,6 +5,8 @@
 //  - lane_pose_topic set: lane poses that put the rover 8 cm beside where
 //    the markers put it pull course -> map there (across the lane), the
 //    status counts them, and a lane pose far off is rejected by the gate;
+//  - lane_pose_topic set: fused minus fit in the status is taken at the base
+//    (along / across its heading), not between the two course -> map;
 //  - lane_pose_topic set: RTAB-Map moving map -> odom (a correction) does
 //    not move the rover on the course while the lines hold it; course -> map
 //    takes the jump up;
@@ -298,9 +300,20 @@ TEST_F(LocalizerLane, OnConvergesToTheLinesAcrossAndTheGateRejects)
   EXPECT_NEAR(std::remainder(est.yaw - rover.yaw, 2 * M_PI), 0.0, 0.3 * kDeg);
   EXPECT_GE(std::stoi(value("lane_accepted")), 15) << status_;
   EXPECT_EQ(value("lane_rejected"), "0");
-  // fused - fit in the course frame: the lever arm of T's yaw makes x move too;
-  // the rover's own position is what must agree.
-  EXPECT_NE(value("fused_minus_fit_y_m"), "");
+  // The base through the fused course -> map minus the base through the fit, along and across
+  // the fused heading: the lines moved the rover 8 cm across (right of the fit), not along.
+  {
+    const Pose map_base = compose(map_odom, compose(inverse(map_odom), q));
+    const Pose bf = compose(tf_, map_base), bm = compose(fit, map_base);
+    const double dx = bf.x - bm.x, dy = bf.y - bm.y;
+    const double along = std::cos(bf.yaw) * dx + std::sin(bf.yaw) * dy;
+    const double across = -std::sin(bf.yaw) * dx + std::cos(bf.yaw) * dy;
+    EXPECT_NEAR(across, -0.08, 0.01);
+    EXPECT_NEAR(along, 0.0, 0.01);
+    EXPECT_NEAR(std::stod(value("fused_minus_fit_across_m")), across, 0.002) << status_;
+    EXPECT_NEAR(std::stod(value("fused_minus_fit_along_m")), along, 0.002) << status_;
+    EXPECT_EQ(value("fused_minus_fit_x_m"), "<none>");   // the old course-frame fields are gone
+  }
   // x, y, yaw_deg in the status are what is sent.
   EXPECT_NEAR(std::stod(value("y")), tf_.y, 0.0015);
 
@@ -311,6 +324,38 @@ TEST_F(LocalizerLane, OnConvergesToTheLinesAcrossAndTheGateRejects)
   EXPECT_EQ(value("lane_rejected"), "1") << status_;
   EXPECT_NEAR(tf_.y, before.y, 1e-6);
   EXPECT_GT(std::stod(value("lane_m2")), 1000.0);   // about (0.5 / 0.005)^2
+}
+
+TEST_F(LocalizerLane, FusedMinusFitIsTakenAtTheBase)
+{
+  start(true);
+  // The markers put the rover where it is, heading 2 deg off. Turned about the rover, the
+  // course -> map of the fit is several cm away from the true one (the lever arm to the map
+  // origin), yet the rover's own position agrees: along and across must say so.
+  const Pose truth{0.5, -0.2, 10.0 * kDeg};
+  const Pose rover{2.0, 0.3, 0.0};
+  const Pose q = compose(inverse(truth), rover);   // base in map
+  const Pose fit = compose(Pose{rover.x, rover.y, rover.yaw + 2.0 * kDeg}, inverse(q));
+  const Pose map_odom{0.3, -0.1, 4.0 * kDeg};
+  tf2_ros::StaticTransformBroadcaster stb(helper_);
+  send_tf_tree(stb, map_odom, compose(inverse(map_odom), q));
+  spin_for(1.0);
+  send_labels(fit);
+  spin_for(5.0, [this]() {return status_.rfind("state=initialised", 0) == 0 && tf_count_ > 3;});
+  ASSERT_EQ(status_.rfind("state=initialised", 0), 0u) << status_;
+  for (int i = 0; i < 20; ++i) {
+    send_lane_pose(rover, 0.005, 0.005, 0.2 * kDeg);
+    spin_for(0.1);
+  }
+  spin_for(1.0);
+  const Pose est = compose(tf_, q);
+  ASSERT_NEAR(est.x, rover.x, 0.003) << status_;
+  ASSERT_NEAR(est.y, rover.y, 0.003) << status_;
+  ASSERT_NEAR(std::remainder(est.yaw - rover.yaw, 2 * M_PI), 0.0, 0.2 * kDeg) << status_;
+  EXPECT_GT(std::hypot(tf_.x - fit.x, tf_.y - fit.y), 0.03);   // the course -> map transforms differ
+  EXPECT_NEAR(std::stod(value("fused_minus_fit_along_m")), 0.0, 0.004) << status_;
+  EXPECT_NEAR(std::stod(value("fused_minus_fit_across_m")), 0.0, 0.004) << status_;
+  EXPECT_NEAR(std::stod(value("fused_minus_fit_yaw_deg")), -2.0, 0.2) << status_;
 }
 
 TEST_F(LocalizerLane, MapOdomCorrectionDoesNotMoveTheRoverOnTheLines)

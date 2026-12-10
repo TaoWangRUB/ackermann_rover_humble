@@ -47,11 +47,15 @@
  *   lane=on;lane_accepted=..;lane_rejected=..;lane_m2=..;
  *   lane_innov_along_m=..;lane_innov_across_m=..;lane_innov_yaw_deg=..;
  *   marker_fit_weight=..;
- *   fused_minus_fit_x_m=..;fused_minus_fit_y_m=..;fused_minus_fit_yaw_deg=..
+ *   fused_minus_fit_along_m=..;fused_minus_fit_across_m=..;fused_minus_fit_yaw_deg=..
  * (innovation of the last lane pose, along and across the rover's heading;
  * marker_fit_weight = how much of the last marker fit the filter took, 0 to
- * 1; x, y, yaw_deg are then the fused course -> map as sent). Off, node and
- * status are exactly as before.
+ * 1; fused_minus_fit_along_m / _across_m = base_frame's position through the
+ * fused course -> map minus its position through the marker fit, both with
+ * the newest map -> odom -> base_frame, along and across the fused heading
+ * of base_frame; empty without a valid fit or odom -> base_frame; x, y,
+ * yaw_deg are then the fused course -> map as sent). Off, node and status
+ * are exactly as before.
  *
  * It also publishes the course's semantic map (lines, lanes, bays, markers,
  * places in course_frame) once at start on semantic_map_topic
@@ -968,17 +972,32 @@ private:
         << ";yaw_deg=" << fixed(T.yaw * 180.0 / M_PI, 2);
     }
     if (lane_on_) {
-      const bool fused = known && fit_.valid;
       const Transform2 & T = published();
       const double dyaw = std::atan2(std::sin(T.yaw - fit_.transform.yaw), std::cos(T.yaw - fit_.transform.yaw));
+      // The base through the fused course -> map minus the base through the marker fit, both
+      // with the newest map -> odom -> base, along and across the fused base heading: how far
+      // the lines moved the rover from where the markers put it. A difference of the two
+      // course -> map transforms would add the lever arm of their yaw difference.
+      const bool fused = known && fit_.valid;
+      Transform2 ob;
+      const bool at_base = fused && have_map_odom_ && odom_base_latest(ob);
+      double along = 0.0, across = 0.0;
+      if (at_base) {
+        const Transform2 map_base = compose(map_odom_, ob);
+        const Transform2 bf = compose(T, map_base);
+        const Transform2 bm = compose(fit_.transform, map_base);
+        const double dx = bf.x - bm.x, dy = bf.y - bm.y;
+        along = std::cos(bf.yaw) * dx + std::sin(bf.yaw) * dy;
+        across = -std::sin(bf.yaw) * dx + std::cos(bf.yaw) * dy;
+      }
       s << ";lane=on;lane_accepted=" << lane_accepted_ << ";lane_rejected=" << lane_rejected_
         << ";lane_m2=" << (have_lane_innov_ ? fixed(lane_m2_, 2) : std::string())
         << ";lane_innov_along_m=" << (have_lane_innov_ ? fixed(lane_innov_along_, 3) : std::string())
         << ";lane_innov_across_m=" << (have_lane_innov_ ? fixed(lane_innov_across_, 3) : std::string())
         << ";lane_innov_yaw_deg=" << (have_lane_innov_ ? fixed(lane_innov_yaw_ * 180.0 / M_PI, 2) : std::string())
         << ";marker_fit_weight=" << (have_marker_weight_ ? fixed(marker_weight_, 3) : std::string())
-        << ";fused_minus_fit_x_m=" << (fused ? fixed(T.x - fit_.transform.x, 3) : std::string())
-        << ";fused_minus_fit_y_m=" << (fused ? fixed(T.y - fit_.transform.y, 3) : std::string())
+        << ";fused_minus_fit_along_m=" << (at_base ? fixed(along, 3) : std::string())
+        << ";fused_minus_fit_across_m=" << (at_base ? fixed(across, 3) : std::string())
         << ";fused_minus_fit_yaw_deg=" << (fused ? fixed(dyaw * 180.0 / M_PI, 2) : std::string());
     }
     if (lane_on_ && ignore_fits_after_first_) {
