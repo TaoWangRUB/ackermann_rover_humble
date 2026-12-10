@@ -153,6 +153,16 @@ public:
     }
   }
 
+  /// Marks the cell the point lies in (a scan's hit, as the costmap's obstacle layer marks it).
+  void markPoint(double x, double y)
+  {
+    const int i = static_cast<int>(std::floor(x / res_));
+    const int j = static_cast<int>(std::floor(y / res_));
+    if (inside(i, j)) {
+      cells_[index(i, j)] = 1;
+    }
+  }
+
   void clear() {std::fill(cells_.begin(), cells_.end(), 0);}
 
   bool lethal(int i, int j) const {return inside(i, j) && cells_[index(i, j)] != 0;}

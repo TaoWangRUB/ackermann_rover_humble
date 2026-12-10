@@ -73,6 +73,14 @@ struct LaneBorrowParams
   /// Clearance the planner keeps where it can: the footprint grown by this is the band whose
   /// poses rank the candidates free of contact (the caller makes the band check).
   double pass_clearance_m{0.02};
+  /// View rule (D15), used when the caller gives a view check: a move out of the own lane is
+  /// taken only if every pose of it whose body is outside the own lane, from its start up to the
+  /// own lane's first contact plus this, is in view of the sensor at that moment.
+  double view_beyond_contact_m{0.22};
+  /// D16: during a borrow, when no candidate is valid and the body is still inside the own lane,
+  /// the borrow ends and the rover stops in its lane (a new pass needs a new confirmation). Only
+  /// the tests that show the case without D16 turn it off; not a parameter of the plugin.
+  bool give_up_blocked_move_out{true};
 };
 
 /// Parses polygons written as [[[x, y], [x, y], ...], [[x, y], ...]] (JSON numbers).

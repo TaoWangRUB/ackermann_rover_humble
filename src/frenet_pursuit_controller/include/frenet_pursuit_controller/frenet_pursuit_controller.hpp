@@ -12,7 +12,12 @@
 // lane (see lane_corridor.hpp). The lane geometry and the junction zones where
 // that is not allowed come as parameters from the launch file, the zones as
 // polygons in the course frame; a path in another frame is driven without
-// leaving its lane.
+// leaving its lane. With the view rule (D15, an option, off by default) a pass starts only into
+// space the scan sees: the plugin keeps the newest message of borrow_view_scan_topic (default
+// empty: no view rule; e.g. /scan to switch it on) and tells the
+// planner whether the costmap footprint at a pose is in view of it (scan_view.hpp), with the
+// pose taken into the scan's frame by the transform at the scan's stamp; no scan, a scan older
+// than borrow_view_max_age_s or a failed transform: not in view.
 #ifndef FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 #define FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 
@@ -23,6 +28,7 @@
 
 #include "frenet_pursuit_controller/control_period.hpp"
 #include "frenet_pursuit_controller/frenet_pursuit.hpp"
+#include "frenet_pursuit_controller/scan_view.hpp"
 #include "geometry_msgs/msg/point.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/twist.hpp"
@@ -34,6 +40,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "rclcpp_lifecycle/lifecycle_publisher.hpp"
+#include "sensor_msgs/msg/laser_scan.hpp"
 #include "tf2_ros/buffer.h"
 #include "visualization_msgs/msg/marker.hpp"
 
@@ -75,6 +82,9 @@ private:
   void publishTrajectory(const StepResult & result, const rclcpp::Time & stamp);
   /// The footprint at (x, y, yaw) in the path frame touches a lethal cell of the costmap.
   bool touches(double x, double y, double yaw, const std::vector<geometry_msgs::msg::Point> & fp);
+  /// The view check of this cycle (D15): empty without the rule; "never in view" without a usable
+  /// scan or transform.
+  ViewFn viewCheck(const rclcpp::Time & now);
 
   rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
   std::string plugin_name_;
@@ -108,6 +118,22 @@ private:
   std::vector<geometry_msgs::msg::Point> footprint_;
   // The footprint grown by pass_clearance_m (lane borrowing only).
   std::vector<geometry_msgs::msg::Point> band_footprint_;
+
+  // The view rule (D15): the newest scan, kept by the subscription's callback.
+  std::string view_scan_topic_;
+  double view_max_range_m_{2.5};
+  double view_max_age_s_{0.5};
+  rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
+  std::mutex scan_mutex_;
+  sensor_msgs::msg::LaserScan::ConstSharedPtr scan_;
+  // This cycle's view context: the scan's rays, path frame -> scan frame, the footprint's
+  // (circumscribed) radius.
+  ScanRays view_rays_;
+  double view_cos_{1.0};
+  double view_sin_{0.0};
+  double view_x_{0.0};
+  double view_y_{0.0};
+  double view_radius_{0.22};
 
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>> trajectory_pub_;
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::Marker>>

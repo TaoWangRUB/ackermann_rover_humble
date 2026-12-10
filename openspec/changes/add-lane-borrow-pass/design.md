@@ -439,6 +439,81 @@ Reasons (the lead's):
    way back with the clearance is the same case.
 3. Holding a free pass trajectory is safer than returning without margin.
 
+### D15. A pass starts only into space the camera sees (lead's rule, simulator 2026-12-10; an option, off by default)
+
+What the simulator showed (lead, simulator speed profile, scenario `both_lanes_blocked`:
+two 0.20 m boxes side by side at the middle of the east half circle, own lane r 2.2 m,
+oncoming lane r 1.8 m inside, left of the rover): the rover started a pass, moved 0.37 m out
+of its lane towards the oncoming box and stopped 0.12 m before it, across both lanes. Timeline
+(sim seconds, ground truth; camera 0.198 m ahead of base_link, `/scan` -39.9..+40.0 degrees,
+640 rays, the costmap marks up to 2.5 m): 3.4..3.7 own box in view at 2.4 m, 39 degrees left,
+first blocked plan, braking to 0.30 m/s (D11); about 4.6 D9 confirmed, the planner takes the
+pass with end offset +0.45 m while the oncoming box (1.66 m, 45 degrees left) is outside the
+view and so not in the costmap; 5.3..5.6 the oncoming box enters the view (1.4 m, 38..34
+degrees), base_link at +0.02 m, the body still in its lane; the held pass now collides (D13
+(b)) and the rover follows it to its stop point (+0.37 m, 0.12 m from the box). Two gaps, both
+in the design: unseen space was taken as free, and a pass found blocked while the body was
+still in its lane went on out of the lane (D16).
+
+The rule: a candidate that moves out of the own lane (starts in it, ends outside it) is valid
+only if every checked pose of it (0.05 m apart) whose body is outside the own lane, from its
+start up to the own lane's first contact plus `borrow_view_beyond_contact_m` (0.22 m, the
+costmap circle's radius: base_link abreast of the obstacle's near face), is in view of the
+newest scan. A pose is in view when every ray towards the costmap footprint there (the circle;
+for a polygon its circumscribed circle) reaches it: the circle's whole bearing interval lies
+inside the scan's angle range, no ray in it is NaN, each ray's range is at least the distance
+to the circle's near edge (+inf reaches), the centre is at most `borrow_view_max_range_m` (2.5
+m, the local costmap's `obstacle_max_range`) from the sensor, and the scan is at most
+`borrow_view_max_age_s` (0.5 s, node clock) old. A sensor inside the circle sees it in every
+direction, which no scan covers: not in view. No scan, an old scan or a failed transform: not
+in view, so no pass. A borrow in progress is not checked again (D13 (b) and D16 take over).
+
+Code: `scan_view.{hpp,cpp}` (the circle against a scan, ROS-free, with the reason for the
+tests); the view check is a third pose function beside `collides` and `in_band`, handed through
+`FrenetPursuit::step` to `FrenetPlanner::plan`; empty is no rule (the library's default, every
+earlier test). `FrenetPursuit` passes it only to the confirming plan, with the stretch's end
+(the own lane plan's first contact plus the margin). In the planner the check runs after the
+contact and corridor checks and before the band, so a candidate refused for the view is never
+counted for the band either; `PlanStats::move_out_view_refusals`. The plugin subscribes
+`borrow_view_scan_topic` (default empty: no rule, see "Default" below; `/scan` switches it on;
+only with `lane_borrow`) with the sensor
+QoS, keeps the newest message under a mutex, takes the pose into the scan's frame with the
+transform at the scan's stamp, and logs one INFO line, throttled to 2 s, while a confirmed pass
+waits ("lane blocked, the oncoming lane beside the obstacle is not in view yet"); the
+configure line names the rule; the plan debug line counts the refusals.
+
+Until the view is there the rover approaches in its lane at D11's speed: after a refused move
+out `blocked_` stays set with its first time, so every later plan while the lane stays blocked
+at the same station runs the confirming plan again (read in the code, and measured: 7 to 189
+plans per run "waited for the view" in the closed loop below).
+
+The default margin: 0.22 m as the lead set it. No run below was decided by the stretch's end:
+the poses refused were the move out's first poses outside the lane and the poses beside the box
+(Findings 13, 14); a sweep of the margin was not made.
+
+Default: off (lead's decision, 2026-12-10, after the test results below). As built the rule is
+too strict for this rover and course: in the closed loop with the camera model no pass ever
+starts on the forward lane's half circles (0 of 12 at both settings; the space beside the box is
+outside the +-40 degree scan at every distance, Findings 13), and passes on the backward lane's
+half circles drop to 8 of 12 (rover settings) and 10 of 12 (simulator profile, Findings 14).
+D16 alone keeps the rover in its lane with both lanes blocked (12 of 12 given up, body corners
+at most 0.141 m against the 0.19 m line face). So `borrow_view_scan_topic` defaults to the
+empty string and the rule is kept as an option (set the topic, e.g. `/scan`, to switch it on);
+D16 stays on. A variant with a commit point and a memory of seen space is open (the 3 s memory
+variant in the test results is a test only).
+
+### D16. A pass blocked before the body left the lane is given up (lead's rule)
+
+During a borrow, when the re-plan finds no valid candidate (D13 (b)'s case) and the body is
+still inside the own lane (the corridor's own-lane test on the measured pose, as "back in the
+own lane" uses it), the borrow ends: the plan is the own lane's (version 1's obstacle stop
+with D11's speed and D13 (c)'s road check, the plan `FrenetPlanner::plan` already made), the
+confirmation count starts again from this plan, so a new pass needs a new confirmation (D9)
+and, with D15 switched on, the view. One INFO line ("pass given up: the oncoming lane is blocked, stopping in
+the own lane"). With the body already outside the own lane nothing changes (D13 (b)). The
+switch `LaneBorrowParams::give_up_blocked_move_out` (default true, not a plugin parameter)
+exists only for the tests that show the case without D16.
+
 ## Control periods in the closed-loop tests
 
 Every lane-borrow closed-loop test runs at 0.025, 0.037, 0.05 and 0.1 s
@@ -643,6 +718,38 @@ plugin reads it from `nav2_params.yaml`, `nav2_params_follow_lane.yaml` and
 | Clearance default | largest tracking error during a pass: rover 5.7 mm, simulator file 12.0 mm; + 1.4 mm, needed 0.02 m, default 0.02 m | PASS |
 | Plugin: off by default, zones in another frame, confirmation on the node clock, pass with a real costmap | as before (pass: y max 0.394 m, back within 2 cm at x 4.79 m, body 0.201 m, no lethal footprint) | PASS |
 
+### Test results of D15 and D16
+
+On `wip/borrow-view` (base 564fd89, the main tree of 2026-12-10), same commands (domain 72):
+`frenet_pursuit_controller` 118 results, 0 failures, 6 skipped (the earlier 105 with 4 skipped,
+plus 13: scan view 1, planner 1, closed loop 6 at the rover's settings and 2 at the simulator's
+profile, plugin 3, and 2 disabled ones run by hand); `ackermann_nav2_bringup` 104, 0 failures
+(unchanged by this step; the lead's count was 103, the difference not looked into);
+`robot_bringup` 4; `driving_scenarios` 271. `test_lane_borrow` runs 160 s (limit 900 s).
+
+Closed loop with the camera model (`test/camera_model.hpp`): the costmap the controller reads
+holds only what the camera has seen (+-40 degrees, 640 rays, from 0.198 m ahead of base_link,
+30 Hz, hits nearer than 0.3 m give no depth, marks up to 2.5 m, occlusion by nearer boxes,
+marks stay, costmap update every second control cycle), and the same scans answer the view
+check. "Gap": base_link's distance along the lane to the own box's near face, at the
+controller's station.
+
+| test | result | status |
+|---|---|---|
+| Both lanes blocked on the east half circle, simulator profile, the camera that sees the oncoming box where the simulator did (+-36.5 degrees), 4 periods x 3 seeds | before D15/D16: 12 of 12 move out (confirmed at gap 1.81-1.89 m, base_link up to 0.265-0.285 m, corners up to 0.402-0.418 m) and stand across both lanes, body 0.073-0.120 m from the boxes; D15+D16: no move out, 2-7 plans waited for the view (41-145 moves out refused), corners up to 0.092-0.096 m, the stop of version 1 (end s 5.37-5.43 against 5.39-5.43); D15 alone: the same; D16 alone: 12 of 12 given up, corners up to 0.113-0.141 m, base_link up to 0.027-0.054 m, no contact | PASS |
+| The same with the nominal camera (+-40 degrees), simulator profile and rover settings | the oncoming box is in the costmap before the confirmation: no move out even before D15/D16 (0 of 12 each); with them the stop of version 1 within one check step | documents Findings 12 |
+| One box, camera and D15/D16, straight | rover: 12 of 12 pass, borrow start at gap 1.88-1.92 m; simulator profile: 12 of 12, 1.56-1.67 m; no contact, on the road | PASS |
+| One box, forward lane's half circle (left curve, r 2.2 m) | 0 of 12 at both settings: the rover stops before the box in its lane (first confirming plan at gap 1.88-1.92 m rover, 1.81-1.89 m simulator; 177-189 plans waited for the view); no contact | documents Findings 13 |
+| One box, backward lane's half circle (right curve, r 1.8 m) | rover 8 of 12 (the 4 others stop in the lane: 0.037 s seed 1, and 0.1 s), borrow start at 1.87-1.91 m; simulator 10 of 12, 1.69-1.81 m; no contact, on the road | documents Findings 14 |
+| Room for a move out at 0.30 m/s (bench, lane centre, box fully known, a scan from the rover) | without / with the view rule: straight 0.85 / 1.55 m; forward half circle 1.00 m / none up to 2.2 m (rover) and 2.4 m (simulator file); backward half circle 0.85 / 2.10 m (2.30 m with the simulator file). Refused poses: the move out's first poses outside the lane (0.40-0.60 m ahead of base_link: sensor inside the circle, outside the angles) and the poses beside the box | documents Findings 14 |
+| Variant, view memory 3 s (by hand) | straight 12/12, backward half circle 12/12 at both settings, forward half circle 0/12; both lanes blocked (first-sight camera) stays in the lane | proposal |
+| D16 alone (a box appears in the oncoming lane beside the own box as the move out starts; costmap knows every box; rover settings, 4 periods x 2 seeds) | 8 of 8 given up, corners up to 0.088-0.090 m, body 0.034-0.080 m from the boxes, stop within one check step + one cycle's travel + 1 cm of version 1's, no new pass; without D16: corners up to 0.426-0.440 m | PASS |
+| D13 (b) unchanged with the body outside (`BoxAheadInTheOncomingLaneDuringABorrow`) | as before; no give-up | PASS |
+| Planner (`MoveOutOnlyIntoSpaceInView`) | box 1.5 m ahead: no check d_end +0.35; check that sees nothing: obstacle stop, 20 refused; sees everything: same plan as without; blind only beyond the stretch: same plan; blind left of +0.30 m: refused; an in-lane plan is not checked | PASS |
+| A borrow in progress is not checked (the check sees nothing from the borrow's start on) | 4 of 4 complete, no refusal | PASS |
+| Scan view geometry | in view, too far, sensor inside, outside the angles, ray short of the near edge, NaN, rays outside the interval ignored, negative increment | PASS |
+| Plugin with a real costmap and a published scan | no scan: stops before the box in its lane (y max 0.000 m), one INFO "not in view yet"; the camera's scan: passes (y max 0.394 m, back within 2 cm at x 4.79 m, body 0.201 m, no lethal footprint, as without the rule); the scan cut to +-10 degrees: stops in the lane, the INFO line | PASS |
+
 ### Planning time against the cycle budget
 
 The controller server calls the plugin every 100 ms of wall time, in the
@@ -755,11 +862,70 @@ optimisation.
     back is refused; the rover slows on its held trajectory until a way back
     with the band free fits, and goes back with the circle 0.017 m or more
     from the cells (D14).
+12. **A pass into space the camera had not seen (simulator, 2026-12-10)**: settled by D15 and
+    D16 (lead's rules), see D15 for the timeline. In the closed loop with the camera model
+    (`test/camera_model.hpp`) the nominal camera (+-40 degrees) does not reproduce it: the
+    oncoming box's nearest corner enters the scan when base_link is about 2.2 m before the own
+    box's near face (1.8 m from the camera), before the confirming plan (1.81 to 1.89 m), so no
+    move out starts even without D15 and D16 (0 of 12 runs at the simulator's profile, 0 of 12
+    at the rover's). The simulator saw that box only at 1.4 m; why is not known (my guesses,
+    not checked: the projection of the simulated depth camera, the rover's pose on the curve,
+    the costmap's clearing of a corner cell hit by few rays). With the scan narrowed to
+    +-36.5 degrees the model sees it there too, and then reproduces the failure: 12 of 12 runs
+    move out (base_link up to 0.265-0.285 m, body corners up to 0.402-0.418 m left of the lane
+    centre, the centre line's face at 0.19 m) and stand across both lanes before the oncoming
+    box. With D15 and D16 no run moves out; each rule alone keeps the body in the lane too (see
+    Test results).
+13. **No pass on the forward lane's half circles with this camera (D15)**: on a left curve of
+    radius 2.2 m with the oncoming lane inside, the poses beside a box (base_link +0.35 m, from
+    0.60 m before the near face to the face) lie outside the scan's +-40 degrees at every
+    distance from 3.0 m to 0.5 m (`DISABLED_WhereTheCameraSeesTheOncomingLane`: 0 of 13 in
+    view at every gap, always "outside the scan's angles"; within the marking range none was
+    ever in view, so a memory of seen space does not help either; with a 0.05 m circle instead
+    of the footprint, i.e. nearly the poses' centres, still 0 of 13: the space itself is never in
+    the scan, not just the circle's edge). So with D15 the rover stops
+    before such a box in its lane: 0 of 12 at both settings. The scenario `pass_box_on_arc`
+    (that place) will stop in its lane at the simulator's profile; it no longer passes. I did
+    not tune this away (the brief); the choice is the lead's (Limits, and the hand-back).
+    Lead's decision: D15 is off by default (D15, "Default"), so with the defaults the rover
+    passes there as before D15.
+14. **The move out's first poses are never in view**: the poses of a move out whose body has
+    just left the own lane lie 0.40 to 0.60 m ahead of base_link (0.2 to 0.4 m ahead of the
+    camera) and a few centimetres out; their 0.22 m circle contains the camera ("sensor
+    inside") or spreads beyond 40 degrees. Only a long move out (the longest horizons) leaves
+    the lane far enough ahead to be seen, so the room a move out needs grows (bench at 0.30
+    m/s, the box fully in the costmap): straight 0.85 m without the rule, 1.55 m with it;
+    backward lane's half circle 0.85 m, 2.10 m (2.30 m with the simulator's file); forward
+    lane's half circle 1.00 m, none. The closed loop starts its passes at 1.56 to 1.92 m (Test
+    results). These poses were in view earlier on the approach: with a view memory of 3 s (a
+    test variant: a pose counts as in view if one of the scans of the last 3 s, one kept every
+    0.2 s, saw it) the backward half circle passes 12 of 12 at both settings (8 and 10 of 12
+    without), the straight stays 12 of 12, the forward half circle stays 0 of 12, and both
+    lanes blocked stays in the lane (4 of 4 runs, simulator profile, first-sight camera).
 
 ## Limits
 
-- Static obstacles only; there is no model of oncoming traffic: the
-  oncoming lane counts as free where the costmap shows it free.
+- Static obstacles only; there is no model of oncoming traffic. With D15
+  switched on the oncoming lane counts as free only where the newest scan
+  sees it at the move out (up to just past the obstacle's near face); beyond
+  that stretch, and during the pass, it counts as free where the costmap
+  shows it free.
+- With D15 off (the default) nothing guarantees that the oncoming lane was
+  seen before the body leaves the lane: unseen space counts as free, as
+  before D15. D16 covers what comes into view while the body is still in
+  its own lane (the pass is given up, the rover stops in its lane); an
+  obstacle that comes into view only after the body has left the lane is
+  D13 (b)'s case (the rover stops on its held trajectory, possibly across
+  both lanes).
+- D15 with the depth camera's +-40 degrees (why it is off by default): no pass on the forward lane's
+  half circles of the hall (Findings 13), and a move out needs more room
+  before the box (Findings 14): 1.55 m on a straight, about 2.1 m on the
+  backward lane's half circle (bench). A box seen later is stopped for in
+  the lane.
+- D15 trusts the scan: a NaN ray in the circle's bearing interval blocks the
+  pass, a +inf ray counts as free. If the simulated or real depth camera
+  gives NaN for free space, no pass ever starts; if it gives +inf for rays it
+  could not measure (too near, dark), unseen space counts as seen.
 - Sensor range: the depth scan reaches about 2.5 m, forward only. A pass at
   0.30 m/s takes about 3 m (out, beside, back), about 10 s; with an oncoming
   vehicle at the same speed the gap closes by 6 m in that time, so the rover
@@ -775,7 +941,9 @@ optimisation.
   Nav2's recovery (wait, back-up) follows; there is no other way out.
 - A box seen late is stopped for in the own lane (D13 (a)): it needs about
   1.2 m before its face at the rover's settings and 1.8 m with the
-  simulator's file for a pass, less than that ends in a stop.
+  simulator's file for a pass, less than that ends in a stop (measured
+  before D15, with a costmap that knows the box at once; D15 asks for more,
+  Findings 14).
 - D13 (c) stops `obstacle_stop_margin_m` before the first pose further out
   than the start; a rover already at the road's edge heading out gets a
   stop where it stands, which the plant cannot hold at speed: a last net,
@@ -793,7 +961,8 @@ optimisation.
   takes over. No special rule (lead's decision); documented by its test.
 - The closed-loop plant was measured at 0.30 m/s; the numbers at 2.0 m/s
   are provisional.
-- The simulator has not been run.
+- The simulator has not been run with D15 and D16 (it was run before them,
+  2026-12-10, Findings 12).
 
 ## Simulator checks (written, not run)
 
@@ -854,6 +1023,31 @@ Left out, not needed for a first check at the rover's speed:
 Not needed any more: a speed limit action (the speed profile is a session key),
 and "the stop against version 1's stop point" (`clearance_at` and
 `forward_after_stop` hold the stop as `stop_for_box` does).
+
+### Simulator checks after D15 and D16: what to watch
+
+Written while D15 was on by default. With D15 off (the default since the lead's decision) the
+configure line says "no view rule", no "not in view yet" line is expected, `both_lanes_blocked`
+relies on D16 ("pass given up" while the body is in the lane, then the stop in the lane) and
+`pass_box_on_arc` is expected to pass as before D15. The list as written for D15 on:
+
+Not run here (the brief: no simulator). At the simulator's profile:
+
+- `both_lanes_blocked`: expected a stop in the own lane before the boxes
+  with no move out (`corner_offset` left within 0.19 m). In `sim.log`:
+  "lane blocked, the oncoming lane beside the obstacle is not in view yet"
+  (every 2 s while it waits), no "passing through the oncoming lane"; if the
+  simulator still starts a pass, "pass given up" must follow while the body
+  is in the lane. The configure line must name the view rule with `/scan`.
+- `pass_box_on_arc`: expected to FAIL its `goal` verdict now: the rover
+  stops before the box in its lane and waits (Findings 13); the progress
+  checker and the lane tree's recovery follow. That is the rule as given,
+  not a bug; the scenario needs the lead's decision (Limits).
+- Before judging either: `/scan` must carry +inf (not NaN) for rays that see
+  nothing within the camera's range, the scan's frame must resolve in TF at
+  the scan's stamp, and its age on the node clock must stay below 0.5 s
+  (with sim time). Any of these failing shows as the INFO line and no pass
+  anywhere, also on straights.
 
 ## Risks / Trade-offs
 

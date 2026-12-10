@@ -43,7 +43,10 @@
 // checked length for the candidate's own manoeuvre length, with the end offset
 // held, so a no-borrow zone or the path's end just beyond the checked length
 // rejects it. A move out is taken only if its curvature stays within
-// move_out_curvature_share of the curvature limit.
+// move_out_curvature_share of the curvature limit, and, with a view check, only if every pose of
+// it whose body is outside the own lane, from its start up to the caller's station (the own
+// lane's first contact plus view_beyond_contact_m), is in view of the sensor: unseen space is
+// not taken as free.
 #ifndef FRENET_PURSUIT_CONTROLLER__FRENET_PLANNER_HPP_
 #define FRENET_PURSUIT_CONTROLLER__FRENET_PLANNER_HPP_
 
@@ -61,6 +64,8 @@ namespace frenet_pursuit_controller
 
 /// True if the vehicle at (x, y, yaw) in the path frame collides.
 using CollisionFn = std::function<bool (double x, double y, double yaw)>;
+/// True if the vehicle's footprint at (x, y, yaw) in the path frame is in view of the sensor.
+using ViewFn = std::function<bool (double x, double y, double yaw)>;
 
 struct PlannerParams
 {
@@ -147,6 +152,9 @@ struct PlanStats
   /// With a lane corridor, during a borrow: ways back into the own lane that were free of
   /// contact but had a pose in the band, refused.
   int way_back_band_refusals{0};
+  /// With a lane corridor and a view check: moves out of the own lane, otherwise valid, refused
+  /// because a pose of them outside the own lane is not in view (D15).
+  int move_out_view_refusals{0};
 };
 
 class FrenetPlanner
@@ -163,11 +171,22 @@ public:
   /// reference line, or null (none). allow_borrow false: no end offset outside the own lane.
   /// in_band: true if the footprint grown by the pass clearance touches an obstacle at
   /// (x, y, yaw); used with an active corridor only; empty: no band.
+  /// in_view: true if the footprint at (x, y, yaw) is in view of the sensor (D15); used with an
+  /// active corridor only: a move out of the own lane (start inside it, end outside) is valid only
+  /// if every pose of it on [start, view_to_s] whose body is outside the own lane is in view.
+  /// Empty: no view rule. The caller passes it only for a new borrow, not during one.
   Trajectory plan(
     const ReferenceLine & ref, const FrenetState & start, double v_target, double s_path_end,
     const CollisionFn & collides, PlanStats * stats = nullptr,
     const LaneCorridor * corridor = nullptr, bool allow_borrow = true,
-    const CollisionFn & in_band = CollisionFn()) const;
+    const CollisionFn & in_band = CollisionFn(), const ViewFn & in_view = ViewFn(),
+    double view_to_s = std::numeric_limits<double>::infinity()) const;
+
+  /// True if every pose of the trajectory on [s_from, s_to] (every check_step_m) whose body is
+  /// outside the own lane is in view.
+  bool inViewOutsideOwnLane(
+    const ReferenceLine & ref, const Trajectory & traj, double s_from, double s_to,
+    const LaneCorridor & corridor, const ViewFn & in_view) const;
 
   /// First s in [s_from, s_to] where the trajectory collides, or +infinity.
   double firstCollision(
@@ -218,7 +237,8 @@ private:
   bool planInCorridor(
     const ReferenceLine & ref, const FrenetState & start, double v_target, double s_path_end,
     const CollisionFn & collides, const CollisionFn & in_band, const LaneCorridor & corridor,
-    bool allow_borrow, PlanStats * stats, Trajectory * out) const;
+    bool allow_borrow, const ViewFn & in_view, double view_to_s, PlanStats * stats,
+    Trajectory * out) const;
 
   PlannerParams params_;
 };

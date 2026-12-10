@@ -30,7 +30,7 @@ Candidates SHALL be walked in this order: the smallest |end offset| first, at eq
 - **THEN** the plan SHALL return to the lane centre, although with the cost alone holding 0.05 m is cheaper
 
 #### Scenario: Box in the own lane
-- **WHEN** a 0.20 x 0.20 m box is centred in the own lane on a half circle of the hall and the oncoming lane is free
+- **WHEN** a 0.20 x 0.20 m box is centred in the own lane on a half circle of the hall, the oncoming lane is free and the costmap holds the box from the start (no view rule)
 - **THEN** the rover SHALL pass it with base_link at most one grid step beyond the first offset at which the footprint grown by the planning clearance clears the box, its footprint SHALL never enter a lethal cell, its body SHALL never cross the oncoming lane's edge line, and it SHALL return to within 0.02 m of the lane centre and reach the goal
 
 #### Scenario: Box beside the lane, room in the own lane
@@ -131,6 +131,40 @@ With `lane_borrow` true no trajectory that is executed SHALL take the body furth
 #### Scenario: Rover at the road's edge heading out
 - **WHEN** the rover's body is already beyond the corridor at the own lane's edge line and every candidate of the plan without borrowing goes further out
 - **THEN** the plan SHALL stop where the rover stands, marked as a stop for the road's edge and not as a blocked lane
+
+### Requirement: A pass starts only into space the camera sees
+The view rule SHALL be an option, off by default: the default of `borrow_view_scan_topic` SHALL be empty (no rule), because with the depth camera's +-40 degrees no pass starts on the forward lane's half circles (0 of 12 in the closed loop) and passes on the backward lane's half circles drop to 8 and 10 of 12. With `lane_borrow` true and `borrow_view_scan_topic` not empty (for example `/scan`), a candidate that moves out of the own lane (starts in it, ends outside it) SHALL be valid only if every checked pose of it whose body is outside the own lane, from its start up to the own lane's first contact plus `borrow_view_beyond_contact_m` (default 0.22 m), is in view of the newest scan. A pose SHALL be in view when, for the costmap's footprint at that pose (a circle, for a polygon its circumscribed circle), the whole bearing interval of the circle seen from the sensor lies inside the scan's angle range, no ray in it is NaN, each ray's range is at least the distance to the circle's near edge (+inf reaches), the circle's centre is at most `borrow_view_max_range_m` (default 2.5 m) from the sensor, and the scan is at most `borrow_view_max_age_s` (default 0.5 s, node clock) old; the pose SHALL be taken into the scan's frame with the transform at the scan's stamp. No scan, an old scan or a failed transform SHALL count as not in view. Until a move out is in view the rover SHALL approach in its lane at the blocked lane's speed, and the confirming plan SHALL be made again at every plan while the lane stays blocked; one INFO line, throttled, SHALL say that the oncoming lane beside the obstacle is not in view yet. A borrow in progress SHALL not be checked again. `PlanStats` SHALL count the moves out refused for the view. An empty `borrow_view_scan_topic` (the default) SHALL switch the rule off.
+
+#### Scenario: Both lanes blocked, the oncoming box not yet seen
+- **WHEN** the view rule is on, boxes block both lanes side by side on the east half circle, the costmap holds only what the camera has seen, the camera sees the oncoming box only after the confirmation, at the simulator's speed profile
+- **THEN** no move out SHALL start, the body SHALL stay in the own lane and the rover SHALL stop before the own box where it stops without lane borrowing
+
+#### Scenario: Move out refused for the view
+- **WHEN** a box blocks the own lane, a move out fits, and the view check sees nothing (or nothing left of the oncoming lane's near half before the first contact)
+- **THEN** the plan SHALL be the own lane's obstacle stop and the refusals SHALL be counted; with a check that sees everything, or none, the plan SHALL be the same move out as without the rule
+
+#### Scenario: Borrow in progress
+- **WHEN** the view check sees nothing from the moment a borrow has started
+- **THEN** the pass SHALL complete as without the rule
+
+#### Scenario: Scan in the plugin
+- **WHEN** the view rule is on and the plugin drives past a box in its lane with a real costmap and no scan, or a scan that does not cover the oncoming lane beside the box
+- **THEN** the rover SHALL stop before the box in its lane and log that the oncoming lane is not in view yet; with a scan that covers it, the rover SHALL pass
+
+#### Scenario: Box on the forward lane's half circle with the camera
+- **WHEN** the view rule is on, a box blocks the forward lane (radius 2.2 m, the oncoming lane inside) at the middle of a hall half circle and the scan covers +-40 degrees from 0.198 m ahead of base_link
+- **THEN** the rover SHALL stop before the box in its lane, because the oncoming lane beside the box lies outside the scan at every distance within the marking range
+
+### Requirement: A pass blocked before the body left the lane is given up
+During a borrow, when no candidate is valid and the body (the corridor's own-lane test on the measured pose) is still inside the own lane, the borrow SHALL end, the plan SHALL be the own lane's (its obstacle stop at no more than `borrow_max_speed_mps`), and a new pass SHALL need a new confirmation and, with the view rule on, the view; one INFO line SHALL say that the pass was given up. With the body already outside the own lane the held trajectory rule of "A borrow never leaves the road" SHALL apply unchanged.
+
+#### Scenario: Box appears in the oncoming lane as the move out starts
+- **WHEN** a box appears in the oncoming lane beside the box being passed in the cycle the move out starts
+- **THEN** the pass SHALL be given up, the body SHALL never leave the own lane, the rover SHALL stop before the first box without touching either, within one check step plus one control cycle's travel plus 1 cm of where it stops without lane borrowing, and no new pass SHALL start
+
+#### Scenario: Body already outside
+- **WHEN** a second box appears in the oncoming lane while the body is already outside the own lane
+- **THEN** the pass SHALL not be given up and the rover SHALL stop on its held trajectory as before
 
 ### Requirement: Lane geometry and zones from the course
 With a route graph whose course has a lane map and the launch argument `lane_borrow` true, `nav2_bringup.launch.py` SHALL pass `FollowLane` the lane width, the line width, the side of the oncoming lane and the no-borrow zones in the course frame: per junction the through road between its split stations, the side road from the junction to its mouth line, and every connector. Without a lane map the launch SHALL pass none of these. The lane overlay SHALL keep `lane_borrow` false; a launch argument `lane_borrow` of `nav2_bringup.launch.py` (default false), which `robot_bringup.launch.py` SHALL declare and pass through, SHALL set it. With the argument false the controller SHALL get the same parameter sources as without this change (the parameter file and the lane overlay).

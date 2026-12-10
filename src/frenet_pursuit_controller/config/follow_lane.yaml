@@ -122,6 +122,24 @@ controller_server:
                                     # (the footprint grown by this; a circle in radius): the
                                     # largest tracking error in a pass plus what the footprint
                                     # can cut between two check poses, see the change's design
+      borrow_view_scan_topic: ""    # "" = no view rule (default; unseen space counts as free).
+                                    # Off because it is too strict with the +-40 degree camera on
+                                    # curves (no pass on left curves); kept as an option, a
+                                    # commit-point variant with a memory of seen space is open.
+                                    # With a topic (e.g. "/scan") a pass starts only into space
+                                    # this scan sees now: every pose of the move out whose body
+                                    # is outside the own lane, up to the own lane's first contact
+                                    # + borrow_view_beyond_contact_m, needs every ray towards the
+                                    # costmap footprint there (its circumscribed circle) to reach
+                                    # the circle's near edge, none NaN, the circle inside the
+                                    # scan's angles. Until then the rover approaches in its lane.
+                                    # No scan, an old scan or no transform: no pass
+      borrow_view_max_range_m: 2.5  # the footprint's centre at most this far from the sensor (the
+                                    # local costmap's obstacle_max_range: where it stops marking)
+      borrow_view_max_age_s: 0.5    # a scan older than this (node clock) counts as no scan
+      borrow_view_beyond_contact_m: 0.22  # the view is needed up to the own lane's first contact
+                                    # plus this (the costmap circle's radius: base_link abreast
+                                    # of the obstacle's near face)
       no_borrow_zones: ""           # polygons [[[x, y], [x, y], ...], ...] where the oncoming lane
                                     # is never used (junctions; the launch file computes them
                                     # from the lane map)

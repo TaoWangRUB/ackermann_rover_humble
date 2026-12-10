@@ -46,6 +46,18 @@
 // Without this the plan on the own end offsets took over (from the held
 // state, at the full target speed) and could leave the road.
 //
+// A pass starts only into space the sensor sees (D15): with a view check from the caller, the
+// confirming plan takes a move out only if every pose of it whose body is outside the own lane,
+// from the rover up to the own lane's first contact plus borrow.view_beyond_contact_m, is in view
+// now. Until then the rover approaches in its lane (the confirming plan is made again at every
+// plan while the lane stays blocked). A borrow in progress is not checked again.
+//
+// A pass that is blocked before the body left the own lane is given up (D16): during a borrow,
+// when a re-plan finds no valid candidate and the body is still inside the own lane, the borrow
+// ends and the plan is the own lane's (its obstacle stop, at no more than borrow.max_speed_mps); a
+// new pass needs a new confirmation and the view. With the body already outside, the held
+// trajectory rule above applies.
+//
 // With lane borrowing the planner also keeps a clearance where it can: the
 // caller's band check (the footprint grown by borrow.pass_clearance_m) ranks
 // the candidates free of contact, inside the own lane as well. The held
@@ -167,6 +179,11 @@ struct StepResult
   bool own_lane_blocked{false};
   double blocked_for_s{0.0};
   bool borrow_confirmed{false};
+  /// This cycle's confirming plan refused a move out because the oncoming lane beside the
+  /// obstacle is not in view (D15), and the rover stays in its lane.
+  bool waiting_for_view{false};
+  /// This cycle a borrow was given up: blocked before the body left the own lane (D16).
+  bool pass_given_up{false};
 };
 
 class FrenetPursuit
@@ -194,11 +211,12 @@ public:
   /// One control cycle: pose in the path frame, measured speed and yaw rate. t_s: the time of
   /// this cycle in seconds (for the borrow confirmation); NaN: counted in control periods.
   /// in_band: the footprint grown by borrow.pass_clearance_m touches an obstacle (used only
-  /// with lane borrowing; empty: no band).
+  /// with lane borrowing; empty: no band). in_view: the footprint at a pose is in view of the
+  /// sensor now (D15; used with lane borrowing for a new pass only; empty: no view rule).
   StepResult step(
     const Pose2 & pose, double v, double yaw_rate, const CollisionFn & collides,
     double t_s = std::numeric_limits<double>::quiet_NaN(),
-    const CollisionFn & in_band = CollisionFn());
+    const CollisionFn & in_band = CollisionFn(), const ViewFn & in_view = ViewFn());
 
   /// Forget path, trajectory and stop state.
   void reset();

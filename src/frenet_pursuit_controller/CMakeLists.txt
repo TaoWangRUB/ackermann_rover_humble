@@ -20,6 +20,7 @@ find_package(nav2_costmap_2d REQUIRED)
 find_package(nav2_util REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
@@ -35,6 +36,7 @@ add_library(${PROJECT_NAME}_core STATIC
   src/pure_pursuit.cpp
   src/frenet_pursuit.cpp
   src/control_period.cpp
+  src/scan_view.cpp
   src/vehicle_model.cpp)
 set_target_properties(${PROJECT_NAME}_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(${PROJECT_NAME}_core PUBLIC
@@ -46,7 +48,7 @@ add_library(${PROJECT_NAME} SHARED src/frenet_pursuit_controller.cpp)
 target_link_libraries(${PROJECT_NAME} ${PROJECT_NAME}_core)
 ament_target_dependencies(${PROJECT_NAME}
   rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_costmap_2d nav2_util
-  geometry_msgs nav_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
+  geometry_msgs nav_msgs sensor_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
 
 pluginlib_export_plugin_description_file(nav2_core frenet_pursuit_controller.xml)
 
@@ -118,5 +120,5 @@ ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME})
 ament_export_targets(export_${PROJECT_NAME})
 ament_export_dependencies(rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_costmap_2d nav2_util
-  geometry_msgs nav_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
+  geometry_msgs nav_msgs sensor_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
 ament_package()

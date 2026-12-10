@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -35,7 +37,10 @@ using PathError = nav2_core::PlannerException;
 using ControlError = nav2_core::PlannerException;
 #endif
 
+#include "camera_model.hpp"
 #include "obstacles.hpp"
+#include "rcutils/logging.h"
+#include "sensor_msgs/msg/laser_scan.hpp"
 
 namespace
 {
@@ -159,8 +164,10 @@ protected:
 };
 
 // Lane borrowing as the launch file sets it for a course: the lane geometry and the zones' frame
-// (no zones here). zones_frame: "course" is the path's frame.
-std::vector<rclcpp::Parameter> borrowParams(const std::string & zones_frame)
+// (no zones here). zones_frame: "course" is the path's frame. scan_topic: the view rule's scan
+// (D15); empty (the default, and the tests of the rules before it): no view rule.
+std::vector<rclcpp::Parameter> borrowParams(
+  const std::string & zones_frame, const std::string & scan_topic = "")
 {
   return {
     rclcpp::Parameter("FollowLane.lane_borrow", true),
@@ -169,6 +176,7 @@ std::vector<rclcpp::Parameter> borrowParams(const std::string & zones_frame)
     rclcpp::Parameter("FollowLane.oncoming_lane_side", std::string("left")),
     rclcpp::Parameter("FollowLane.no_borrow_zones", std::string("[]")),
     rclcpp::Parameter("FollowLane.no_borrow_zones_frame", zones_frame),
+    rclcpp::Parameter("FollowLane.borrow_view_scan_topic", scan_topic),
   };
 }
 
@@ -197,6 +205,19 @@ protected:
   PluginBorrowOtherFrameTest()
   {
     given_ = borrowParams("map");
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_confirm_s", 0.0));
+  }
+};
+
+// The view rule on its own scan topic (confirmation shortened to none as above).
+constexpr char kViewScanTopic[] = "/frenet_view_test_scan";
+
+class PluginBorrowViewTest : public PluginTest
+{
+protected:
+  PluginBorrowViewTest()
+  {
+    given_ = borrowParams("course", kViewScanTopic);
     given_.push_back(rclcpp::Parameter("FollowLane.borrow_confirm_s", 0.0));
   }
 };
@@ -401,8 +422,10 @@ namespace
 
 /// Drives the plugin's commands as a unicycle (no lag) along the 8 m straight path past a
 /// 0.20 m box on the lane centre at course x 3.0 .. 3.2, from course x 0.2, 0.1 s per cycle.
+/// before_cycle: called with the course pose before every cycle.
 Drive driveByTheBox(
-  nav2_core::Controller & ctrl, nav2_costmap_2d::Costmap2DROS & costmap, double clearance)
+  nav2_core::Controller & ctrl, nav2_costmap_2d::Costmap2DROS & costmap, double clearance,
+  const std::function<void(double, double, double)> & before_cycle = {})
 {
   auto * cm = costmap.getCostmap();
   markCourseRect(cm, 3.0, 3.2, -0.1, 0.1, nav2_costmap_2d::LETHAL_OBSTACLE);
@@ -416,6 +439,9 @@ Drive driveByTheBox(
   double yaw = 0.0;
   geometry_msgs::msg::Twist v;
   for (int i = 0; i < 400 && x < 6.5; ++i) {
+    if (before_cycle) {
+      before_cycle(x, y, yaw);
+    }
     const auto cmd = ctrl.computeVelocityCommands(odomPose(x, y, yaw), v, nullptr);
     v = cmd.twist;
     if (v.linear.x <= 0.0) {
@@ -659,4 +685,203 @@ TEST_F(PluginBorrowTimeTest, PlanningTimeWithTheFullBandCount)
     "band only, re-plan every cycle: CPU mean %.0f us, p95 %.0f us, max %.0f us\n", -cell_y,
     -cell_x, sum / cpu.size(), cpu[static_cast<std::size_t>(0.95 * cpu.size())], cpu.back());
   EXPECT_GT(angular, 0.0);   // the plan leaves the lane to the left: the borrow goes on
+}
+
+namespace
+{
+
+/// Publishes the view rule's scan as the plugin's node receives it: the camera model's scan of
+/// the box from the rover's course pose (or a scan made by hand), the camera's transform odom ->
+/// view_test_camera at the scan's stamp, then spins the plugin's node until the message is there.
+class ScanFeeder
+{
+public:
+  enum class Mode {kNone, kCamera, kNarrow};
+
+  ScanFeeder(
+    rclcpp_lifecycle::LifecycleNode::SharedPtr node, std::shared_ptr<tf2_ros::Buffer> tf,
+    Mode mode)
+  : node_(std::move(node)), tf_(std::move(tf)), mode_(mode)
+  {
+    pub_node_ = std::make_shared<rclcpp::Node>("frenet_view_test_scan_pub");
+    pub_ = pub_node_->create_publisher<sensor_msgs::msg::LaserScan>(kViewScanTopic,
+        rclcpp::SensorDataQoS());
+    if (mode_ != Mode::kNone) {
+      // Wait for the plugin's subscription.
+      for (int i = 0; i < 200 && pub_->get_subscription_count() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+  }
+
+  bool matched() const {return pub_->get_subscription_count() > 0;}
+  int published() const {return published_;}
+
+  void operator()(double x, double y, double yaw)
+  {
+    if (mode_ == Mode::kNone) {
+      return;
+    }
+    const rclcpp::Time now = node_->now();
+    cam_.scan(0.0, {x, y, yaw}, {obstacles::box(3.1, 0.0, 0.0, 0.2, 0.2)});
+    const auto & sensor = cam_.sensor();
+    geometry_msgs::msg::TransformStamped t;
+    t.header.frame_id = "odom";
+    t.header.stamp = now;
+    t.child_frame_id = "view_test_camera";
+    courseToOdom(sensor.x, sensor.y, t.transform.translation.x, t.transform.translation.y);
+    t.transform.rotation.z = std::sin(0.5 * (sensor.yaw + kYaw));
+    t.transform.rotation.w = std::cos(0.5 * (sensor.yaw + kYaw));
+    tf_->setTransform(t, "test", false);
+    sensor_msgs::msg::LaserScan msg;
+    msg.header.frame_id = "view_test_camera";
+    msg.header.stamp = now;
+    msg.angle_min = static_cast<float>(cam_.rays().angle_min);
+    msg.angle_increment = static_cast<float>(cam_.rays().angle_increment);
+    msg.angle_max = static_cast<float>(cam_.rays().angle_min +
+      (cam_.rays().ranges.size() - 1) * cam_.rays().angle_increment);
+    msg.range_min = 0.1f;
+    msg.range_max = 20.0f;
+    msg.ranges = cam_.rays().ranges;
+    if (mode_ == Mode::kNarrow) {
+      // The rays beyond +-10 degrees are cut away: the scan does not cover the oncoming lane
+      // beside the box.
+      const int n = static_cast<int>(msg.ranges.size());
+      const int keep_from = static_cast<int>(std::ceil((-10.0 * M_PI / 180.0 - msg.angle_min) /
+        msg.angle_increment));
+      const int keep_to = static_cast<int>(std::floor((10.0 * M_PI / 180.0 - msg.angle_min) /
+        msg.angle_increment));
+      msg.ranges = std::vector<float>(msg.ranges.begin() + keep_from,
+          msg.ranges.begin() + std::min(n, keep_to + 1));
+      msg.angle_min += static_cast<float>(keep_from * cam_.rays().angle_increment);
+      msg.angle_max = static_cast<float>(msg.angle_min +
+        (msg.ranges.size() - 1) * cam_.rays().angle_increment);
+    }
+    pub_->publish(msg);
+    ++published_;
+    // Let the plugin's node take it (a few milliseconds over the middleware).
+    for (int i = 0; i < 10; ++i) {
+      rclcpp::spin_some(node_->get_node_base_interface());
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
+private:
+  rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
+  std::shared_ptr<tf2_ros::Buffer> tf_;
+  Mode mode_;
+  rclcpp::Node::SharedPtr pub_node_;
+  rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr pub_;
+  camera::CameraModel cam_;
+  int published_{0};
+};
+
+/// The messages logged while it lives (rcutils' output handler, restored at the end).
+class LogCapture
+{
+public:
+  LogCapture()
+  {
+    previous_ = rcutils_logging_get_output_handler();
+    lines().clear();
+    rcutils_logging_set_output_handler(&LogCapture::handler);
+  }
+  ~LogCapture() {rcutils_logging_set_output_handler(previous_);}
+
+  static std::vector<std::string> & lines()
+  {
+    static std::vector<std::string> l;
+    return l;
+  }
+  int count(const std::string & text) const
+  {
+    return static_cast<int>(std::count_if(lines().begin(), lines().end(),
+      [&text](const std::string & l) {return l.find(text) != std::string::npos;}));
+  }
+
+private:
+  static void handler(
+    const rcutils_log_location_t *, int, const char *, rcutils_time_point_value_t,
+    const char * format, va_list * args)
+  {
+    char buf[1024];
+    va_list copy;
+    va_copy(copy, *args);
+    std::vsnprintf(buf, sizeof(buf), format, copy);
+    va_end(copy);
+    lines().push_back(buf);
+  }
+  rcutils_logging_output_handler_t previous_;
+};
+
+void printViewDrive(const char * label, const Drive & d, const LogCapture & log)
+{
+  std::printf("[plugin view] %s: y max %.3f m at x %.2f, back within 2 cm at x %.2f, end x %.2f, "
+    "end v %.2f, body clearance %.3f m, lethal footprints %d, stopped cycles %d; log lines: "
+    "%d 'not in view yet', %d 'passing through'\n", label, d.max_y, d.x_at_max_y, d.back_at_x,
+    d.end_x, d.end_v, d.min_body_clearance, d.lethal_footprints, d.stops,
+    log.count("not in view yet"), log.count("passing through the oncoming lane"));
+}
+
+/// The plugin's INFO lines are throttled to 2 s per call site over the whole process (the node
+/// clock is the wall clock here): wait that long so an earlier test cannot hide this test's line.
+void waitOutTheLogThrottle()
+{
+  std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+}
+
+}  // namespace
+
+// The view rule with a real costmap and a published scan. No scan at all: the oncoming lane
+// beside the box is never in view, so the rover stops before the box in its lane, and says why.
+TEST_F(PluginBorrowViewTest, NoScanNoPass)
+{
+  waitOutTheLogThrottle();
+  ctrl_->setPlan(straightPath(8.0));
+  LogCapture log;
+  ScanFeeder feed(node_, tf_, ScanFeeder::Mode::kNone);
+  const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0, std::ref(feed));
+  printViewDrive("no scan", d, log);
+  EXPECT_LE(d.max_y, 0.083);
+  EXPECT_DOUBLE_EQ(d.end_v, 0.0);
+  EXPECT_LT(d.end_x + 0.237, 3.0);
+  EXPECT_EQ(d.lethal_footprints, 0);
+  EXPECT_GE(log.count("not in view yet"), 1);
+  EXPECT_EQ(log.count("passing through the oncoming lane"), 0);
+}
+
+// The camera's scan of the box from the rover (the scan covers the oncoming lane beside it): the
+// rover passes as without the view rule.
+TEST_F(PluginBorrowViewTest, ScanCoveringTheStretchPasses)
+{
+  ctrl_->setPlan(straightPath(8.0));
+  LogCapture log;
+  ScanFeeder feed(node_, tf_, ScanFeeder::Mode::kCamera);
+  ASSERT_TRUE(feed.matched());
+  const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0, std::ref(feed));
+  printViewDrive("camera scan", d, log);
+  EXPECT_GT(d.end_x, 6.0);
+  EXPECT_GT(d.max_y, 0.25);
+  EXPECT_LE(d.max_y, 0.483);
+  EXPECT_EQ(d.lethal_footprints, 0);
+  EXPECT_EQ(log.count("not in view yet"), 0);
+}
+
+// The same scan cut to +-10 degrees: it never covers the oncoming lane beside the box, so no
+// pass; the INFO line says the rover waits for the view.
+TEST_F(PluginBorrowViewTest, ScanNotCoveringTheStretchNoPass)
+{
+  waitOutTheLogThrottle();
+  ctrl_->setPlan(straightPath(8.0));
+  LogCapture log;
+  ScanFeeder feed(node_, tf_, ScanFeeder::Mode::kNarrow);
+  ASSERT_TRUE(feed.matched());
+  const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0, std::ref(feed));
+  printViewDrive("narrow scan", d, log);
+  EXPECT_LE(d.max_y, 0.083);
+  EXPECT_DOUBLE_EQ(d.end_v, 0.0);
+  EXPECT_LT(d.end_x + 0.237, 3.0);
+  EXPECT_EQ(d.lethal_footprints, 0);
+  EXPECT_GE(log.count("not in view yet"), 1);
+  EXPECT_EQ(log.count("passing through the oncoming lane"), 0);
 }

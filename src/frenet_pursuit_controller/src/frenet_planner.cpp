@@ -254,6 +254,25 @@ bool FrenetPlanner::insideCorridor(
            });
 }
 
+bool FrenetPlanner::inViewOutsideOwnLane(
+  const ReferenceLine & ref, const Trajectory & traj, double s_from, double s_to,
+  const LaneCorridor & corridor, const ViewFn & in_view) const
+{
+  if (!in_view || s_to < s_from) {
+    return true;
+  }
+  const double step = std::max(0.01, params_.check_step_m);
+  const int n = s_to > s_from ? static_cast<int>(std::ceil((s_to - s_from) / step)) : 0;
+  return !anyFails(n, [&](int i) {
+             const double s = (n == 0) ? s_from : std::min(s_to, s_from + i * step);
+             if (corridor.contains(ref, s, traj.d(s), traj.dd(s), false)) {
+               return false;   // the body is inside the own lane here: no view needed
+             }
+             const CartesianState c = traj.cartesian(ref, s);
+             return !in_view(c.x, c.y, c.theta);
+           });
+}
+
 bool FrenetPlanner::slowOutsideOwnLane(
   const ReferenceLine & ref, const Trajectory & traj, double s_from, double s_to,
   const LaneCorridor & corridor, double v_max) const
@@ -274,7 +293,8 @@ bool FrenetPlanner::slowOutsideOwnLane(
 bool FrenetPlanner::planInCorridor(
   const ReferenceLine & ref, const FrenetState & start, double v_target, double s_path_end,
   const CollisionFn & collides, const CollisionFn & in_band, const LaneCorridor & corridor,
-  bool allow_borrow, PlanStats * stats, Trajectory * out) const
+  bool allow_borrow, const ViewFn & in_view, double view_to_s, PlanStats * stats,
+  Trajectory * out) const
 {
   SpeedProfile profile;
   profile.build(ref, start.s, start.v, v_target, s_path_end, params_.speed);
@@ -349,6 +369,9 @@ bool FrenetPlanner::planInCorridor(
   int band_checks = 0;
   int move_out_rejections = 0;
   int way_back_refusals = 0;
+  int view_refusals = 0;
+  // The view rule's stretch: from the start up to the caller's station (the path's end at most).
+  const double view_to = std::min(view_to_s, s_path_end);
   bool found = false;
   std::vector<std::size_t> in_band_only;
   // Free of contact, the move-out margin, inside the corridor; then free of the band (found) or
@@ -380,6 +403,13 @@ bool FrenetPlanner::planInCorridor(
       }
       if (!inside) {
         ++rejected;
+        return false;
+      }
+      // A move out only into space the sensor sees now (D15): unseen space is not free.
+      if (in_view && start_in_own_lane && c.ends_outside &&
+        !inViewOutsideOwnLane(ref, t, start.s, view_to, corridor, in_view))
+      {
+        ++view_refusals;
         return false;
       }
       if (in_band && !collisionFree(ref, t, start.s, check_to, in_band, &band_checks)) {
@@ -456,6 +486,7 @@ bool FrenetPlanner::planInCorridor(
     stats->band_poses = band_poses;
     stats->move_out_rejections = move_out_rejections;
     stats->way_back_band_refusals = way_back_refusals;
+    stats->move_out_view_refusals = view_refusals;
   }
   return found;
 }
@@ -463,13 +494,14 @@ bool FrenetPlanner::planInCorridor(
 Trajectory FrenetPlanner::plan(
   const ReferenceLine & ref, const FrenetState & start, double v_target, double s_path_end,
   const CollisionFn & collides, PlanStats * stats, const LaneCorridor * corridor,
-  bool allow_borrow, const CollisionFn & in_band) const
+  bool allow_borrow, const CollisionFn & in_band, const ViewFn & in_view,
+  double view_to_s) const
 {
   if (corridor != nullptr && corridor->active()) {
     Trajectory t;
     PlanStats in_corridor;
     if (planInCorridor(ref, start, v_target, s_path_end, collides, in_band, *corridor,
-      allow_borrow, &in_corridor, &t))
+      allow_borrow, in_view, view_to_s, &in_corridor, &t))
     {
       if (stats) {
         *stats = in_corridor;

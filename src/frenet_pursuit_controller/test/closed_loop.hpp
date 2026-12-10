@@ -35,6 +35,7 @@ struct Scenario
   /// from them (e.g. an obstacle that appears only once a sensor reaches it); empty = collides.
   CollisionFn truth_collides;
   CollisionFn in_band;         ///< the footprint grown by the pass clearance (lane borrowing)
+  ViewFn in_view;              ///< the footprint at a pose is in view of the sensor (D15); empty: none
   /// Called at every control cycle before the controller, with the time and the true pose (lets
   /// a scenario change what the controller sees).
   std::function<void(double t, const Pose2 & truth)> on_cycle;
@@ -217,7 +218,8 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
       normalizeAngle(tp.yaw + cfg.yaw_noise_rad * n01(rng))};
     const double v_meas = veh.speed() + cfg.speed_noise_mps * n01(rng);
     const double w_meas = veh.yawRate() + cfg.yaw_rate_noise_radps * n01(rng);
-    const StepResult r = ctrl.step(meas, v_meas, w_meas, sc.collides, t, sc.in_band);
+    const StepResult r = ctrl.step(meas, v_meas, w_meas, sc.collides, t, sc.in_band,
+        sc.in_view);
     if (sc.on_result) {
       sc.on_result(t, r);
     }

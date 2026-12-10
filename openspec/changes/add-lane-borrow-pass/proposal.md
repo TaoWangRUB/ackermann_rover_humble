@@ -53,7 +53,15 @@ car, and it spends the least time in the oncoming lane."
   its first pose in contact or out of the corridor). The plan without
   borrowing, when it is the fallback with a corridor, stops before a pose
   that would take the body further out of the corridor than it is.
-- **Parameters** of `FollowLane` (18 new, `config/follow_lane.yaml`);
+- **A pass only into space the camera sees** (D15), an option, off by
+  default (`borrow_view_scan_topic` empty; too strict with the +-40 degree
+  camera on curves): with a scan topic set (e.g. `/scan`), a move out is
+  taken only if the scan sees the oncoming lane at every pose of it
+  outside the own lane, up to just past the obstacle's near face; until then
+  the rover approaches in its lane. **A pass blocked before the body left
+  the lane is given up** (D16, always on): the rover stops in its lane
+  instead of going on out of it.
+- **Parameters** of `FollowLane` (22 new, `config/follow_lane.yaml`);
   package default `lane_borrow: false`, so the controller behaves exactly as
   before unless it is switched on.
 - **Launch**: a launch argument `lane_borrow` (default false) switches it
@@ -92,8 +100,8 @@ car, and it spends the least time in the oncoming lane."
   tests), `src/ackermann_nav2_bringup` (`launch/nav2_bringup.launch.py`,
   `config/nav2_params_follow_lane.yaml`: `lane_borrow: false` with its
   comment, `test/test_nav2_bringup_launch.py`), `src/robot_bringup`
-  (`launch/robot_bringup.launch.py`: the `lane_borrow` argument). No new
-  dependency.
+  (`launch/robot_bringup.launch.py`: the `lane_borrow` argument). One new
+  dependency of `frenet_pursuit_controller`: `sensor_msgs` (the scan, D15).
 - Without a course with lanes, or with `lane_borrow: false`, nothing changes:
   every earlier test passes with the same numbers.
 - Builds on `add-sim-speed-profile` (obstacle hold, stop approach, lateral

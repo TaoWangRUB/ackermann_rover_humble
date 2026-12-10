@@ -156,7 +156,7 @@ FrenetState FrenetPursuit::measuredState(const Pose2 & pose, double v, double ya
 
 StepResult FrenetPursuit::step(
   const Pose2 & pose, double v, double yaw_rate, const CollisionFn & collides, double t_s,
-  const CollisionFn & in_band)
+  const CollisionFn & in_band, const ViewFn & in_view)
 {
   const auto t0 = Clock::now();
   StepResult r;
@@ -250,7 +250,23 @@ StepResult FrenetPursuit::step(
     // A borrow in progress goes on as long as it is needed; a new one needs the confirmation.
     Trajectory planned = planner_.plan(ref_, start, targetSpeed(), ref_.length(), collides,
         &stats, corridor, borrowing_, in_band);
-    if (borrowing_ && corridor != nullptr && stats.own_offsets_only && held_.valid) {
+    // No valid candidate during a borrow.
+    bool body_in_own_lane = false;
+    if (borrowing_ && corridor != nullptr && stats.own_offsets_only &&
+      params_.borrow.give_up_blocked_move_out)
+    {
+      const double dd_measured =
+        (1.0 - rp.kappa * proj.d) * std::tan(normalizeAngle(pose.yaw - rp.theta));
+      body_in_own_lane = corridor_.contains(ref_, proj.s, proj.d, dd_measured, false);
+    }
+    if (borrowing_ && corridor != nullptr && stats.own_offsets_only && body_in_own_lane) {
+      // The body has not left the own lane yet: the pass is given up (D16). The plan is the own
+      // lane's (planned above: its obstacle stop at the borrow speed); a new pass needs a new
+      // confirmation, counted from this plan on below.
+      borrowing_ = false;
+      blocked_ = false;
+      r.pass_given_up = true;
+    } else if (borrowing_ && corridor != nullptr && stats.own_offsets_only && held_.valid) {
       // No valid candidate during a borrow: the held trajectory stays the plan while it is free
       // and inside the corridor, else the rover stops on it before the first pose that is not.
       bool on_road = false;
@@ -290,9 +306,12 @@ StepResult FrenetPursuit::step(
         } else if (now - blocked_since_s_ >= b.confirm_s - 1e-6) {
           // Blocked at the same station in every plan for long enough: the oncoming lane may
           // be used from this plan on.
+          // With a view check, a move out only into space the sensor sees now, up to the first
+          // contact plus view_beyond_contact_m (D15).
           PlanStats again;
           held_ = planner_.plan(ref_, start, targetSpeed(), ref_.length(), collides, &again,
-              corridor, true, in_band);
+              corridor, true, in_band, in_view,
+              stats.first_contact_s + params_.borrow.view_beyond_contact_m);
           again.collision_checks += stats.collision_checks;
           again.band_checks += stats.band_checks;
           again.own_lane_blocked = true;
@@ -324,6 +343,8 @@ StepResult FrenetPursuit::step(
         blocked_ = false;
         r.borrow_started = true;
       }
+      r.waiting_for_view = r.borrow_confirmed && !r.borrow_started &&
+        r.plan_stats.move_out_view_refusals > 0;
     }
     r.plan_time_us = microsSince(tp);
   }
