@@ -312,17 +312,23 @@ sim), at an RTF of 0.2 at 50 Hz sim.
 | Reaction: a box appears 1.4 or 2.0 m ahead at 2.0 m/s, lane pass off, 3 runs per variant and distance (18 runs) | no hit; the collision monitor acted first in 15 of 18 (first lower `/cmd_vel` 0.07-0.22 s median after the box exists, speed drops 0.15-0.27 s); clearance 0.14-0.19 m, once 0.003 m (V0, 1.44 m: no camera frame for 0.31 s after the box appeared). The camera's frame gaps are the longest stage |
 | Odometry transform at 100 Hz (relay uncapped, Gazebo odometry 100 Hz) | the monitor passes every command, chain 11 / 26-32 / 31-45 ms sim; but at V2's rates and the same RTF the lap got worse: 7.9 / 6.8 against 5.3 / 4.8 cm (one pair) |
 
-Mechanism (measured over 13 laps): the lap's 95 % deviation follows the steering reversals per
-metre of the controller's own output (r = +0.86) and the controller period in sim time
-(r = -0.80). The steering travel per metre is the same in every lap (0.32-0.44 per metre); it is
-cut into more back and forth: 0.22-0.33 reversals per cycle in every variant, already in
-`cmd_vel_nav`, evenly over the five cycles after a re-plan (so not the re-plan). More cycles per
-metre of simulated driving give more dither per metre. Load lowers the RTF and so raises the
-wall-paced controller's cycles per metre; that is the lap under load. Reading, not proven: the
-100 Hz transform removes about 35-40 ms of delay that `latency_s` (0.10 s) was chosen with, so
-the prediction over-compensates. The velocity smoother limits per configured period (Jazzy
-headers: no time step in `applyConstraints`), so in sim time its limits are the configured ones
-divided by the RTF.
+What the laps show, and what they do not (reviewed 2026-12-11): over 16 laps the 95 % deviation
+follows the controller's period in sim time (r = -0.81) and the steering reversals per metre of
+the controller's own output (r = +0.86 over 13 laps). The steering travel per metre is the same
+in every lap (0.32-0.44 per metre), with 0.22-0.33 reversals per cycle in every variant, evenly
+over the five cycles after a re-plan (so not the re-plan). That is a correlation, not a cause:
+reversals per metre rise with the cycles per metre by counting alone; at the same period (about
+50 ms sim) laps differ by more than 1 cm (3.5 and 3.8 cm at 95 % for V1's and V2's laps against
+4.7-5.1 cm for V0); every condition has one to three laps; and the real-time factor moved with
+everything else. The closed-loop model does not show the effect (worst over the periods 0.025 to
+0.1 s: 4.4 / 3.2 cm, Measurements below). Measured for the lap under load: the load lowers the
+RTF, the wall-paced controller then runs more cycles per metre, localisation stays as good, the
+deviation rises. Why more cycles per metre track worse is open. Two readings, neither proven:
+the measured delay of the chain moves with the RTF and with the transform's rate while
+`latency_s` (0.10 s) stays, and the loop holds only in a narrow window of that delay (S4, the
+robustness map); several cycles see the same 25 Hz odometry pose without its age. The velocity
+smoother limits per configured period (Jazzy headers: no time step in `applyConstraints`), so in
+sim time its limits are the configured ones divided by the RTF.
 
 Decisions (lead):
 
@@ -333,10 +339,15 @@ Decisions (lead):
   buys nothing for the same reason.
 - The faster odometry transform is not kept (laps worse with the present `latency_s`); the
   monitor's wait stays.
-- Open, the real fix: make the pure pursuit's steering independent of the cycle rate (stop the
-  per-cycle dither), then measure V0, V2 and the fast transform again. On the rover the loops
-  run on real time, so load there does not raise the cycles per metre; it lengthens cycles and
-  drops camera frames instead.
+- On the rover the loops run on real time, so load there does not raise the cycles per metre
+  (it lengthens cycles and drops camera frames instead); the rover's rates are the best case
+  measured here (V1). The effect is the simulator's, from running slower than real time.
+- Open: a pose prediction from the steering commands in flight (S4 names it) is being tried in
+  the model. It is kept only if it widens the delay window of the robustness map (dead times
+  x1.6, steering lag 0.25 s) without losing elsewhere; an earlier law change did not pass that
+  bar (S12). The simple alternative for the simulator: the lane controller computing at its
+  period on the node clock and holding its command in between, so the simulator's loop is the
+  rover's whatever the RTF.
 
 ## Risks / Trade-offs
 

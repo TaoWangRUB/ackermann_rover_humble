@@ -61,5 +61,7 @@ Worktree `.worktrees/step7`, branch `wip/step7-sim-speed` (uncommitted, for revi
 - [x] 2.12 Control loop timing at 2 m/s (S14): planner time, intervals per stage, laps quiet and
   under load, the rover's and the proposed rates in sim time, reaction to a box that appears 1.4
   and 2.0 m ahead (18 runs, no hit). Rates unchanged (lead).
-- [ ] 2.13 Pure pursuit's steering independent of the cycle rate (S14: the lap's deviation follows
-  the steering reversals per metre); then V0, V2 and the 100 Hz odometry transform again.
+- [ ] 2.13 Why more controller cycles per metre track worse in the simulator (S14: cause open).
+  In the model: reproduce it; a pose prediction from the commands in flight against today's over
+  the robustness map (kept only if it widens the delay window); the lane controller at its
+  period on the node clock as the simple alternative. Then the simulator laps again.
