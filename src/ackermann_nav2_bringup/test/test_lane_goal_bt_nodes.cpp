@@ -288,7 +288,7 @@ protected:
   {
     if (follow_fail_left_ > 0) {
       --follow_fail_left_;
-      n.setOutput("error_code_id", static_cast<uint16_t>(105));   // failed to make progress
+      n.setOutput("error_code_id", follow_fail_code_);   // 105: failed to make progress
       return NodeStatus::FAILURE;
     }
     return NodeStatus::RUNNING;
@@ -323,6 +323,7 @@ protected:
 
   Calls selector_, route_, follow_, clear_, wait_, backup_;
   int follow_fail_left_{0};
+  uint16_t follow_fail_code_{105};
   NodeStatus wait_result_{NodeStatus::RUNNING};
   nav_msgs::msg::Path followed_;
   std::vector<geometry_msgs::msg::PoseStamped> routed_goals_;
@@ -703,6 +704,25 @@ TEST_P(LaneTree, RetryRoutesTheSameCoursePose)
   EXPECT_EQ(wait_.starts, 1);
   EXPECT_EQ(clear_.starts, 0);
   EXPECT_EQ(tree_->tickExactlyOnce(), NodeStatus::RUNNING);   // driving again
+}
+
+TEST_P(LaneTree, WaitLimitEndsTheGoalWithoutRecovery)
+{
+  // FollowLane's wait limit (design D19 of add-lane-borrow-pass): FollowPath fails with 107
+  // (controller timed out, "the lane has been blocked for ... s"). WouldAControllerRecoveryHelp
+  // does not take 107, so the lane tree runs no recovery and does not retry: the goal fails at
+  // once with 107, the rover standing where FollowLane left it.
+  follow_fail_left_ = 1;
+  follow_fail_code_ = 107;
+  wait_result_ = NodeStatus::SUCCESS;
+  createLaneTree(GetParam());
+  publish(kConfirmed);
+  std::this_thread::sleep_for(300ms);
+  ASSERT_EQ(tickUntil(NodeStatus::FAILURE), NodeStatus::FAILURE);
+  EXPECT_EQ(follow_.starts, 1);
+  EXPECT_EQ(route_.starts, 1);
+  EXPECT_EQ(recoveries(), 0);
+  EXPECT_EQ(resultCode(), 107);
 }
 
 INSTANTIATE_TEST_SUITE_P(

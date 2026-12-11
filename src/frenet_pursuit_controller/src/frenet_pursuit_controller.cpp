@@ -1,4 +1,5 @@
 #include "frenet_pursuit_controller/frenet_pursuit_controller.hpp"
+#include "frenet_pursuit_controller/lane_wait_progress_checker.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -23,11 +24,13 @@
 #define FPC_THROW_INVALID_PATH(msg) throw nav2_core::InvalidPath(msg)
 #define FPC_THROW_TF_ERROR(msg) throw nav2_core::ControllerTFError(msg)
 #define FPC_THROW_NO_VALID_CONTROL(msg) throw nav2_core::NoValidControl(msg)
+#define FPC_THROW_TIMED_OUT(msg) throw nav2_core::ControllerTimedOut(msg)
 #else
 #include "nav2_core/exceptions.hpp"
 #define FPC_THROW_INVALID_PATH(msg) throw nav2_core::PlannerException(msg)
 #define FPC_THROW_TF_ERROR(msg) throw nav2_core::PlannerException(msg)
 #define FPC_THROW_NO_VALID_CONTROL(msg) throw nav2_core::PlannerException(msg)
+#define FPC_THROW_TIMED_OUT(msg) throw nav2_core::PlannerException(msg)
 #endif
 
 namespace frenet_pursuit_controller
@@ -214,6 +217,15 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
     throw std::runtime_error("FrenetPursuitController: " + p + "borrow_wait_gap_m must not be "
             "negative");
   }
+  // The wait holds (D19): a wait counts as progress for Nav2 for up to borrow_wait_limit_s (0:
+  // never, and FollowLane does not end it), and what is known about a blockage outlives the path
+  // for borrow_block_memory_s.
+  lb.wait_limit_s = declareAndGet(node, p + "borrow_wait_limit_s", lb.wait_limit_s);
+  lb.block_memory_s = declareAndGet(node, p + "borrow_block_memory_s", lb.block_memory_s);
+  if (!(lb.wait_limit_s >= 0.0) || !(lb.block_memory_s >= 0.0)) {
+    throw std::runtime_error("FrenetPursuitController: " + p + "borrow_wait_limit_s and "
+            "borrow_block_memory_s must not be negative");
+  }
   const std::string zones = declareAndGet(node, p + "no_borrow_zones", std::string(""));
   zones_frame_ = declareAndGet(node, p + "no_borrow_zones_frame", std::string(""));
   const std::string zones_error = parsePolygons(zones, &lb.no_borrow_zones);
@@ -249,6 +261,7 @@ void FrenetPursuitController::configure(
   }
   node_ = parent;
   plugin_name_ = name;
+  board_key_ = laneWaitBoardKey(*node);
   tf_ = tf;
   costmap_ros_ = costmap_ros;
   logger_ = node->get_logger();
@@ -316,10 +329,18 @@ void FrenetPursuitController::configure(
           "before it)", view_scan_topic_.c_str(), view_max_range_m_, view_memory_s_,
           lb.view_beyond_contact_m, lb.view_stop_margin_m);
       }
-      char wait[200];
+      char wait[320];
       if (lb.wait_gap_m > 0.0) {
+        char limit[96];
+        if (lb.wait_limit_s > 0.0) {
+          std::snprintf(limit, sizeof(limit), "for at most %.0f s (counted as progress)",
+            lb.wait_limit_s);
+        } else {
+          std::snprintf(limit, sizeof(limit), "until Nav2's progress check ends it");
+        }
         std::snprintf(wait, sizeof(wait), "with the lane blocked and no pass possible now, waiting "
-          "%.2f m before the obstacle (where a pass can still start)", lb.wait_gap_m);
+          "%.2f m before the obstacle (where a pass can still start) %s, a known blockage kept "
+          "over new paths for %.0f s", lb.wait_gap_m, limit, lb.block_memory_s);
       } else {
         std::snprintf(wait, sizeof(wait), "with the lane blocked and no pass possible now, stopping "
           "before the obstacle (borrow_wait_gap_m 0)");
@@ -469,6 +490,7 @@ void FrenetPursuitController::placeFootprint(double x, double y, double yaw)
 
 void FrenetPursuitController::cleanup()
 {
+  clearLaneWaitReport(board_key_);
   trajectory_pub_.reset();
   lookahead_pub_.reset();
   scan_sub_.reset();
@@ -478,6 +500,8 @@ void FrenetPursuitController::cleanup()
   }
   std::lock_guard<std::mutex> lock(mutex_);
   core_.reset();
+  core_.forgetKnownBlock();
+  known_frame_.clear();
 }
 
 void FrenetPursuitController::activate()
@@ -488,13 +512,18 @@ void FrenetPursuitController::activate()
 
 void FrenetPursuitController::deactivate()
 {
+  clearLaneWaitReport(board_key_);
   trajectory_pub_->on_deactivate();
   lookahead_pub_->on_deactivate();
 }
 
 void FrenetPursuitController::reset()
 {
+  // The controller server resets its controllers after every goal (succeeded or failed). The
+  // known blockage (D19) stays: its place is in the path frame, and the next path over it takes it
+  // over (setPlan drops it when the frame changes).
   std::lock_guard<std::mutex> lock(mutex_);
+  clearLaneWaitReport(board_key_);
   core_.reset();
   path_frame_.clear();
 }
@@ -509,6 +538,11 @@ void FrenetPursuitController::setPlan(const nav_msgs::msg::Path & path)
     costmap_ros_->getGlobalFrameID() : path.header.frame_id;
   if (frame != path_frame_) {
     core_.reset();
+  }
+  if (frame != known_frame_) {
+    // The known blockage's place is in the frame of the paths it was found on.
+    core_.forgetKnownBlock();
+    known_frame_ = frame;
   }
   std::vector<Point2> points;
   points.reserve(path.poses.size());
@@ -657,6 +691,9 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
   const StepResult r = core_.step(p, velocity.linear.x, velocity.angular.z, collides_fn, t_call,
       in_band_fn, in_view_fn);
   costmap_lock.reset();
+  // D19 (B): a wait at the wait point or at the lane edge counts as progress for Nav2's progress
+  // check (LaneWaitProgressChecker reads this report) up to borrow_wait_limit_s.
+  reportLaneWait(board_key_, LaneWaitReport{t_call, r.wait_counts_as_progress, r.waiting_s});
 
   switch (r.status) {
     case StepStatus::kOk:
@@ -692,6 +729,9 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
       char view[160] = "";
       if (r.wait_point) {
         std::snprintf(view, sizeof(view), ", no pass possible now: wait point %.2f m", r.s_wait);
+      } else if (r.approach_capped) {
+        std::snprintf(view, sizeof(view), ", block not confirmed yet: approach capped at the wait "
+          "point %.2f m", r.s_wait);
       } else if (r.view_pending) {
         std::snprintf(view, sizeof(view), ", oncoming lane not seen yet: stop at the lane edge "
           "%.2f m", r.s_commit);
@@ -746,6 +786,45 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
       "the path (%.2f m ahead), stopping in the own lane", plugin_name_.c_str(),
       r.pass_blocked_on_road ? "by the lane corridor's edge" : "by an obstacle",
       r.pass_blocked_s, r.pass_blocked_s - r.s);
+  }
+  if (r.known_block_applied) {
+    RCLCPP_INFO(logger_, "%s: a new path over the blockage known from before (last found %.1f s "
+      "ago, at %.2f m along this path, blocked there for %.1f s%s): it is not driven past",
+      plugin_name_.c_str(), r.known_block_age_s, r.known_block_s, r.blocked_total_s,
+      r.wait_point ? ", waiting before it" : "");
+  } else if (r.known_block_dropped) {
+    RCLCPP_INFO(logger_, "%s: the blockage known from before is dropped (last found %.1f s ago; "
+      "not on this path, or older than %.0f s): the plans find it again", plugin_name_.c_str(),
+      r.known_block_age_s, params_.borrow.block_memory_s);
+  }
+  if (r.wait_counts_as_progress && r.waiting_s >= next_wait_note_s_) {
+    RCLCPP_INFO(logger_, "%s: lane blocked, %s for %.0f s (counted as progress for at most %.0f s)",
+      plugin_name_.c_str(), core_.trajectory().view_stop ? "waiting at the lane edge" :
+      "waiting before the obstacle", r.waiting_s, params_.borrow.wait_limit_s);
+    next_wait_note_s_ = r.waiting_s + 30.0;
+  } else if (!r.waiting_held) {
+    next_wait_note_s_ = 10.0;
+  }
+  if (r.wait_limit_reached) {
+    const Trajectory & held = core_.trajectory();
+    char why[512];
+    if (held.view_stop) {
+      std::snprintf(why, sizeof(why), "FollowLane: the lane is blocked and the rover has waited "
+        "%.0f s at the lane edge (borrow_wait_limit_s %.0f s) for the oncoming lane beside the "
+        "obstacle to be seen; the goal ends here, the rover stands at %.2f m along the path",
+        r.waiting_s, params_.borrow.wait_limit_s, r.s);
+    } else {
+      std::snprintf(why, sizeof(why), "FollowLane: the lane has been blocked for %.0f s: the rover "
+        "has waited %.0f s (borrow_wait_limit_s %.0f s) before the obstacle, %.2f m between its "
+        "footprint and it, with no pass through the oncoming lane possible and its own lane not "
+        "free; the goal ends here, the rover stands at %.2f m along the path",
+        std::isnan(r.blocked_total_s) ? r.waiting_s : r.blocked_total_s, r.waiting_s,
+        params_.borrow.wait_limit_s,
+        std::max(0.0, (std::isnan(r.wait_contact_s) ? held.s_collision : r.wait_contact_s) - r.s),
+        r.s);
+    }
+    // The controller server logs the message (ERROR) and ends the goal with it.
+    FPC_THROW_TIMED_OUT(why);
   }
   if (r.back_in_lane) {
     RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000, "%s: back in the own lane at %.2f m along the "

@@ -167,6 +167,24 @@ controller_server:
                                     # costmap footprint first touches the blockage. The room a
                                     # pass needs from standstill (closed loop) plus a margin (the
                                     # change's design, D18); 0: off (the stop of version 1)
+      borrow_wait_limit_s: 120.0    # while the rover stands held at the wait point (above) or at
+                                    # the lane edge for the view (D17), the wait counts as
+                                    # progress for Nav2 (the lane trees' progress checker,
+                                    # frenet_pursuit_controller::LaneWaitProgressChecker) for at
+                                    # most this long (node clock); beyond it the goal ends with
+                                    # "the lane has been blocked for ... s" (FOLLOW_PATH error
+                                    # 107, not retried by the lane trees), the rover standing.
+                                    # 0: a wait is no progress (Nav2's 10 s rule ends it), and
+                                    # FollowLane ends nothing (design D19). Longer than
+                                    # borrow_view_memory_s: after a wait of more than that the
+                                    # space beside the obstacle counts as unseen again, and the
+                                    # pass may then stop at the lane edge (design Findings 21)
+      borrow_block_memory_s: 30.0   # what is known about a blockage (its place, since when, the
+                                    # wait) outlives the path and the controller server's reset
+                                    # after a goal: a new path over that place takes it over if
+                                    # it was last found at most this long ago, so the rover does
+                                    # not drive past the wait point while the block is confirmed
+                                    # again (design D19); a path in another frame drops it
       no_borrow_zones: ""           # polygons [[[x, y], [x, y], ...], ...] where the oncoming lane
                                     # is never used (junctions; the launch file computes them
                                     # from the lane map)

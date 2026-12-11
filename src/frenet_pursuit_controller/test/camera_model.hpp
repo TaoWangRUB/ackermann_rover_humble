@@ -69,6 +69,14 @@ struct CameraParams
   /// With the circle variant: a cell counts as under the circle only if its centre lies inside it
   /// (else every cell the circle overlaps).
   bool cells_centre_in{false};
+  /// D19: the costmap update also clears, as Nav2's obstacle layer does (clearing: True,
+  /// raytrace_max_range 3.0 m): the cells along every ray of the newest scan from the sensor up to
+  /// its hit (the hit's cell stays) or up to raytrace_max_range_m; a ray that hits nothing clears up
+  /// to that range when inf_clears (the hall's walls are within it, so the simulator's scan has a
+  /// return there), NaN rays clear nothing. Off: marks stay once made (the model's default).
+  bool clear_by_rays{false};
+  double raytrace_max_range_m{3.0};
+  bool inf_clears{true};
 
   static double nearDefault()
   {
@@ -234,9 +242,42 @@ public:
     have_scan_ = true;
   }
 
-  /// The costmap's update: marks the newest scan's hits.
+  /// The costmap's update: clears along the newest scan's rays (with clear_by_rays), then marks its
+  /// hits.
   void updateCostmap()
   {
+    if (p_.clear_by_rays && have_scan_) {
+      const double res = p_.resolution_m;
+      for (std::size_t i = 0; i < rays_.ranges.size(); ++i) {
+        const double r = rays_.ranges[i];
+        if (std::isnan(r)) {
+          continue;
+        }
+        if (std::isinf(r) && !p_.inf_clears) {
+          continue;
+        }
+        const double len = std::isfinite(r) ? std::min(r, p_.raytrace_max_range_m) :
+          p_.raytrace_max_range_m;
+        const double a = sensor_.yaw + rays_.angle_min + i * rays_.angle_increment;
+        const double dx = std::cos(a);
+        const double dy = std::sin(a);
+        // The hit's cell (not cleared).
+        const double hx = sensor_.x + (r + 1e-6) * dx;
+        const double hy = sensor_.y + (r + 1e-6) * dy;
+        const long hi = std::isfinite(r) ? static_cast<long>(std::floor(hx / res)) : 1L << 40;
+        const long hj = std::isfinite(r) ? static_cast<long>(std::floor(hy / res)) : 1L << 40;
+        for (double t = 0.0; t < len; t += 0.01) {
+          const double x = sensor_.x + t * dx;
+          const double y = sensor_.y + t * dy;
+          if (static_cast<long>(std::floor(x / res)) == hi &&
+            static_cast<long>(std::floor(y / res)) == hj)
+          {
+            break;
+          }
+          costmap_.clearPoint(x, y);
+        }
+      }
+    }
     for (const auto & h : hits_) {
       costmap_.markPoint(h.x, h.y);
     }

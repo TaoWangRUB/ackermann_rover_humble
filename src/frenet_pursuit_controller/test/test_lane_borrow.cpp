@@ -118,6 +118,8 @@ struct TimedBox
   double t_off{0.0};
 };
 
+struct Pass;
+
 struct World
 {
   std::vector<obstacles::Rect> boxes;
@@ -162,9 +164,44 @@ struct World
   /// remove_after_wait_s (> 0) (with the camera their cells leave its costmap at once).
   std::vector<obstacles::Rect> remove_on_wait;
   double remove_after_wait_s{-1.0};
+  /// D19: or once this long (> 0) has passed since the first stop at the wait point (whatever the
+  /// rover did meanwhile).
+  double remove_after_first_stop_s{-1.0};
+  /// With the camera: a box taken away leaves the costmap at once (the model's default); false:
+  /// only the camera's rays clear its cells (CameraParams::clear_by_rays).
+  bool forget_instantly{true};
+  /// Diagnostics: called with every cycle's result after the bookkeeping.
+  std::function<void(double t, const StepResult & r, const camera::CameraModel * cam,
+    const Pass & so_far)> on_result_extra;
   /// A box that moves (B7): boxes[moving_index] is moving(t) at plant time t.
   std::function<obstacles::Rect(double t)> moving;
   int moving_index{-1};
+  /// D19: the controller server and the lane tree around the controller. nav2_progress: Nav2's
+  /// progress check before every cycle (SimpleProgressChecker: the true pose moved
+  /// progress_radius_m within progress_allowance_s); with wait_counts_as_progress the lane trees'
+  /// LaneWaitProgressChecker (the controller's report of the previous cycle, a wait within its
+  /// limit, counts as progress). A failed check ends the FollowPath goal: the controller is reset
+  /// as the server resets it, the lane tree's recovery waits recovery_pause_s (nothing commanded)
+  /// and sends the route again from where the rover stands (a new path: the route's points from
+  /// restart_behind_m behind the rover on), at most max_retries times. The controller's wait limit
+  /// (rule B) ends the goal at once, not retried (FOLLOW_PATH 107).
+  bool nav2_progress{false};
+  double progress_radius_m{0.5};
+  double progress_allowance_s{10.0};
+  bool wait_counts_as_progress{true};
+  double recovery_pause_s{5.0};
+  int max_retries{6};
+  double restart_behind_m{0.25};
+  /// D19: a new path (the same route from where the rover stands) once it has stood at the wait
+  /// point for restart_after_wait_s (> 0): without a reset (an operator who sends the goal again)
+  /// or, with restart_with_reset, after the server's reset and restart_pause_s of nothing (as
+  /// after any failure). restart_path: the new path from the route's path and the rover's true
+  /// pose (empty: the route's points from restart_behind_m behind the rover).
+  double restart_after_wait_s{-1.0};
+  bool restart_with_reset{false};
+  double restart_pause_s{0.0};
+  std::function<std::vector<Point2>(const std::vector<Point2> & path, const Pose2 & truth)>
+  restart_path;
 };
 
 struct Pass
@@ -283,6 +320,23 @@ struct Pass
   // B7: the smallest distance along the lane from base_link to the moving box's rear (its
   // centre less half its length), and the true station where the rover first stood still.
   double min_follow_gap{1e9};
+  // D19: the times Nav2's progress check failed, the new paths given, whether the goal ended (the
+  // retries ran out, or the wait limit) and when the wait limit ended it; known blocks taken over
+  // and dropped at a new path; cycles whose approach was capped at the wait point (not confirmed
+  // yet); the largest true station from the first stand at the wait point until the first borrow
+  // start (or the end), and the largest wait time and whether a wait within the limit was ever not
+  // counted as progress.
+  std::vector<double> progress_failures;
+  int new_paths{0};
+  bool goal_ended{false};
+  double t_wait_limit{kNaN};
+  int known_applied{0};
+  int known_dropped{0};
+  int capped_cycles{0};
+  double max_s_before_pass{-1e9};
+  double max_waiting_s{0.0};
+  int wait_not_counted{0};
+  double t_first_cap{kNaN};
 };
 
 Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1e9)
@@ -360,6 +414,101 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         if (cycles++ % 2 == 0) {
           cam->updateCostmap();
         }
+      };
+  }
+  // D19: the controller server and the lane tree around the controller (World::nav2_progress,
+  // restart_after_wait_s).
+  const std::vector<Point2> route_path = sc.path.empty() ? hall::routePath(sc.route) : sc.path;
+  const auto pathFrom = [&route_path, &world](const Pose2 & p) {
+      std::size_t best = 0;
+      double bd = 1e18;
+      for (std::size_t i = 0; i < route_path.size(); ++i) {
+        const double d = std::hypot(route_path[i].x - p.x, route_path[i].y - p.y);
+        if (d < bd) {
+          bd = d;
+          best = i;
+        }
+      }
+      double back = 0.0;
+      while (best > 0 && back < world.restart_behind_m) {
+        back += std::hypot(route_path[best].x - route_path[best - 1].x,
+            route_path[best].y - route_path[best - 1].y);
+        --best;
+      }
+      return std::vector<Point2>(route_path.begin() + static_cast<long>(best), route_path.end());
+    };
+  bool last_counts = false;
+  bool last_limit = false;
+  bool base_set = false;
+  Pose2 base_pose{0.0, 0.0, 0.0};
+  double base_t = 0.0;
+  double pause_until = -1.0;
+  bool ended = false;
+  int retries = 0;
+  bool restarted = false;
+  const bool around = world.nav2_progress || world.restart_after_wait_s > 0.0;
+  if (around) {
+    sc.intervene = [&](double t, const Pose2 & truth, FrenetPursuit & ctrl) {
+        if (ended) {
+          return true;
+        }
+        if (pause_until >= 0.0) {
+          if (t < pause_until - 1e-9) {
+            return true;
+          }
+          pause_until = -1.0;
+          // The route again from where the rover stands: a new goal for the controller server.
+          ctrl.setPath(restarted && world.restart_path ? world.restart_path(route_path, truth) :
+            pathFrom(truth));
+          ++out.new_paths;
+          base_set = false;
+          last_counts = false;
+          last_limit = false;
+        }
+        if (world.restart_after_wait_s > 0.0 && !restarted &&
+          out.stood_at_wait_s >= world.restart_after_wait_s)
+        {
+          restarted = true;
+          if (world.restart_with_reset) {
+            ctrl.reset();
+            pause_until = t + world.restart_pause_s;
+            return true;
+          }
+          ctrl.setPath(world.restart_path ? world.restart_path(route_path, truth) :
+            pathFrom(truth));
+          ++out.new_paths;
+          base_set = false;
+        }
+        if (last_limit) {
+          // The controller's wait limit: the goal ends (FOLLOW_PATH 107, not retried).
+          ended = true;
+          out.goal_ended = true;
+          out.t_wait_limit = t;
+          ctrl.reset();
+          return true;
+        }
+        if (world.nav2_progress) {
+          if (!base_set ||
+            std::hypot(truth.x - base_pose.x, truth.y - base_pose.y) > world.progress_radius_m ||
+            (world.wait_counts_as_progress && last_counts))
+          {
+            base_pose = truth;
+            base_t = t;
+            base_set = true;
+          } else if (t - base_t > world.progress_allowance_s) {
+            // "Failed to make progress": the server resets the controller; the lane tree retries.
+            out.progress_failures.push_back(t);
+            ctrl.reset();
+            if (++retries > world.max_retries) {
+              ended = true;
+              out.goal_ended = true;
+              return true;
+            }
+            pause_until = t + world.recovery_pause_s;
+            return true;
+          }
+        }
+        return false;
       };
   }
   bool borrow_seen = false;
@@ -483,7 +632,20 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
   sc.on_result = [&out, &world, &jump_index, &rebuild, &in_pass, &borrowing_now, &borrow_seen,
       &borrow_start_t, &appeared, &present, &last_true, &last_d, &last_dyaw, &view_missing_now, &prev_cycle_t,
       &in_confirmed_pass, &late_switched, cam, &ctrl_seen, &prev_held, &diagnose, &waiting_now,
-      &removed, &last_s_true](double t, const StepResult & r) {
+      &removed, &last_s_true, &last_counts, &last_limit](double t, const StepResult & r) {
+      // D19.
+      last_counts = r.wait_counts_as_progress;
+      last_limit = r.wait_limit_reached;
+      out.known_applied += r.known_block_applied ? 1 : 0;
+      out.known_dropped += r.known_block_dropped ? 1 : 0;
+      out.capped_cycles += r.approach_capped ? 1 : 0;
+      if (r.approach_capped && std::isnan(out.t_first_cap)) {
+        out.t_first_cap = t;
+      }
+      out.max_waiting_s = std::max(out.max_waiting_s, r.waiting_s);
+      if (r.waiting_held && !r.wait_counts_as_progress && !r.wait_limit_reached) {
+        ++out.wait_not_counted;
+      }
       if (r.pass_given_up && world.diagnose_give_up && ctrl_seen != nullptr && prev_held.valid) {
         diagnose(t, r);
       }
@@ -519,8 +681,10 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         out.wait_creep_m = std::max(out.wait_creep_m,
             std::hypot(last_true.x - out.wait_pose.x, last_true.y - out.wait_pose.y));
       }
-      if (world.remove_after_wait_s > 0.0 && !removed &&
-        out.stood_at_wait_s >= world.remove_after_wait_s)
+      if (!removed && ((world.remove_after_wait_s > 0.0 &&
+        out.stood_at_wait_s >= world.remove_after_wait_s) ||
+        (world.remove_after_first_stop_s > 0.0 && !std::isnan(out.t_first_wait_stop) &&
+        t - out.t_first_wait_stop >= world.remove_after_first_stop_s)))
       {
         for (const auto & b : world.remove_on_wait) {
           for (auto it = present.begin(); it != present.end(); ++it) {
@@ -529,7 +693,7 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
               break;
             }
           }
-          if (cam) {
+          if (cam && world.forget_instantly) {
             cam->forget(b);
           }
         }
@@ -659,6 +823,9 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
       out.max_cmd_v = std::max(out.max_cmd_v, r.v);
       out.borrow_starts += r.borrow_started ? 1 : 0;
       out.backs += r.back_in_lane ? 1 : 0;
+      if (world.on_result_extra) {
+        world.on_result_extra(t, r, cam.get(), out);
+      }
     };
   sc.on_sample = [&](double ts, const Pose2 & p, const FrenetPursuit & ctrl) {
       ctrl_seen = &ctrl;
@@ -782,6 +949,9 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         appeared = true;
       }
       out.end_s = tc.s;
+      if (!std::isnan(out.wait_s_true) && out.borrow_starts == 0) {
+        out.max_s_before_pass = std::max(out.max_s_before_pass, tc.s);
+      }
       if (world.inspect) {
         world.inspect(ts, p, ctrl, cam.get());
       }
@@ -4612,6 +4782,660 @@ TEST(LaneBorrowWait, DISABLED_WaitGapSweep)
   waitGapSweep("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);});
 }
 
+// ------------------------------------------------------------------------------------------------
+// D19: the wait holds. (A) The rover never drives past a wait point without a confirmed pass or a
+// free lane: the approach is capped at the wait point while the block is not confirmed, and what
+// is known about the block outlives the path. (B) Waiting counts as progress for Nav2, up to a
+// limit (borrow.wait_limit_s), then the goal ends with the reason, the rover standing.
+
+namespace
+{
+
+/// Lane borrowing without D19 (the cap off, nothing taken over by a new path, no wait limit): the
+/// controller of D18 alone, for the comparisons.
+SimConfig withoutHold(SimConfig c)
+{
+  c.controller.borrow.cap_unconfirmed_approach = false;
+  c.controller.borrow.block_memory_s = -1.0;   // a known block is never taken over
+  c.controller.borrow.wait_limit_s = 0.0;
+  return c;
+}
+
+enum class HoldMode
+{
+  kProgressCheck,   ///< Nav2's progress check around the controller (bct1's chain); the oncoming
+                    ///< box goes 20 s after the first stop at the wait point
+  kRestart,         ///< the route sent again 3 s into the wait, after the server's reset and the
+                    ///< recovery's 5 s; the oncoming box goes 12 s after the first stop
+  kRestartNoReset,  ///< the route sent again 3 s into the wait without a reset (a goal sent
+                    ///< again); the oncoming box goes 12 s after the first stop
+  kLimit,           ///< nothing goes; Nav2's progress check; the wait limit 20 s
+};
+
+const char * holdModeName(HoldMode m)
+{
+  switch (m) {
+    case HoldMode::kProgressCheck: return "progress check, oncoming box goes after 20 s";
+    case HoldMode::kRestart: return "path again after reset + 5 s, oncoming box goes after 12 s";
+    case HoldMode::kRestartNoReset: return "path again without reset, oncoming box goes after 12 s";
+    case HoldMode::kLimit: return "nothing goes, progress check, wait limit 20 s";
+  }
+  return "?";
+}
+
+constexpr double kTestWaitLimit = 20.0;
+
+void printHoldRun(const std::string & label, const Pass & p)
+{
+  std::string fails;
+  for (const double t : p.progress_failures) {
+    fails += " " + num(t - p.t_first_wait_stop, "%+.1f");
+  }
+  std::printf("%-70s %s | first wait stop %s s | progress failures %zu (s after the first stop:%s) "
+    "| new paths %d, known block taken over %d, dropped %d | capped cycles %d | past the wait "
+    "point %s m | removed %s s after, borrow start %s s after, %s m from the wait point | borrows "
+    "%d/%d | goal ended %s, wait limit at %s s after the first stop | waited up to %.1f s, not "
+    "counted %d | creep %.4f m, corners %+.3f .. %+.3f m | body %s, footprint %s (%d hits)\n",
+    label.c_str(), p.r.finished ? "goal" : "STOP", num(p.t_first_wait_stop, "%.1f").c_str(),
+    p.progress_failures.size(), fails.c_str(), p.new_paths, p.known_applied, p.known_dropped,
+    p.capped_cycles,
+    num(std::isnan(p.wait_s_true) ? kNaN : p.max_s_before_pass - p.wait_s_true, "%+.3f").c_str(),
+    num(p.t_removed - p.t_first_wait_stop, "%.1f").c_str(),
+    num(p.t_borrow_start - p.t_first_wait_stop, "%.1f").c_str(),
+    num(p.s_true_borrow_start - p.wait_s_true, "%+.3f").c_str(), p.borrow_starts, p.backs,
+    p.goal_ended ? "yes" : "no", num(p.t_wait_limit - p.t_first_wait_stop, "%.1f").c_str(),
+    p.max_waiting_s, p.wait_not_counted, p.wait_creep_m, p.min_corner, p.max_corner,
+    clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_fp_clearance).c_str(),
+    p.fp_hits);
+}
+
+struct HoldTally
+{
+  int runs{0};
+  int ok{0};
+  int failures{0};      ///< runs with a progress failure
+  int passed{0};
+  double past_max{-1e9};
+  double start_off_max{0.0};
+};
+
+/// Both lanes blocked (waitCases: straight, forward and backward half circle), every period and
+/// seed, in one of the modes; rules: D19 on (the settings' own) or off (withoutHold, Nav2's own
+/// progress check: the baseline). Checks the gates with D19 on; returns the tallies per case.
+std::vector<HoldTally> holdRuns(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  const std::vector<unsigned> & seeds, HoldMode mode, bool rules = true)
+{
+  std::vector<HoldTally> out;
+  for (const auto & c : waitCases()) {
+    HoldTally tally;
+    for (const double period : kPeriods) {
+      for (const unsigned seed : seeds) {
+        SimConfig cfg = withBorrow(config(seed, period), c.zones);
+        if (!rules) {
+          cfg = withoutHold(cfg);
+        }
+        if (mode == HoldMode::kLimit && rules) {
+          cfg.controller.borrow.wait_limit_s = kTestWaitLimit;
+        }
+        World w;
+        w.boxes = {c.own, c.oncoming};
+        w.wait_counts_as_progress = rules;
+        if (mode != HoldMode::kLimit) {
+          w.remove_on_wait = {c.oncoming};
+          w.remove_after_first_stop_s = mode == HoldMode::kProgressCheck ? 20.0 : 12.0;
+        }
+        w.nav2_progress = mode == HoldMode::kProgressCheck || mode == HoldMode::kLimit;
+        if (mode == HoldMode::kRestart || mode == HoldMode::kRestartNoReset) {
+          w.restart_after_wait_s = 3.0;
+          w.restart_with_reset = mode == HoldMode::kRestart;
+          w.restart_pause_s = 5.0;
+        }
+        Scenario sc = c.sc;
+        sc.t_max = c.s_near / 0.30 + 60.0;
+        const Pass p = drive(sc, cfg, w, c.s_far);
+        const std::string pl = periodLabel(period, seed);
+        printHoldRun("[" + tag + (rules ? " D19" : " before D19") + ", " + holdModeName(mode) +
+          "] " + c.name + " " + pl, p);
+        ++tally.runs;
+        const bool passed = p.r.finished && p.borrow_starts >= 1 && p.borrow_starts == p.backs &&
+          !touches(p) && !offRoad(p);
+        const double past = std::isnan(p.wait_s_true) ? kNaN : p.max_s_before_pass - p.wait_s_true;
+        tally.passed += passed ? 1 : 0;
+        tally.failures += p.progress_failures.empty() ? 0 : 1;
+        if (!std::isnan(past)) {
+          tally.past_max = std::max(tally.past_max, past);
+        }
+        if (!std::isnan(p.s_true_borrow_start) && !std::isnan(p.wait_s_true)) {
+          tally.start_off_max = std::max(tally.start_off_max,
+              std::fabs(p.s_true_borrow_start - p.wait_s_true));
+        }
+        bool ok = false;
+        const bool at_wait_point = !std::isnan(past) && past < 0.02;
+        if (!rules) {
+          ok = true;   // the baseline: printed, not judged
+        } else if (mode == HoldMode::kLimit) {
+          const double ended_after = p.t_wait_limit - p.t_first_wait_stop;
+          ok = p.progress_failures.empty() && p.goal_ended && !p.r.finished &&
+            p.borrow_starts == 0 && ended_after >= kTestWaitLimit - 1e-6 &&
+            ended_after <= kTestWaitLimit + 0.5 && p.wait_creep_m < 0.005 &&
+            p.wait_not_counted == 0 && p.max_corner <= kCentreLineFace && !touches(p);
+        } else {
+          ok = passed && at_wait_point && p.progress_failures.empty() &&
+            p.t_borrow_start > p.t_removed &&
+            std::fabs(p.s_true_borrow_start - p.wait_s_true) < 0.02 &&
+            p.max_corner_waiting <= kCentreLineFace && p.wait_not_counted == 0;
+          if (mode == HoldMode::kRestart || mode == HoldMode::kRestartNoReset) {
+            ok = ok && p.new_paths == 1 && p.known_applied == 1 && p.known_dropped == 0;
+          }
+        }
+        tally.ok += ok ? 1 : 0;
+        SCOPED_TRACE(tag + " " + c.name + " " + pl);
+        if (rules) {
+          EXPECT_TRUE(ok);
+        }
+        EXPECT_FALSE(touches(p));
+        EXPECT_FALSE(offRoad(p));
+        expectSafeCommands(p);
+      }
+    }
+    std::printf("[%s %s, %s] %s: %d of %d as required, %d passed, %d with a progress failure | "
+      "past the wait point up to %+.3f m | pass started up to %.3f m from the wait point\n",
+      tag.c_str(), rules ? "D19" : "before D19", holdModeName(mode), c.name.c_str(), tally.ok,
+      tally.runs, tally.passed, tally.failures, tally.past_max, tally.start_off_max);
+    out.push_back(tally);
+  }
+  return out;
+}
+
+/// A controller that has waited 3 s before both boxes on the straight (the rover standing at x 3.0,
+/// 0.76 m before the wait point), for the direct tests of what a new path takes over.
+struct WaitingController
+{
+  std::unique_ptr<FrenetPursuit> ctrl;
+  obstacles::Grid grid{-6.0, -6.0, 18.0, 6.0};
+  CollisionFn collides;
+  CollisionFn in_band;
+  double t{0.0};
+  StepResult last;
+};
+
+std::vector<Point2> straightPoints(double x0, double x1, double y = 0.0)
+{
+  std::vector<Point2> p;
+  const int n = static_cast<int>(std::round(std::fabs(x1 - x0) / 0.05));
+  for (int i = 0; i <= n; ++i) {
+    p.push_back({x0 + (x1 - x0) * i / n, y});
+  }
+  return p;
+}
+
+void makeWaiting(WaitingController & w, double x_rover = 3.0)
+{
+  const SimConfig cfg = withBorrow(measuredPlant(1, 0.1), {});
+  w.ctrl = std::make_unique<FrenetPursuit>(cfg.controller);
+  w.grid.add(obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2));
+  w.grid.add(obstacles::box(5.0, 0.4, 0.0, 0.2, 0.2));
+  const obstacles::Grid * g = &w.grid;
+  w.collides = [g](double x, double y, double yaw) {return g->footprintHits(x, y, yaw);};
+  const obstacles::Footprint band = obstacles::footprint(cfg.controller.borrow.pass_clearance_m);
+  w.in_band = [g, band](double x, double y, double yaw) {return g->footprintHits(x, y, yaw, band);};
+  ASSERT_TRUE(w.ctrl->setPath(straightPoints(0.0, 10.0)).empty());
+  for (int i = 0; i < 30; ++i) {
+    w.last = w.ctrl->step({x_rover, 0.0, 0.0}, 0.0, 0.0, w.collides, w.t, w.in_band);
+    w.t += 0.1;
+  }
+}
+
+}  // namespace
+
+// The central case (bct1's chain), at the rover's settings: both lanes blocked, Nav2's progress
+// check around the controller (0.5 m in 10 s). With D19 the wait counts as progress (no failure),
+// and the pass starts from the wait point once the oncoming box has gone (20 s after the stop).
+// Before D19 (the baseline, printed): Nav2's check ends the wait about 10 s after the stop.
+TEST(LaneBorrowWaitHold, WaitCountsAsProgressAndThePassStartsFromTheWaitPoint)
+{
+  const auto rover = [](unsigned seed, double period) {return measuredPlant(seed, period);};
+  holdRuns("rover", rover, {1u, 2u, 3u}, HoldMode::kProgressCheck);
+  const auto before = holdRuns("rover", rover, {1u, 2u, 3u}, HoldMode::kProgressCheck, false);
+  for (const auto & t : before) {
+    EXPECT_EQ(t.failures, t.runs);   // Nav2's check ended every wait before D19
+  }
+}
+
+// A path sent again in the middle of the wait (after the controller server's reset and the lane
+// tree's 5 s, as after any failure; and without a reset, as a goal sent again): the new path takes
+// the known block over, the rover never drives past the wait point, and the pass starts from there
+// once the oncoming box has gone. Before D19 (printed): the wait is forgotten with the path.
+TEST(LaneBorrowWaitHold, PathSentAgainKeepsTheWait)
+{
+  const auto rover = [](unsigned seed, double period) {return measuredPlant(seed, period);};
+  holdRuns("rover", rover, {1u, 2u, 3u}, HoldMode::kRestart);
+  holdRuns("rover", rover, {1u, 2u, 3u}, HoldMode::kRestartNoReset);
+  holdRuns("rover", rover, {1u, 2u, 3u}, HoldMode::kRestart, false);
+}
+
+// The wait limit (here 20 s): the wait counts as progress until then, and then the goal ends with
+// the rover standing at the wait point, never moved out.
+TEST(LaneBorrowWaitHold, WaitEndsAtTheLimitWithTheRoverStanding)
+{
+  holdRuns("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    {1u, 2u, 3u}, HoldMode::kLimit);
+}
+
+// What a new path takes over (direct, the controller standing before both boxes on the straight
+// after 3 s of plans): the same place on a path that starts elsewhere, also after reset(); not on
+// the oncoming lane's path, nor on the same line driven the other way, nor when it is older than
+// block_memory_s, nor behind the rover; nothing after forgetKnownBlock().
+TEST(LaneBorrowWaitHold, KnownBlockIsTakenOverOrDropped)
+{
+  {
+    WaitingController w;
+    makeWaiting(w);
+    ASSERT_TRUE(w.ctrl->hasKnownBlock());
+    ASSERT_TRUE(w.last.own_lane_blocked || w.last.wait_point);
+    const double x_wait_before = w.ctrl->reference().at(w.last.s_wait).x;
+    ASSERT_TRUE(w.ctrl->setPath(straightPoints(2.5, 10.0)).empty());
+    const StepResult r = w.ctrl->step({3.0, 0.0, 0.0}, 0.0, 0.0, w.collides, w.t, w.in_band);
+    const double x_wait = w.ctrl->reference().at(r.s_wait).x;
+    std::printf("[known] same place: applied %d dropped %d at s %.3f (age %.2f s), wait point %d at "
+      "x %.3f (before: x %.3f on the old path), blocked for %.2f s, confirmed %d\n",
+      r.known_block_applied, r.known_block_dropped, r.known_block_s, r.known_block_age_s,
+      r.wait_point, x_wait, x_wait_before, r.blocked_total_s, r.borrow_confirmed);
+    EXPECT_TRUE(r.known_block_applied);
+    EXPECT_TRUE(r.wait_point);
+    EXPECT_NEAR(x_wait, x_wait_before, 0.01);
+    EXPECT_GT(r.blocked_total_s, 2.9);
+    EXPECT_TRUE(r.borrow_confirmed);   // confirmed before: confirmed at once
+  }
+  {
+    WaitingController w;
+    makeWaiting(w);
+    w.ctrl->reset();   // the controller server after a goal
+    EXPECT_TRUE(w.ctrl->hasKnownBlock());
+    ASSERT_TRUE(w.ctrl->setPath(straightPoints(0.0, 10.0)).empty());
+    const StepResult r = w.ctrl->step({3.0, 0.0, 0.0}, 0.0, 0.0, w.collides, w.t + 5.0, w.in_band);
+    EXPECT_TRUE(r.known_block_applied);
+    EXPECT_TRUE(r.wait_point);
+  }
+  {
+    // The oncoming lane's path (the box's place 0.40 m beside it), the rover on it heading back.
+    WaitingController w;
+    makeWaiting(w);
+    ASSERT_TRUE(w.ctrl->setPath(straightPoints(10.0, 0.0, 0.4)).empty());
+    const StepResult r = w.ctrl->step({8.0, 0.4, M_PI}, 0.0, 0.0, w.collides, w.t, w.in_band);
+    EXPECT_EQ(r.status, StepStatus::kOk);
+    EXPECT_FALSE(r.known_block_applied);
+    EXPECT_TRUE(r.known_block_dropped);
+  }
+  {
+    // The same line driven the other way.
+    WaitingController w;
+    makeWaiting(w);
+    ASSERT_TRUE(w.ctrl->setPath(straightPoints(10.0, 0.0, 0.0)).empty());
+    const StepResult r = w.ctrl->step({8.0, 0.0, M_PI}, 0.0, 0.0, w.collides, w.t, w.in_band);
+    EXPECT_EQ(r.status, StepStatus::kOk);
+    EXPECT_TRUE(r.known_block_dropped);
+  }
+  {
+    // Too old.
+    WaitingController w;
+    makeWaiting(w);
+    const double memory = w.ctrl->params().borrow.block_memory_s;
+    ASSERT_TRUE(w.ctrl->setPath(straightPoints(2.5, 10.0)).empty());
+    const StepResult r = w.ctrl->step({3.0, 0.0, 0.0}, 0.0, 0.0, w.collides,
+        w.t + memory + 0.5, w.in_band);
+    EXPECT_TRUE(r.known_block_dropped);
+    EXPECT_FALSE(r.known_block_applied);
+  }
+  {
+    // Behind the rover (a new path: the same path again is no new path).
+    WaitingController w;
+    makeWaiting(w);
+    ASSERT_TRUE(w.ctrl->setPath(straightPoints(0.5, 10.0)).empty());
+    const StepResult r = w.ctrl->step({5.6, 0.0, 0.0}, 0.0, 0.0, CollisionFn(), w.t, w.in_band);
+    EXPECT_TRUE(r.known_block_dropped);
+  }
+  {
+    WaitingController w;
+    makeWaiting(w);
+    w.ctrl->forgetKnownBlock();
+    EXPECT_FALSE(w.ctrl->hasKnownBlock());
+    ASSERT_TRUE(w.ctrl->setPath(straightPoints(2.5, 10.0)).empty());
+    const StepResult r = w.ctrl->step({3.0, 0.0, 0.0}, 0.0, 0.0, w.collides, w.t, w.in_band);
+    EXPECT_FALSE(r.known_block_applied);
+    EXPECT_FALSE(r.known_block_dropped);
+  }
+}
+
+// Before the confirmation, with a pass possible (only the own lane blocked), the approach stops at
+// the wait point (D19 (A)), not at the stop of version 1; with the cap off at version 1's stop.
+TEST(LaneBorrowWaitHold, ApproachIsCappedAtTheWaitPointUntilConfirmed)
+{
+  for (const bool cap : {true, false}) {
+    SimConfig cfg = withBorrow(measuredPlant(1, 0.1), {});
+    cfg.controller.borrow.cap_unconfirmed_approach = cap;
+    FrenetPursuit ctrl(cfg.controller);
+    obstacles::Grid grid(-6.0, -6.0, 18.0, 6.0);
+    grid.add(obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2));
+    const CollisionFn col = [&grid](double x, double y, double yaw) {
+        return grid.footprintHits(x, y, yaw);
+      };
+    const obstacles::Footprint band = obstacles::footprint(cfg.controller.borrow.pass_clearance_m);
+    const CollisionFn inb = [&grid, band](double x, double y, double yaw) {
+        return grid.footprintHits(x, y, yaw, band);
+      };
+    ASSERT_TRUE(ctrl.setPath(straightPoints(0.0, 10.0)).empty());
+    const StepResult r = ctrl.step({2.7, 0.0, 0.0}, 0.3, 0.0, col, 0.0, inb);
+    const double s_stop = ctrl.trajectory().profile.sStop();
+    std::printf("[cap] %s: blocked %d, probe %d, capped %d, wait point %d, stop at s %.3f (contact "
+      "%.3f)\n", cap ? "on" : "off", r.own_lane_blocked, r.wait_probe, r.approach_capped,
+      r.wait_point, s_stop, ctrl.trajectory().s_collision);
+    EXPECT_TRUE(r.own_lane_blocked);
+    EXPECT_TRUE(r.wait_probe);
+    EXPECT_FALSE(r.wait_point);   // a pass is possible: no wait
+    EXPECT_EQ(r.approach_capped, cap);
+    // The contact: base_link 0.287 m (the padded front) before the box's cells at 4.9.
+    if (cap) {
+      EXPECT_NEAR(s_stop, 4.9 - 0.287 - cfg.controller.borrow.wait_gap_m, 0.03);
+    } else {
+      EXPECT_NEAR(s_stop, 4.9 - 0.287 - cfg.controller.planner.obstacle_stop_margin_m, 0.06);
+    }
+  }
+}
+
+namespace
+{
+
+/// The cases D19 must not change, D19 against the controller without it (withoutHold), one line
+/// each: late boxes on the straight (gaps gap_from..gap_to every 0.10 m), a box that crosses the
+/// lane and leaves it, a goal before the wait point; the slow boxes of B7 are their own tests.
+void unchangedCases(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  double gap_from, double gap_to, const std::vector<unsigned> & seeds)
+{
+  // Late boxes.
+  Scenario sc = straight(10.0);
+  sc.t_max = 40.0;
+  int same = 0, differ = 0, runs = 0;
+  for (double gap = gap_from; gap <= gap_to + 1e-9; gap += 0.10) {
+    for (const double period : kPeriods) {
+      for (const unsigned seed : seeds) {
+        World world;
+        world.late_box = obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2);
+        world.appear_at_s = 4.9 - gap;
+        const SimConfig on = withBorrow(config(seed, period), {});
+        const Pass a = drive(sc, on, world, 5.1);
+        const Pass b = drive(sc, withoutHold(on), world, 5.1);
+        const auto outcome = [](const Pass & p) {
+            return p.r.finished ? (p.borrow_starts > 0 ? "pass" : "goal") :
+                   (p.borrow_starts > 0 ? "stop after a borrow start" : "stop");
+          };
+        // The same outcome; a stop at the same place (a pass ends at the path's end, within the stop
+        // error).
+        const bool eq = std::string(outcome(a)) == outcome(b) &&
+          (a.r.finished || std::fabs(a.end_s - b.end_s) < 0.005);
+        ++runs;
+        (eq ? same : differ) += 1;
+        std::printf("[%s unchanged late box %.2f m] %s: D19 %s end s %.3f (capped %d, wait %d) | "
+          "before %s end s %.3f | %s\n", tag.c_str(), gap, periodLabel(period, seed).c_str(),
+          outcome(a), a.end_s, a.capped_cycles, a.wait_cycles, outcome(b), b.end_s,
+          eq ? "same" : "DIFFERS");
+        SCOPED_TRACE(tag + " late box " + num(gap) + " " + periodLabel(period, seed));
+        // Never worse: a run that passed before D19 passes with it.
+        if (b.r.finished) {
+          EXPECT_TRUE(a.r.finished);
+        }
+        EXPECT_FALSE(offRoad(a));
+        if (!touches(b)) {
+          EXPECT_FALSE(touches(a));
+        }
+        expectSafeCommands(a);
+      }
+    }
+  }
+  std::printf("[%s unchanged late boxes] %d runs: %d the same, %d differ\n", tag.c_str(), runs,
+    same, differ);
+  // A box that crosses the own lane from the right at 0.3 m/s 2.0 m ahead (a walker), and leaves
+  // it on the left into the oncoming lane and beyond.
+  for (const double period : kPeriods) {
+    for (const unsigned seed : seeds) {
+      World world;
+      const double x0 = 3.0;
+      world.boxes = {obstacles::box(x0, -1.0, 0.0, 0.2, 0.2)};
+      world.moving_index = 0;
+      world.moving = [x0](double t) {
+          return obstacles::box(x0, -1.0 + 0.3 * std::max(0.0, t - 2.0), 0.0, 0.2, 0.2);
+        };
+      const SimConfig on = withBorrow(config(seed, period), {});
+      const Pass a = drive(sc, on, world);
+      const Pass b = drive(sc, withoutHold(on), world);
+      std::printf("[%s unchanged crossing box] %s: D19 %s in %.1f s, capped %d, borrows %d, body %s "
+        "| before %s in %.1f s, borrows %d, body %s\n", tag.c_str(),
+        periodLabel(period, seed).c_str(), a.r.finished ? "goal" : "STOP", a.r.drive_time,
+        a.capped_cycles, a.borrow_starts, clearanceText(a.min_body_clearance).c_str(),
+        b.r.finished ? "goal" : "STOP", b.r.drive_time, b.borrow_starts,
+        clearanceText(b.min_body_clearance).c_str());
+      SCOPED_TRACE(tag + " crossing box " + periodLabel(period, seed));
+      EXPECT_TRUE(a.r.finished);
+      EXPECT_FALSE(touches(a));
+      EXPECT_FALSE(offRoad(a));
+      expectSafeCommands(a);
+    }
+  }
+  // A goal before the wait point: the path ends 0.3 m before where the wait point of the two boxes
+  // would be (beyond the path's end the boxes are not on it): the goal as without the boxes.
+  for (const double period : kPeriods) {
+    for (const unsigned seed : seeds) {
+      Scenario g = straight(4.9 - 0.287 - 0.85 - 0.3);
+      g.t_max = 40.0;
+      World world;
+      world.boxes = {obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2), obstacles::box(5.0, 0.4, 0.0, 0.2, 0.2)};
+      const SimConfig on = withBorrow(config(seed, period), {});
+      const Pass a = drive(g, on, world);
+      const Pass b = drive(g, withoutHold(on), World{});
+      std::printf("[%s unchanged goal before the wait point] %s: D19 %s stop %+.1f cm, capped %d "
+        "| no boxes %s stop %+.1f cm\n", tag.c_str(), periodLabel(period, seed).c_str(),
+        a.r.finished ? "goal" : "STOP", 100 * a.r.stop_along, a.capped_cycles,
+        b.r.finished ? "goal" : "STOP", 100 * b.r.stop_along);
+      SCOPED_TRACE(tag + " goal before the wait point " + periodLabel(period, seed));
+      EXPECT_TRUE(a.r.finished);
+      EXPECT_EQ(a.capped_cycles, 0);
+      EXPECT_NEAR(a.r.stop_along, b.r.stop_along, 0.01);
+    }
+  }
+}
+
+}  // namespace
+
+// The cases D19 must not change (rover settings), against the controller without D19.
+TEST(LaneBorrowWaitHold, CasesThatMustNotChange)
+{
+  unchangedCases("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    0.50, 2.00, {1u, 2u});
+}
+
+namespace
+{
+
+/// The simulator's both_lanes_blocked_then_clear in the model's hall (the course's top straight
+/// after J2 is the model's loop/F4 straight, x from 0.1 down to -2.5 at y 2.2, the oncoming lane at
+/// y 1.8): from the start of loop/F0 through J1's left turn, the cross road and J2's left turn onto
+/// the top straight; 0.20 m boxes side by side at x -2.02 (2.12 m after J2's split, as the
+/// scenario's road s 15.8); the path ends at the middle of the west half circle (the scenario's
+/// goal, course (-4.7, 0.0)).
+struct BctCase
+{
+  Scenario sc;
+  obstacles::Rect own;
+  obstacles::Rect oncoming;
+  double s_near;
+  double s_far;
+};
+
+BctCase bctCase()
+{
+  BctCase c;
+  c.sc.name = "both lanes blocked then clear";
+  c.sc.route = hall::route({"loop/F0", "J1/through_left", "cross/F0", "J2/side_left", "loop/F4"});
+  const auto full = hall::routePath(c.sc.route);
+  std::size_t end = 0;
+  double best = 1e18;
+  for (std::size_t i = 0; i < full.size(); ++i) {
+    const double d = std::hypot(full[i].x + 4.7, full[i].y);
+    if (d < best) {
+      best = d;
+      end = i;
+    }
+  }
+  c.sc.path.assign(full.begin(), full.begin() + static_cast<long>(end) + 1);
+  c.sc.t_max = 90.0;
+  c.own = obstacles::box(-2.02, 2.2, 0.0, 0.2, 0.2);
+  c.oncoming = obstacles::box(-2.02, 1.8, 0.0, 0.2, 0.2);
+  // Route s of the top straight's start (x 0.1): F0 2.6, J1's turn 1.7279, the cross road 2.2,
+  // J2's turn 1.7279.
+  const double s_top = 2.6 + 1.7279 + 2.2 + 1.7279;
+  c.s_near = s_top + (0.1 - (-2.02 + 0.1));
+  c.s_far = c.s_near + 0.2;
+  return c;
+}
+
+struct LateStartTally
+{
+  int runs{0};
+  int passed{0};
+  int pass_within_1s{0};
+  double start_max{0.0};
+  double start_min{1e9};
+  double cleared_max{0.0};
+};
+
+/// The oncoming box goes once the rover has stood 5 s at the wait point; per run: when its cells
+/// left the controller's costmap, when the pass started, and what the plans between said.
+LateStartTally latePassStart(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  const std::vector<unsigned> & seeds, bool clear_by_rays, bool view_rule, bool d19)
+{
+  LateStartTally tally;
+  const BctCase c = bctCase();
+  for (const double period : kPeriods) {
+    for (const unsigned seed : seeds) {
+      SimConfig cfg = withBorrow(config(seed, period), hall::noBorrowZones());
+      if (!d19) {
+        cfg = withoutHold(cfg);
+      }
+      camera::CameraParams cp;
+      cp.clear_by_rays = clear_by_rays;
+      World w = cameraWorld({c.own, c.oncoming}, view_rule, cp);
+      w.forget_instantly = !clear_by_rays;
+      w.remove_on_wait = {c.oncoming};
+      // By hand: how long it stands before the box goes (LATE_WAIT_S; the scenario's 5 s), and
+      // whether rays that read +inf clear (LATE_INF_CLEARS=0: they do not, as Nav2's obstacle
+      // layer drops them without inf_is_valid, for a scan with no wall in range behind the box).
+      w.remove_after_wait_s = std::getenv("LATE_WAIT_S") ? std::atof(std::getenv("LATE_WAIT_S")) :
+        5.0;
+      w.camera_params.inf_clears = !(std::getenv("LATE_INF_CLEARS") &&
+        std::string(std::getenv("LATE_INF_CLEARS")) == "0");
+      // And the view rule's memory (LATE_VIEW_MEMORY_S; the plugin's 30 s).
+      if (std::getenv("LATE_VIEW_MEMORY_S")) {
+        w.camera_params.view_memory_s = std::atof(std::getenv("LATE_VIEW_MEMORY_S"));
+      }
+      double t_cells_gone = kNaN;
+      double s_first_wait = kNaN;
+      double v_first_wait = kNaN;
+      int plans_no_pass = 0;
+      std::string first_no_pass;
+      w.on_result_extra = [&](double t, const StepResult & r, const camera::CameraModel * cam,
+          const Pass & so_far) {
+          if (r.wait_taken && std::isnan(s_first_wait)) {
+            s_first_wait = r.s;
+            v_first_wait = r.v;
+          }
+          const double t_removed = so_far.t_removed;
+          if (std::isnan(t_removed)) {
+            return;
+          }
+          if (std::isnan(t_cells_gone) && cam != nullptr && !cam->costmap().anyLethalIn(c.oncoming)) {
+            t_cells_gone = t;
+          }
+          if (so_far.borrow_starts == 0 && r.replan != ReplanReason::kNone && r.own_lane_blocked) {
+            ++plans_no_pass;
+            if (first_no_pass.empty() && !std::isnan(t_cells_gone)) {
+              char b[220];
+              std::snprintf(b, sizeof(b), "t+%.2f (cells gone): confirmed %d, %d/%d feasible, "
+                "corridor %d, move-out share %d, move-out band %d, own offsets only %d",
+                t - t_removed, r.borrow_confirmed, r.plan_stats.feasible, r.plan_stats.evaluated,
+                r.plan_stats.corridor_rejections, r.plan_stats.move_out_rejections,
+                r.plan_stats.move_out_band_refusals, r.plan_stats.own_offsets_only);
+              first_no_pass = b;
+            }
+          }
+        };
+      Scenario sc = c.sc;
+      sc.t_max = 60.0 + w.remove_after_wait_s;
+      const Pass p = drive(sc, cfg, w, c.s_far);
+      tally.cleared_max = std::max(tally.cleared_max, t_cells_gone - p.t_removed);
+      const std::string pl = periodLabel(period, seed);
+      const double start_after = p.t_borrow_start - p.t_removed;
+      const bool passed = p.r.finished && p.borrow_starts >= 1 && p.borrow_starts == p.backs &&
+        !touches(p) && !offRoad(p);
+      ++tally.runs;
+      tally.passed += passed ? 1 : 0;
+      if (!std::isnan(start_after)) {
+        tally.start_max = std::max(tally.start_max, start_after);
+        tally.start_min = std::min(tally.start_min, start_after);
+        tally.pass_within_1s += start_after <= 1.0 ? 1 : 0;
+      }
+      std::printf("[%s late start%s%s%s] %s: %s | wait taken first at gap %s m to the near face, "
+        "v %s | stood at the wait point %s m before the face | removed at %s s, borrow start %s s "
+        "after (%s m from the wait point), its cells left the costmap %s s after, view pending %d "
+        "cycles, cleared %d | plans without a pass after the removal %d%s%s | borrows %d/%d | "
+        "corners up to %+.3f m, body %s\n",
+        tag.c_str(), clear_by_rays ? ", cleared by rays" : ", forgotten at once",
+        view_rule ? ", view rule" : ", no view rule", d19 ? "" : ", before D19", pl.c_str(),
+        p.r.finished ? "goal" : "STOP", num(gapTo(c.s_near, s_first_wait), "%.2f").c_str(),
+        num(v_first_wait, "%.2f").c_str(),
+        num(std::isnan(p.wait_s_true) ? kNaN : c.s_near - p.wait_s_true, "%.3f").c_str(),
+        num(p.t_removed, "%.1f").c_str(), num(start_after, "%.2f").c_str(),
+        num(p.s_true_borrow_start - p.wait_s_true, "%+.3f").c_str(),
+        num(t_cells_gone - p.t_removed, "%.2f").c_str(), p.view_pending_cycles,
+        p.view_cleared, plans_no_pass, first_no_pass.empty() ? "" : ", first with the cells gone: ",
+        first_no_pass.c_str(), p.borrow_starts, p.backs, p.max_corner,
+        clearanceText(p.min_body_clearance).c_str());
+      SCOPED_TRACE(tag + " " + pl);
+      EXPECT_FALSE(touches(p));
+      EXPECT_FALSE(offRoad(p));
+      expectSafeCommands(p);
+    }
+  }
+  std::printf("[%s late start%s%s%s] %d runs: %d passed, %d started the pass within 1.0 s of the "
+    "removal; start %.2f .. %.2f s after the removal; the box's cells gone up to %.2f s after\n",
+    tag.c_str(),
+    clear_by_rays ? ", cleared by rays" : ", forgotten at once",
+    view_rule ? ", view rule" : ", no view rule", d19 ? "" : ", before D19", tally.runs,
+    tally.passed, tally.pass_within_1s, tally.start_min > 1e8 ? kNaN : tally.start_min,
+    tally.start_max, tally.cleared_max);
+  return tally;
+}
+
+}  // namespace
+
+// Why a pass may start late after the oncoming lane clears (simulator run bct1: no pass in the
+// 3.8 s from the oncoming box's removal to Nav2's progress failure), by hand: the scenario's
+// geometry with the camera model, the oncoming box taken away after 5 s at the wait point; its
+// cells forgotten at once (the model so far) or cleared by the camera's rays as Nav2's obstacle
+// layer clears them; with and without the view rule; with D19 and before it (LATE_D19=0).
+TEST(LaneBorrowWaitHold, DISABLED_LatePassStartAfterTheOncomingBoxGoes)
+{
+  const bool d19 = !(std::getenv("LATE_D19") && std::string(std::getenv("LATE_D19")) == "0");
+  const auto rover = [](unsigned seed, double period) {return measuredPlant(seed, period);};
+  for (const bool rays : {false, true}) {
+    for (const bool view : {true, false}) {
+      latePassStart("rover", rover, {1u, 2u, 3u}, rays, view, d19);
+    }
+  }
+}
+
 #ifdef NAV2_CONFIG_DIR
 TEST_F(LaneBorrowSimSpeed, PassStartsFromTheWaitPoint)
 {
@@ -4644,6 +5468,43 @@ TEST_F(LaneBorrowSimSpeed, SlowBoxAheadIsFollowedOrPassed)
 TEST_F(LaneBorrowSimSpeed, DISABLED_WaitGapSweep)
 {
   waitGapSweep("sim", simSpeed);
+}
+
+// D19 at the simulator's profile (the profile of bct1).
+TEST_F(LaneBorrowSimSpeed, WaitCountsAsProgressAndThePassStartsFromTheWaitPoint)
+{
+  holdRuns("sim", simSpeed, {1u, 2u, 3u}, HoldMode::kProgressCheck);
+  const auto before = holdRuns("sim", simSpeed, {1u, 2u, 3u}, HoldMode::kProgressCheck, false);
+  for (const auto & t : before) {
+    EXPECT_EQ(t.failures, t.runs);
+  }
+}
+
+TEST_F(LaneBorrowSimSpeed, PathSentAgainKeepsTheWait)
+{
+  holdRuns("sim", simSpeed, {1u, 2u, 3u}, HoldMode::kRestart);
+  holdRuns("sim", simSpeed, {1u, 2u, 3u}, HoldMode::kRestartNoReset);
+  holdRuns("sim", simSpeed, {1u, 2u, 3u}, HoldMode::kRestart, false);
+}
+
+TEST_F(LaneBorrowSimSpeed, WaitEndsAtTheLimitWithTheRoverStanding)
+{
+  holdRuns("sim", simSpeed, {1u, 2u, 3u}, HoldMode::kLimit);
+}
+
+TEST_F(LaneBorrowSimSpeed, CasesThatMustNotChange)
+{
+  unchangedCases("sim", simSpeed, 0.50, 2.50, {1u, 2u});
+}
+
+TEST_F(LaneBorrowSimSpeed, DISABLED_LatePassStartAfterTheOncomingBoxGoes)
+{
+  const bool d19 = !(std::getenv("LATE_D19") && std::string(std::getenv("LATE_D19")) == "0");
+  for (const bool rays : {false, true}) {
+    for (const bool view : {true, false}) {
+      latePassStart("sim", simSpeed, {1u, 2u, 3u}, rays, view, d19);
+    }
+  }
 }
 #endif  // NAV2_CONFIG_DIR
 

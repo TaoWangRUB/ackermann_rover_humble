@@ -39,6 +39,11 @@ struct Scenario
   /// Called at every control cycle before the controller, with the time and the true pose (lets
   /// a scenario change what the controller sees).
   std::function<void(double t, const Pose2 & truth)> on_cycle;
+  /// Called at every control cycle after on_cycle and before the controller, with the controller
+  /// itself (the controller server around it: a progress check, a reset after a failed goal, a
+  /// new path); returning true skips the controller this cycle and commands a stop (speed and
+  /// angular command 0, as the server's zero velocity and a recovery's wait).
+  std::function<bool(double t, const Pose2 & truth, FrenetPursuit & ctrl)> intervene;
   /// The path the controller gets, if not the route's own (e.g. cut where the goal is);
   /// errors are still measured against the route's true centre.
   std::vector<Point2> path;
@@ -218,6 +223,29 @@ inline Result run(const Scenario & sc, const SimConfig & cfg, Pose2 * final_pose
       normalizeAngle(tp.yaw + cfg.yaw_noise_rad * n01(rng))};
     const double v_meas = veh.speed() + cfg.speed_noise_mps * n01(rng);
     const double w_meas = veh.yawRate() + cfg.yaw_rate_noise_radps * n01(rng);
+    if (sc.intervene && sc.intervene(t, tp, ctrl)) {
+      // The controller is not called: the rover gets a stop (and keeps the plant running).
+      veh.command(t, 0.0, 0.0);
+      const double t_next = t + dt;
+      for (double ts = t + sample_dt; ts <= t_next + 1e-9; ts += sample_dt) {
+        veh.advanceTo(std::min(ts, t_next));
+        const Pose2 p = veh.pose();
+        driven += std::hypot(p.x - last.x, p.y - last.y);
+        last = p;
+        hint = nearestTrue(truth, p.x, p.y, hint);
+        const CollisionFn & truth_fn = sc.truth_collides ? sc.truth_collides : sc.collides;
+        if (truth_fn && truth_fn(p.x, p.y, p.yaw)) {
+          res.min_obstacle_clearance = 0.0;
+        }
+        if (sc.on_sample) {
+          sc.on_sample(ts, p, ctrl);
+        }
+      }
+      veh.advanceTo(t_next);
+      t = t_next;
+      stopped_since = -1.0;
+      continue;
+    }
     const StepResult r = ctrl.step(meas, v_meas, w_meas, sc.collides, t, sc.in_band,
         sc.in_view);
     if (sc.on_result) {

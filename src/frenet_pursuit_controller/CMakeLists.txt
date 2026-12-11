@@ -16,6 +16,8 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(nav2_core REQUIRED)
+find_package(nav2_controller REQUIRED)
+find_package(nav_2d_utils REQUIRED)
 find_package(nav2_costmap_2d REQUIRED)
 find_package(nav2_util REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -43,12 +45,15 @@ target_include_directories(${PROJECT_NAME}_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 
-# The Nav2 controller plugin.
-add_library(${PROJECT_NAME} SHARED src/frenet_pursuit_controller.cpp)
+# The Nav2 controller plugin, and the lane trees' progress checker (Nav2's SimpleProgressChecker
+# that counts the controller's wait as progress, design D19): one library, so the two share the
+# lane wait board in the controller server's process.
+add_library(${PROJECT_NAME} SHARED src/frenet_pursuit_controller.cpp
+  src/lane_wait_progress_checker.cpp)
 target_link_libraries(${PROJECT_NAME} ${PROJECT_NAME}_core)
 ament_target_dependencies(${PROJECT_NAME}
-  rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_costmap_2d nav2_util
-  geometry_msgs nav_msgs sensor_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
+  rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_controller nav_2d_utils nav2_costmap_2d
+  nav2_util geometry_msgs nav_msgs sensor_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
 
 pluginlib_export_plugin_description_file(nav2_core frenet_pursuit_controller.xml)
 
@@ -121,6 +126,7 @@ endif()
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME})
 ament_export_targets(export_${PROJECT_NAME})
-ament_export_dependencies(rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_costmap_2d nav2_util
+ament_export_dependencies(rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_controller nav_2d_utils
+  nav2_costmap_2d nav2_util
   geometry_msgs nav_msgs sensor_msgs visualization_msgs tf2 tf2_ros tf2_geometry_msgs)
 ament_package()

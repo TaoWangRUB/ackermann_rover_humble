@@ -95,6 +95,20 @@ struct LaneBorrowParams
   /// moves back is not (the rover does not back up). The plugin sets it from the costmap's cell
   /// (0.8 cell: a cell of the obstacle's picture, less what the station's refinement scatters).
   double wait_follow_m{0.04};
+  /// D19 (rule B): while the rover stands held at a wait point (D18) or at the lane edge for the
+  /// view (D17), the wait counts as progress (the plugin tells Nav2's progress check so) for up to
+  /// this long (seconds of the caller's clock); beyond it the wait ends as a failure that says why
+  /// (StepResult::wait_limit_reached). 0: off (a wait is no progress, and nothing ends it here).
+  double wait_limit_s{120.0};
+  /// D19 (rule A): what is known about a blockage (its place, whether the rover waits for it, since
+  /// when) outlives the path: a new path whose reference line runs over that place takes it over
+  /// at its first cycle, if the block was last found there at most this long ago (else it is
+  /// dropped and found again by the plans, as before).
+  double block_memory_s{30.0};
+  /// D19 (rule A): while the own lane is blocked and the block is not confirmed yet (D9), the
+  /// approach stops at the wait point (where it can still stop there), also when a pass looks
+  /// possible. Only the tests that show the case without it turn it off; not a plugin parameter.
+  bool cap_unconfirmed_approach{true};
   /// D16: during a borrow, when no candidate is valid and the body is still inside the own lane,
   /// the borrow ends and the rover stops in its lane (a new pass needs a new confirmation). Only
   /// the tests that show the case without D16 turn it off; not a parameter of the plugin.

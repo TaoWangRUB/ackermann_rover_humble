@@ -81,6 +81,24 @@
 // least borrow.wait_follow_m is. Where borrowing is not allowed, and without lane borrowing,
 // nothing changes.
 //
+// The wait holds (D19). (A) The rover never drives past a wait point without a confirmed pass or a
+// free lane: (1) while the own lane is blocked and the block is not confirmed yet (D9), the
+// approach stops at the wait point too where it can still stop there (borrowing allowed, as D18),
+// also when a pass looks possible (StepResult::approach_capped); once confirmed the pass starts
+// from wherever the rover is, or the wait goes on. (2) What is known about the blockage outlives
+// the path: its place (the own lane's first contact on the reference line, in the path frame),
+// since when it is blocked there, whether the rover waits for it and since when it stands there,
+// with the time a plan last found it. reset() keeps it (the controller server resets its
+// controllers after every goal); forgetKnownBlock() drops it. The first cycle on a new path takes
+// it over if its place lies on the new reference line (within a quarter lane width, heading the
+// same way, ahead of the rover) and it was last found at most borrow.block_memory_s ago; else it is
+// dropped. Taken over, the block counts as found at that station since then (a confirmed block is
+// confirmed at once), and a wait goes on where the rover stands (a standing rover can stop "here").
+// (B) While the rover stands held at the wait point or at the lane edge for the view (D17), the
+// time it has stood there is counted (StepResult::waiting_s, over new paths through the known
+// block); up to borrow.wait_limit_s the wait counts as progress (the plugin tells Nav2's progress
+// check), beyond it StepResult::wait_limit_reached (the plugin ends the goal with the reason).
+//
 // With lane borrowing the planner also keeps a clearance where it can: the
 // caller's band check (the footprint grown by borrow.pass_clearance_m) ranks
 // the candidates free of contact, inside the own lane as well. The held
@@ -230,6 +248,25 @@ struct StepResult
   bool wait_ended{false};
   bool wait_ended_by_pass{false};
   bool wait_probe{false};
+  /// D19 (A): the held plan stops at the wait point because the block is not confirmed yet (a pass
+  /// looks possible; s_wait holds the stop).
+  bool approach_capped{false};
+  /// D19 (A), on the first cycle of a new path: the known block was taken over (at
+  /// known_block_s along the new path, last found known_block_age_s ago) or dropped (not on the
+  /// new reference line, or older than borrow.block_memory_s).
+  bool known_block_applied{false};
+  bool known_block_dropped{false};
+  double known_block_s{std::numeric_limits<double>::quiet_NaN()};
+  double known_block_age_s{std::numeric_limits<double>::quiet_NaN()};
+  /// D19 (B): the rover stands held at the wait point or at the lane edge for the view, for
+  /// waiting_s so far (0 otherwise); within borrow.wait_limit_s that counts as progress, beyond it
+  /// wait_limit_reached (with the limit 0: neither). blocked_total_s: how long the own lane has
+  /// been found blocked at that place, every cycle (NaN when it is not).
+  bool waiting_held{false};
+  double waiting_s{0.0};
+  bool wait_counts_as_progress{false};
+  bool wait_limit_reached{false};
+  double blocked_total_s{std::numeric_limits<double>::quiet_NaN()};
 };
 
 class FrenetPursuit
@@ -264,8 +301,13 @@ public:
     double t_s = std::numeric_limits<double>::quiet_NaN(),
     const CollisionFn & in_band = CollisionFn(), const ViewFn & in_view = ViewFn());
 
-  /// Forget path, trajectory and stop state.
+  /// Forget path, trajectory and stop state. The known block (D19) is kept: its place is in the
+  /// path frame, not on the path.
   void reset();
+  /// Forget the known block too (the path frame changes, or the plugin is cleaned up).
+  void forgetKnownBlock() {known_ = KnownBlock{};}
+  /// Whether a blockage is known (D19), for tests and logs.
+  bool hasKnownBlock() const {return known_.valid;}
 
   const ReferenceLine & reference() const {return ref_;}
   const Trajectory & trajectory() const {return held_;}
@@ -306,6 +348,33 @@ private:
   // D18: the rover has taken the wait point before the current blockage (it keeps waiting there
   // until a pass starts or the own lane is free, also when the wait point moves back).
   bool waiting_{false};
+  double wait_contact_s_{0.0};   // the refined first contact of the held wait stop
+  // D19 (A): the approach stops at the wait point while the block is not confirmed (a pass looks
+  // possible); kept like waiting_ until the confirmation, a free lane or a pass.
+  bool capped_{false};
+  // D19 (B): since when the rover stands held at the wait point or the lane edge (NaN: it does not).
+  double hold_since_s_{std::numeric_limits<double>::quiet_NaN()};
+  // D19 (A): what is known about the blockage, in the path frame; taken over by a new path at its
+  // first cycle (apply_known_).
+  struct KnownBlock
+  {
+    bool valid{false};
+    double x{0.0};
+    double y{0.0};
+    double heading{0.0};          // the reference line's heading at the first contact
+    double blocked_since_s{0.0};  // found blocked at that place since
+    double last_seen_s{0.0};      // the last plan that found it there
+    bool waiting{false};
+    bool capped{false};
+    double hold_since_s{std::numeric_limits<double>::quiet_NaN()};
+    // The rover stands held at the wait point: where that stop point is (a new path holds it there
+    // too, followed only when the wait point moves on by wait_follow_m, as on one path).
+    bool held{false};
+    double stop_x{0.0};
+    double stop_y{0.0};
+  };
+  KnownBlock known_;
+  bool apply_known_{false};
   double clock_s_{0.0};   // cycle time when the caller gives none
   Trajectory held_;
   bool new_path_{false};

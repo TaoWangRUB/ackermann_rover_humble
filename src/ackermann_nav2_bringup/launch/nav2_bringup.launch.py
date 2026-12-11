@@ -471,9 +471,12 @@ def follow_lane_borrow_params(route_graph):
 def _trees_for_follow_lane(nav_to_pose_xml, other_xmls):
     """Copies of the behaviour trees for lane_controller:=frenet, in a new temporary directory.
 
-    The controller server then has two goal checkers, so every FollowPath node must name one.
-    In the lane tree the ControllerSelector's default becomes FollowLane and FollowPath gets
-    lane_goal_checker; FollowPath nodes of the other trees get general_goal_checker. The
+    The controller server then has two goal checkers and two progress checkers, so every
+    FollowPath node must name one of each. In the lane tree the ControllerSelector's default
+    becomes FollowLane and FollowPath gets lane_goal_checker and lane_progress_checker (Nav2's
+    progress check that counts FollowLane's wait before a blocked lane as progress, up to its
+    borrow_wait_limit_s: the change add-lane-borrow-pass, design D19); FollowPath nodes of the
+    other trees get general_goal_checker and Nav2's own progress_checker, as before. The
     package's tree files stay the single source; a tree that does not have the expected nodes
     stops the launch instead of running with the wrong controller.
     Returns (nav_to_pose copy, [copies of other_xmls]).
@@ -489,10 +492,12 @@ def _trees_for_follow_lane(nav_to_pose_xml, other_xmls):
         if not follow:
             raise RuntimeError(f'lane_controller:=frenet: no FollowPath node in {src}')
         for node in follow:
-            if node.get('goal_checker_id'):
+            if node.get('goal_checker_id') or node.get('progress_checker_id'):
                 raise RuntimeError(
-                    f'lane_controller:=frenet: {src} already names a goal checker')
+                    f'lane_controller:=frenet: {src} already names a goal or progress checker')
             node.set('goal_checker_id', 'lane_goal_checker' if lane else 'general_goal_checker')
+            node.set('progress_checker_id',
+                     'lane_progress_checker' if lane else 'progress_checker')
         if lane:
             selectors = list(tree.getroot().iter('ControllerSelector'))
             if len(selectors) != 1 or selectors[0].get('default_controller') != 'FollowPath' or \
@@ -567,8 +572,9 @@ def launch_setup(context, *args, **kwargs):
         bt_xml, (navigate_through_poses_bt,) = _trees_for_follow_lane(
             bt_xml, [navigate_through_poses_bt])
         follow_lane_info.append(LogInfo(
-            msg=f'lane_controller:=frenet: the lane tree drives with FollowLane and '
-                f'lane_goal_checker ({bt_xml}); free space keeps FollowPath'))
+            msg=f'lane_controller:=frenet: the lane tree drives with FollowLane, '
+                f'lane_goal_checker and lane_progress_checker ({bt_xml}); free space keeps '
+                f'FollowPath and progress_checker'))
     # Reverse driving, when the ESC allows it (real rover, 2026-12-04): slow
     # and only where the path needs it; forward stays preferred. RoverManual
     # drives every command from 0.05 m/s up at the ESC's slowest setting

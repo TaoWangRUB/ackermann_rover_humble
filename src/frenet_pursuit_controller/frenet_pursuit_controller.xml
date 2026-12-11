@@ -6,4 +6,11 @@
       compensation. Forward only; meant for lane routes.
     </description>
   </class>
+  <class type="frenet_pursuit_controller::LaneWaitProgressChecker" base_class_type="nav2_core::ProgressChecker">
+    <description>
+      Nav2's SimpleProgressChecker for the lane trees: a wait of FollowLane before a blocked lane
+      (or at the lane edge for the view) counts as progress, up to FollowLane's
+      borrow_wait_limit_s.
+    </description>
+  </class>
 </library>

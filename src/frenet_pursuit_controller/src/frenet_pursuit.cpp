@@ -85,9 +85,14 @@ std::string FrenetPursuit::setPath(const std::vector<Point2> & points, bool borr
   path_points_ = points;
   borrow_on_path_ = borrow_on_path;
   corridor_.build(ref_, params_.borrow, borrow_on_path_);
-  blocked_ = false;  // its station was on the old path
+  blocked_ = false;  // its station was on the old path; the known block is taken over below
   view_pending_ = false;
   waiting_ = false;
+  capped_ = false;
+  hold_since_s_ = std::numeric_limits<double>::quiet_NaN();
+  // D19 (A): the first cycle on this path takes over what is known about the blockage, if it lies
+  // on it (step() has the time to judge its age).
+  apply_known_ = known_.valid;
   held_ = Trajectory{};
   new_path_ = true;
   located_ = false;
@@ -123,6 +128,9 @@ void FrenetPursuit::reset()
   blocked_ = false;
   view_pending_ = false;
   waiting_ = false;
+  capped_ = false;
+  hold_since_s_ = std::numeric_limits<double>::quiet_NaN();
+  apply_known_ = false;   // known_ is kept (D19): its place is in the path frame
   clock_s_ = 0.0;
   held_ = Trajectory{};
   new_path_ = false;
@@ -235,6 +243,44 @@ StepResult FrenetPursuit::step(
     r.status = StepStatus::kNeedsReversing;
     r.heading_error = normalizeAngle(pose.yaw - rp.theta);
     return r;
+  }
+
+  // D19 (A): the first cycle on a new path takes over the known block where its place lies on the
+  // new reference line (within a quarter lane width, heading the same way, ahead of the rover) and
+  // it was last found at most borrow.block_memory_s ago; else it is dropped.
+  if (apply_known_) {
+    apply_known_ = false;
+    if (known_.valid) {
+      const double age = now - known_.last_seen_s;
+      const double tol = params_.borrow.lane_width_m > 0.0 ?
+        0.25 * params_.borrow.lane_width_m : 0.10;
+      const auto kp = ref_.project(known_.x, known_.y, ref_.sMin(), ref_.sMax());
+      const double dh = std::fabs(normalizeAngle(ref_.at(kp.s).theta - known_.heading));
+      r.known_block_age_s = age;
+      if (corridor_.active() && !borrowing_ && age <= params_.borrow.block_memory_s &&
+        kp.distance <= tol && dh <= 0.5 && kp.s > proj.s)
+      {
+        blocked_ = true;
+        blocked_station_ = kp.s;
+        blocked_since_s_ = known_.blocked_since_s;
+        waiting_ = known_.waiting;
+        capped_ = known_.capped;
+        hold_since_s_ = known_.hold_since_s;
+        if (known_.held) {
+          // Standing held at the wait point: the hold goes on at the same stop point.
+          const auto sp = ref_.project(known_.stop_x, known_.stop_y, ref_.sMin(), ref_.sMax());
+          if (sp.distance <= tol) {
+            obstacle_hold_ = true;
+            obstacle_hold_s_ = sp.s;
+          }
+        }
+        r.known_block_applied = true;
+        r.known_block_s = kp.s;
+      } else {
+        r.known_block_dropped = true;
+        known_ = KnownBlock{};
+      }
+    }
   }
 
   const auto tracking = [&](StepResult & out) {
@@ -379,7 +425,8 @@ StepResult FrenetPursuit::step(
         r.own_lane_blocked = true;
         r.blocked_for_s = now - blocked_since_s_;
         // D18: no pass possible now (the confirming plan found none, or before the confirmation
-        // the plan with the oncoming lane allowed finds none): stop at the wait point.
+        // the plan with the oncoming lane allowed finds none): stop at the wait point. D19 (A):
+        // before the confirmation the approach stops there as well when a pass looks possible.
         const bool pass_now = r.borrow_confirmed && !stats.own_offsets_only;
         bool wait = false;
         if (!pass_now && params_.borrow.wait_gap_m > 0.0 && held_.obstacle_stop &&
@@ -402,7 +449,11 @@ StepResult FrenetPursuit::step(
             stats.band_checks += probe.band_checks;
             r.wait_probe = true;
           }
-          if (!pass_possible) {
+          // A pass looks possible before the confirmation: the approach is capped at the wait
+          // point all the same (D19 (A)), so that an unconfirmed block never costs the room a
+          // pass needs; the confirming plan then starts the pass from where the rover is.
+          const bool cap = pass_possible && params_.borrow.cap_unconfirmed_approach;
+          if (!pass_possible || cap) {
             const double s_contact = refinedContact(start.s, held_.s_collision, collides);
             const double s_wait = s_contact - params_.borrow.wait_gap_m;
             const auto & sp = params_.planner.speed;
@@ -413,12 +464,19 @@ StepResult FrenetPursuit::step(
               (2.0 * std::max(1e-3, sp.decel_max)));
             const bool allowed = borrowAllowedOver(s_wait,
                 std::min(ref_.length(), s_wait + params_.planner.collision_check_length_m));
-            // Taken only where the rover can still stop at the wait point (else the stop of before,
-            // version 1's, nothing new); once taken it stays until a pass or a free lane.
-            if (allowed && (waiting_ || s_wait >= s_earliest)) {
+            // Taken only where the rover can still stop at the wait point (else the stop of
+            // before, version 1's, nothing new); once taken it stays until a pass or a free lane.
+            if (allowed && (waiting_ || capped_ || s_wait >= s_earliest)) {
               wait = true;
-              r.wait_taken = !waiting_;
-              waiting_ = true;
+              if (pass_possible) {
+                capped_ = true;
+                r.approach_capped = true;
+              } else {
+                r.wait_taken = !waiting_;
+                waiting_ = true;
+                capped_ = false;
+                r.wait_point = true;
+              }
               // At the wait point; one that moved back (the obstacle's picture grew) and that the
               // rover can no longer stop at: as early as it can, never beyond the stop of version 1.
               const double s_stop = std::min(held_.profile.sStop(), std::max(s_wait, s_earliest));
@@ -427,19 +485,39 @@ StepResult FrenetPursuit::step(
               held_.profile.capFromStart(std::min(targetSpeed(), params_.borrow.max_speed_mps),
                 sp.decel_max);
               held_.wait_stop = true;
-              r.wait_point = true;
+              held_.wait_cap = pass_possible;
               r.s_wait = s_stop;
               r.wait_contact_s = s_contact;
+              wait_contact_s_ = s_contact;
             }
           }
         }
-        if (!wait && waiting_) {
-          waiting_ = false;
-          r.wait_ended = true;
-          r.wait_ended_by_pass = pass_now;
+        if (!wait) {
+          if (waiting_) {
+            waiting_ = false;
+            r.wait_ended = true;
+            r.wait_ended_by_pass = pass_now;
+          }
+          capped_ = false;
+        }
+        // D19 (A): what is known about the block, in the path frame (its place, the reference
+        // line's heading there), outlives the path.
+        if (blocked_) {
+          const RefPoint c = ref_.at(blocked_station_);
+          known_.valid = true;
+          known_.x = c.x;
+          known_.y = c.y;
+          known_.heading = c.theta;
+          known_.blocked_since_s = blocked_since_s_;
+          known_.last_seen_s = now;
+          known_.waiting = waiting_;
+          known_.capped = capped_;
+          known_.hold_since_s = hold_since_s_;
         }
       } else {
         blocked_ = false;
+        capped_ = false;
+        known_ = KnownBlock{};
         if (waiting_) {
           waiting_ = false;
           r.wait_ended = true;
@@ -462,6 +540,8 @@ StepResult FrenetPursuit::step(
       if (!borrowing_ && !corridor_.contains(ref_, proj.s, held_.d_end, 0.0, false)) {
         borrowing_ = true;
         blocked_ = false;
+        capped_ = false;
+        known_ = KnownBlock{};   // the block is being passed
         r.borrow_started = true;
         // D17: its move out must have been seen up to the obstacle (the own lane's first contact
         // in the confirming plan) plus view_beyond_contact_m.
@@ -517,10 +597,13 @@ StepResult FrenetPursuit::step(
   r.borrowing = borrowing_;
   r.d_end = held_.d_end;
   r.view_pending = view_pending_ && held_.view_stop;
-  // D18: every cycle, whether the held plan stops at the wait point (and where).
-  r.wait_point = held_.wait_stop;
+  // D18: every cycle, whether the held plan stops at the wait point (and where); D19: a wait, or
+  // the approach capped there before the confirmation.
+  r.wait_point = held_.wait_stop && !held_.wait_cap;
+  r.approach_capped = held_.wait_stop && held_.wait_cap;
   if (held_.wait_stop && std::isnan(r.s_wait)) {
     r.s_wait = held_.profile.sStop();
+    r.wait_contact_s = wait_contact_s_;
   }
   if (held_.view_stop) {
     r.s_commit = held_.profile.sStop();
@@ -587,6 +670,31 @@ StepResult FrenetPursuit::step(
     v_cmd = std::max(v_profile, v_min);
   }
   r.v = v_cmd;
+  // D19 (B): standing held at the wait point or at the lane edge for the view: how long so far
+  // (over new paths through the known block), and whether that still counts as progress.
+  const bool holding = v_cmd <= 0.0 && !stopped_at_end_ && (held_.wait_stop || held_.view_stop);
+  if (!holding) {
+    hold_since_s_ = std::numeric_limits<double>::quiet_NaN();
+  } else if (std::isnan(hold_since_s_)) {
+    hold_since_s_ = now;
+  }
+  if (known_.valid) {
+    known_.hold_since_s = hold_since_s_;
+    known_.held = obstacle_hold_ && held_.wait_stop;
+    if (known_.held) {
+      const RefPoint q = ref_.at(obstacle_hold_s_);
+      known_.stop_x = q.x;
+      known_.stop_y = q.y;
+    }
+  }
+  r.waiting_held = holding;
+  r.waiting_s = holding ? now - hold_since_s_ : 0.0;
+  const double limit = params_.borrow.wait_limit_s;
+  r.wait_counts_as_progress = holding && limit > 0.0 && r.waiting_s <= limit;
+  r.wait_limit_reached = holding && limit > 0.0 && r.waiting_s > limit;
+  if (blocked_ && !borrowing_) {
+    r.blocked_total_s = now - blocked_since_s_;
+  }
   r.curvature = r.pursuit.curvature;
   r.yaw_rate = v_cmd * r.curvature;
   if (params_.angular_output == AngularOutput::kSteering &&

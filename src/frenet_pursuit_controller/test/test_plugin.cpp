@@ -17,6 +17,8 @@
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav2_core/controller.hpp"
+#include "nav2_core/progress_checker.hpp"
+#include "frenet_pursuit_controller/lane_wait_progress_checker.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav2_costmap_2d/footprint.hpp"
@@ -32,10 +34,12 @@
 #include "nav2_core/controller_exceptions.hpp"
 using PathError = nav2_core::InvalidPath;
 using ControlError = nav2_core::NoValidControl;
+using TimedOutError = nav2_core::ControllerTimedOut;
 #else
 #include "nav2_core/exceptions.hpp"
 using PathError = nav2_core::PlannerException;
 using ControlError = nav2_core::PlannerException;
+using TimedOutError = nav2_core::PlannerException;
 #endif
 
 #include "camera_model.hpp"
@@ -1077,4 +1081,157 @@ TEST_F(PluginBorrowNoWaitTest, StopsBeforeTheBoxWithTheWaitOff)
   EXPECT_LE(d.max_y, 0.083);
   EXPECT_LT(3.0 - d.end_x, 0.287 + 0.10 + 0.15);
   EXPECT_GT(d.min_body_clearance, 0.0);
+}
+
+// D19 (B) with the plugins as the controller server loads them: FollowLane and the lane trees'
+// progress checker (LaneWaitProgressChecker, through pluginlib) on one node. Both lanes blocked:
+// while the rover approaches the checker is Nav2's (it moves); once it stands at the wait point
+// the wait counts as progress beyond movement_time_allowance; at borrow_wait_limit_s the cycle
+// throws ControllerTimedOut (FOLLOW_PATH 107) with the reason in plain words. The node clock is
+// the wall clock: allowance 2 s, limit 4 s, 50 ms per cycle.
+class PluginWaitLimitTest : public PluginTest
+{
+protected:
+  PluginWaitLimitTest()
+  {
+    given_ = borrowParams("course");
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_confirm_s", 0.0));
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_wait_limit_s", 4.0));
+    given_.push_back(rclcpp::Parameter("lane_progress_checker.required_movement_radius", 0.5));
+    given_.push_back(rclcpp::Parameter("lane_progress_checker.movement_time_allowance", 2.0));
+  }
+
+  std::shared_ptr<nav2_core::ProgressChecker> makeChecker()
+  {
+    checker_loader_ = std::make_unique<pluginlib::ClassLoader<nav2_core::ProgressChecker>>(
+      "nav2_core", "nav2_core::ProgressChecker");
+    auto c = checker_loader_->createSharedInstance(
+      "frenet_pursuit_controller::LaneWaitProgressChecker");
+    c->initialize(node_, "lane_progress_checker");
+    return c;
+  }
+
+  void TearDown() override
+  {
+    checker_.reset();
+    PluginTest::TearDown();
+    checker_loader_.reset();
+  }
+
+  std::unique_ptr<pluginlib::ClassLoader<nav2_core::ProgressChecker>> checker_loader_;
+  std::shared_ptr<nav2_core::ProgressChecker> checker_;
+};
+
+TEST_F(PluginWaitLimitTest, WaitCountsAsProgressThenEndsAtTheLimit)
+{
+  checker_ = makeChecker();
+  auto * lane_checker = dynamic_cast<frenet_pursuit_controller::LaneWaitProgressChecker *>(
+    checker_.get());
+  ASSERT_NE(lane_checker, nullptr);
+  ctrl_->setPlan(straightPath(8.0));
+  markCourseRect(costmap_->getCostmap(), 3.0, 3.2, -0.1, 0.1, nav2_costmap_2d::LETHAL_OBSTACLE);
+  markCourseRect(costmap_->getCostmap(), 3.0, 3.2, 0.3, 0.5, nav2_costmap_2d::LETHAL_OBSTACLE);
+  checker_->reset();
+  double x = 0.2;
+  geometry_msgs::msg::Twist v;
+  double stood_since = -1.0;
+  double longest_wait_counted = 0.0;
+  bool all_checks_passed = true;
+  std::string why;
+  double thrown_after = -1.0;
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto wall = [&t0]() {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+  for (int i = 0; i < 400; ++i) {
+    auto pose = odomPose(x, 0.0, 0.0);
+    // As the controller server: the progress check before the controller.
+    if (!checker_->check(pose)) {
+      all_checks_passed = false;
+      break;
+    }
+    if (lane_checker->lastCheckWasWait() && stood_since >= 0.0) {
+      longest_wait_counted = std::max(longest_wait_counted, wall() - stood_since);
+    }
+    try {
+      v = ctrl_->computeVelocityCommands(odomPose(x, 0.0, 0.0), v, nullptr).twist;
+    } catch (const TimedOutError & e) {
+      why = e.what();
+      thrown_after = stood_since >= 0.0 ? wall() - stood_since : -1.0;
+      break;
+    }
+    if (v.linear.x <= 0.0 && stood_since < 0.0) {
+      stood_since = wall();
+    }
+    x += 0.1 * v.linear.x;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  std::printf("[plugin wait limit] stood at x %.3f (base_link %.3f m before the face); every "
+    "check passed until the end: %d; the wait counted as progress up to %.2f s after the stop; "
+    "thrown %.2f s after the stop: %s\n", x, 3.0 - x, all_checks_passed, longest_wait_counted,
+    thrown_after, why.c_str());
+  EXPECT_TRUE(all_checks_passed);
+  EXPECT_GT(longest_wait_counted, 2.5);   // beyond Nav2's movement_time_allowance (2 s)
+  EXPECT_GE(thrown_after, 4.0 - 0.15);
+  EXPECT_LE(thrown_after, 4.0 + 0.5);
+  EXPECT_NE(why.find("the lane has been blocked for"), std::string::npos);
+  EXPECT_NE(why.find("no pass through the oncoming lane"), std::string::npos);
+  EXPECT_GT(3.0 - x, 0.85 + 0.287);    // stands at the wait point
+  // After the goal the server resets the controller: no report, so standing still is Nav2's
+  // case again (fails after the allowance).
+  ctrl_->reset();
+  checker_->reset();
+  auto pose = odomPose(x, 0.0, 0.0);
+  EXPECT_TRUE(checker_->check(pose));
+  std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+  EXPECT_FALSE(checker_->check(pose));
+}
+
+// D19 (A) with the plugin: the controller server resets FollowLane after a goal and the lane tree
+// sends the route again; the new path takes the known blockage over and the rover stays at the
+// wait point (it does not drive on to the stop of version 1). A path in another frame drops it.
+TEST_F(PluginBorrowTest, NewPathKeepsTheWaitBeforeAKnownBlockage)
+{
+  waitOutTheLogThrottle();
+  ctrl_->setPlan(straightPath(8.0));
+  markCourseRect(costmap_->getCostmap(), 3.0, 3.2, -0.1, 0.1, nav2_costmap_2d::LETHAL_OBSTACLE);
+  markCourseRect(costmap_->getCostmap(), 3.0, 3.2, 0.3, 0.5, nav2_costmap_2d::LETHAL_OBSTACLE);
+  LogCapture log;
+  double x = 0.2;
+  geometry_msgs::msg::Twist v;
+  int stood = 0;
+  for (int i = 0; i < 400 && stood < 10; ++i) {
+    v = ctrl_->computeVelocityCommands(odomPose(x, 0.0, 0.0), v, nullptr).twist;
+    stood = v.linear.x <= 0.0 ? stood + 1 : 0;
+    x += 0.1 * v.linear.x;
+  }
+  const double x_wait = x;
+  // The goal fails, the server resets the controller, the lane tree's recovery sends the route
+  // again from where the rover stands (a path that starts 0.25 m behind it).
+  ctrl_->reset();
+  nav_msgs::msg::Path again = straightPath(8.0);
+  again.poses.erase(again.poses.begin(), again.poses.begin() + static_cast<long>((x - 0.25) / 0.05));
+  ctrl_->setPlan(again);
+  double moved = 0.0;
+  for (int i = 0; i < 40; ++i) {
+    v = ctrl_->computeVelocityCommands(odomPose(x, 0.0, 0.0), v, nullptr).twist;
+    x += 0.1 * v.linear.x;
+    moved = std::max(moved, x - x_wait);
+  }
+  std::printf("[plugin known block] stood at x %.3f, after the new path moved %.3f m; log: %d 'a "
+    "new path over the blockage known from before'\n", x_wait, moved,
+    log.count("a new path over the blockage known from before"));
+  EXPECT_LT(moved, 0.005);
+  EXPECT_GT(3.0 - x_wait, 0.85 + 0.287);
+  EXPECT_EQ(log.count("a new path over the blockage known from before"), 1);
+  // A path in another frame: the known blockage is dropped (nothing applied, nothing logged).
+  ctrl_->reset();
+  nav_msgs::msg::Path other = again;
+  other.header.frame_id = "odom";
+  for (auto & ps : other.poses) {
+    ps.header.frame_id = "odom";
+  }
+  ctrl_->setPlan(other);
+  EXPECT_EQ(log.count("the blockage known from before is dropped"), 0);
+  EXPECT_EQ(log.count("a new path over the blockage known from before"), 1);
 }

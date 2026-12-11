@@ -15,6 +15,17 @@ controller_server:
   ros__parameters:
     controller_plugins: ["FollowPath", "FollowLane"]
     goal_checker_plugins: ["general_goal_checker", "lane_goal_checker"]
+    # The lane tree's progress check (design D19 of add-lane-borrow-pass): Nav2's
+    # SimpleProgressChecker rule, and while FollowLane waits before a blocked lane (or at the lane
+    # edge for the view) that wait counts as progress, up to FollowLane.borrow_wait_limit_s (then
+    # FollowLane ends the goal and says why). The launch file gives the lane tree's FollowPath
+    # node lane_progress_checker and every other tree's progress_checker (nav2_params.yaml,
+    # unchanged), as for the goal checkers.
+    progress_checker_plugins: ["progress_checker", "lane_progress_checker"]
+    lane_progress_checker:
+      plugin: "frenet_pursuit_controller::LaneWaitProgressChecker"
+      required_movement_radius: 0.5    # as progress_checker (nav2_params.yaml)
+      movement_time_allowance: 10.0
     # Lane goals end where the route ends (the node nearest the goal), and the lane controller
     # stops there: a tight tolerance instead of the 0.35 m MPPI needs.
     lane_goal_checker:

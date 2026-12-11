@@ -194,11 +194,13 @@ def test_frenet_copies_keep_the_guard_and_the_path_end(path):
         (selector,) = list(top.iter('ControllerSelector'))
         assert end.get('output_path') == follow.get('path') == '{path}'
         assert follow.get('goal_checker_id') == 'lane_goal_checker'
+        assert follow.get('progress_checker_id') == 'lane_progress_checker'
         assert selector.get('default_controller') == 'FollowLane'
         assert follow.get('controller_id') == selector.get('selected_controller')
         through_follow = list(ET.parse(through_copy).getroot().iter('FollowPath'))
         assert through_follow
         assert all(n.get('goal_checker_id') == 'general_goal_checker' for n in through_follow)
+        assert all(n.get('progress_checker_id') == 'progress_checker' for n in through_follow)
     finally:
         shutil.rmtree(os.path.dirname(lane_copy))
 
@@ -360,3 +362,19 @@ def test_launch_gives_follow_lane_the_course_only_with_lanes(tmp_path, monkeypat
             assert _overlay_lane_borrow(context, parameters) is False
     else:
         assert len(parameters) == 1
+
+
+def test_follow_lane_overlay_progress_checkers():
+    """The FollowLane overlay adds the lane trees' progress checker (D19) beside Nav2's own,
+    which keeps its plugin and its numbers (nav2_params.yaml); the lane one has the same numbers."""
+    with open(os.path.join(PKG_DIR, 'config', 'nav2_params_follow_lane.yaml')) as f:
+        overlay = yaml.safe_load(f)['controller_server']['ros__parameters']
+    with open(os.path.join(PKG_DIR, 'config', 'nav2_params.yaml')) as f:
+        base = yaml.safe_load(f)['controller_server']['ros__parameters']
+    assert overlay['progress_checker_plugins'] == ['progress_checker', 'lane_progress_checker']
+    assert 'progress_checker' not in overlay
+    assert base['progress_checker']['plugin'] == 'nav2_controller::SimpleProgressChecker'
+    lane = overlay['lane_progress_checker']
+    assert lane['plugin'] == 'frenet_pursuit_controller::LaneWaitProgressChecker'
+    for key in ('required_movement_radius', 'movement_time_allowance'):
+        assert lane[key] == base['progress_checker'][key]

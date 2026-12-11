@@ -21,6 +21,16 @@
 // core asks whether every cell under the costmap footprint's area (the padded polygon at the
 // pose's heading) was seen within borrow_view_memory_s; while it is not, the move out stops at
 // the commit point.
+//
+// The wait holds (D19): while the rover stands at a wait point (D18) or at the lane edge for the
+// view (D17), every cycle reports to the lane wait board (lane_wait_progress_checker.hpp) that the
+// wait counts as progress, up to borrow_wait_limit_s (default 120 s); the lane trees' progress
+// checker (LaneWaitProgressChecker) reads it, so Nav2 does not end the goal for want of progress
+// meanwhile. Beyond the limit the cycle throws nav2_core::ControllerTimedOut with the reason in
+// plain words (FOLLOW_PATH error 107, which the lane trees do not retry): the goal ends with the
+// rover standing. What is known about a blockage outlives the path and the controller server's
+// reset() after a goal (frenet_pursuit.hpp), for borrow_block_memory_s; a path in another frame
+// drops it.
 #ifndef FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 #define FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 
@@ -115,6 +125,12 @@ private:
   bool zones_usable_{false};
   // The last path frame a mismatch was reported for (one warning per frame).
   std::string mismatch_reported_frame_;
+  // D19: the frame of the paths the known blockage was found on (a path in another frame drops
+  // it); this controller's entry on the lane wait board (the node's full name); when the next
+  // "waiting for ... s" line is due (seconds of the wait).
+  std::string known_frame_;
+  std::string board_key_;
+  double next_wait_note_s_{10.0};
 
   // Collision check context of the current cycle: path frame -> costmap frame.
   nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *> collision_checker_;

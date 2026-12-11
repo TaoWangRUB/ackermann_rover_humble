@@ -121,6 +121,9 @@ struct Trajectory
   /// With obstacle_stop: the stop is the wait point before a blockage that no pass can get round
   /// now (D18), borrow.wait_gap_m before the first contact instead of obstacle_stop_margin_m.
   bool wait_stop{false};
+  /// With wait_stop: the stop is the wait point only because the block is not confirmed yet (D19,
+  /// rule A: the approach is capped there); a pass may still start once it is confirmed.
+  bool wait_cap{false};
   QuinticPolynomial lat;
   SpeedProfile profile;
 

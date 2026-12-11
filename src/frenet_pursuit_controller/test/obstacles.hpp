@@ -268,6 +268,38 @@ public:
 
   void clear() {std::fill(cells_.begin(), cells_.end(), 0);}
 
+  /// Clears the cell the point lies in (the obstacle layer's ray tracing).
+  void clearPoint(double x, double y)
+  {
+    const int i = static_cast<int>(std::floor(x / res_));
+    const int j = static_cast<int>(std::floor(y / res_));
+    if (inside(i, j)) {
+      cells_[index(i, j)] = 0;
+    }
+  }
+
+  /// Whether a cell whose square overlaps the box is lethal.
+  bool anyLethalIn(const Rect & b) const
+  {
+    const auto c = b.corners();
+    double x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
+    for (const auto & p : c) {
+      x0 = std::min(x0, p.x);
+      y0 = std::min(y0, p.y);
+      x1 = std::max(x1, p.x);
+      y1 = std::max(y1, p.y);
+    }
+    for (int i = static_cast<int>(std::floor(x0 / res_)); i * res_ < x1; ++i) {
+      for (int j = static_cast<int>(std::floor(y0 / res_)); j * res_ < y1; ++j) {
+        const Rect cell{(i + 0.5) * res_, (j + 0.5) * res_, 0.0, 0.5 * res_, 0.5 * res_};
+        if (lethal(i, j) && overlap(cell, b)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /// Clears every cell whose square overlaps the box (a box taken away, its cells cleared as the
   /// obstacle layer's ray tracing clears them once the sensor sees through).
   void remove(const Rect & b)
