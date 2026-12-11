@@ -65,7 +65,10 @@ car, and it spends the least time in the oncoming lane."
   its own lane, until it is seen. **A pass blocked before the body left the
   lane is given up** (D16, always on): the rover stops in its lane instead
   of going on out of it; this also ends a wait at the commit point when the
-  oncoming lane turns out blocked.
+  oncoming lane turns out blocked. Only a blocked pass is given up: while
+  the held pass trajectory is free it stays the plan, even when a re-plan
+  finds nothing valid; and a move out, like the way back, must keep the
+  planning clearance (simulator 2026-12-11, design Findings 17).
 - **Parameters** of `FollowLane` (23 new, `config/follow_lane.yaml`);
   package default `lane_borrow: false`, so the controller behaves exactly as
   before unless it is switched on.

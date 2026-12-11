@@ -389,7 +389,15 @@ Three parts with three roles:
   before the first pose that is not (a new speed profile on the same
   geometry from the current speed, capped at `borrow_max_speed_mps`). The
   held trajectory is re-checked every cycle as before (contact only), and
-  every re-plan repeats this check. Before, the plan on the own end offsets
+  every re-plan repeats this check. Since 2026-12-11 the re-plan's check
+  takes the poses where the held trajectory's own plan checked them (its
+  start plus whole check steps): between two of them the footprint can cut
+  up to 1.4 mm into a cell, and a body corner can reach a millimetre
+  further out, than the plan saw; checked from base_link's station
+  instead, such a pose blocked a free pass, and left a rover beside its box
+  1 mm "out of the corridor" at its own station, stopped there for good
+  (Findings 17). The every-cycle check (a re-plan trigger only) is
+  unchanged. Before, the plan on the own end offsets
   took over here: from the held state's curvature at the full target speed,
   infeasible, not checked against the corridor, without a stop, and it ended
   in the own lane, which counted as the end of the borrow.
@@ -526,22 +534,70 @@ empty string and the rule is kept as an option (set the topic, e.g. `/scan`, to 
 D16 stays on. A variant with a commit point and a memory of seen space is open (the 3 s memory
 variant in the test results is a test only).
 
-### D16. A pass blocked before the body left the lane is given up (lead's rule)
+### D16. A pass blocked before the body left the lane is given up (lead's rule; as built after the simulator's give-up, 2026-12-11)
 
-During a borrow, when the re-plan finds no valid candidate (D13 (b)'s case) and the body is
-still inside the own lane (the corridor's own-lane test on the measured pose, as "back in the
-own lane" uses it), the borrow ends: the plan is the own lane's (version 1's obstacle stop
-with D11's speed and D13 (c)'s road check, the plan `FrenetPlanner::plan` already made), the
-confirmation count starts again from this plan, so a new pass needs a new confirmation (D9)
-and, with D15 switched on, the view. One INFO line ("pass given up: the oncoming lane is blocked, stopping in
-the own lane"). With the body already outside the own lane nothing changes (D13 (b)). The
-switch `LaneBorrowParams::give_up_blocked_move_out` (default true, not a plugin parameter)
-exists only for the tests that show the case without D16.
+During a borrow, when the re-plan finds no valid candidate (`PlanStats::own_offsets_only`), the
+order is (the lead's R1 and R3, Findings 17; R2 measured and not built):
 
-With D17 it also ends a wait for the view: the rover moving to, or standing at, the commit point
-has its body inside the own lane, so when a re-plan finds no valid candidate (the oncoming lane
-turns out blocked once the camera sees it) the pass is given up and the rover stops in its lane
-before the box.
+1. **The held pass is checked first (R1).** The held trajectory is checked as D13 (b) checks it
+   (`FrenetPlanner::firstBlocked`: free of contact and inside the corridor with borrowing allowed,
+   from base_link's station over `collision_check_length_m`), on the poses its own plan was checked
+   on: its start s0 plus whole check steps (the argument `grid_s0`), not base_link's station plus
+   whole steps. Free: it stays the plan (`held_kept`), whatever the re-plan found and also while the
+   body is still inside the own lane. A pass is given up only when its held trajectory is blocked.
+2. **Blocked, body inside the own lane (the corridor's own-lane test on the measured pose, as
+   "back in the own lane" uses it): given up (D16).** The borrow ends, the plan is the own lane's
+   (version 1's obstacle stop with D11's speed and D13 (c)'s road check, the plan
+   `FrenetPlanner::plan` already made), the confirmation count starts again from this plan (a new
+   pass needs a new confirmation, D9, and with D17 the view), `pass_given_up`, INFO "pass given up:
+   the pass trajectory is blocked by an obstacle / by the lane corridor's edge at <s> m along the
+   path (<s - s_rover> m ahead), stopping in the own lane".
+3. **Blocked, body already outside the own lane:** D13 (b) unchanged (the rover stops on the held
+   trajectory before its first blocked pose).
+4. **A move out keeps the band free (R3, `FrenetPlanner`, the twin of D14).** A candidate from
+   inside the own lane to an end outside it with a pose in the band is refused and not counted for
+   the band (`PlanStats::move_out_band_refusals`, named in the plan debug line). A box that leaves
+   room for a move out only inside the clearance is stopped for in the own lane, and while the body
+   is still in its lane a re-plan does not swap the held move out (band free when the pass started)
+   for one inside the clearance; with nothing valid, step 1 keeps the held one.
+
+`StepResult::pass_blocked_s` and `pass_blocked_on_road` say where and what blocked the held pass
+(set when the pass is given up or the rover stops on it). The switch
+`LaneBorrowParams::give_up_blocked_move_out` (default true, not a plugin parameter) still exists
+only for the tests that show the case without D16: off, a blocked held pass is always stopped on
+(D13 (b)).
+
+**R2 (the lead's: give up only if the own lane's stop plan keeps the body inside the own lane,
+else stop on the held trajectory) is not built.** With R1 (on the plan's poses) and R3 it never
+fired in any sweep (no held pass was blocked with the body still in the lane), so it changes none
+of the acceptance runs; where it does fire, an oncoming box that appears 0.5 to 0.6 s after the
+move out started (`DISABLED_OncomingBoxDuringTheMoveOut`, simulator profile), it took the body
+further out: the rover followed its held pass to the stop before the oncoming box, corners at the
+end 0.440 and 0.447 m, against 0.228 and 0.291 m when the pass is given up (rover settings: never
+fired, all given up, corners at most 0.110 m). Both leave the body over the centre line in that
+case; neither is a way back (both lanes are blocked). The lead's choice; the code of R2 is a few
+lines (an `insideCorridor` own-lane check of the plan taken, from base_link's station to its
+stop).
+
+Why (Findings 17): the simulator's give-up and the model's (late boxes, 0.85 m before the face at
+the simulator's profile, 0.84 m at the rover's) were re-plans from inside a move out that found
+nothing valid while the held pass was free (D13 (a)'s move-out share applies to every candidate
+that starts in the own lane and ends outside it, also in the middle of a move out), or was found in
+contact only between the poses its plan had checked (less than the 1.4 mm the band covers). The own
+lane's stop plan that D16 then took is the candidate that gets furthest before the box (version
+1's fallback), which from a rover already turning out is the one that bends out most: its body
+went 0.14 to 0.16 m beyond the own lane in the plan, and the rover stood half outside. R3 because
+R1 alone let one late pass keep a held move out that had been taken inside the band, and complete
+it with the costmap circle in the box's cells by less than 0.5 mm.
+
+With D17 D16 also ends a wait for the view: the rover moving to, or standing at, the commit point
+has its body inside the own lane, so when the oncoming lane turns out blocked once the camera sees
+it, the held move out is blocked, and the own lane's stop (the rover stands at the lane edge,
+heading along the lane) stays in the lane: the pass is given up and the rover stops before the box.
+
+History: D16 as first built (2026-12-10) gave the pass up whenever the re-plan found no valid
+candidate with the body inside the own lane, without looking at the held trajectory or at where the
+own lane's stop plan goes; the simulator's `pass_box_on_straight` showed the result (Findings 17).
 
 ### D17. The view rule as a hold at the lane edge: seen space with a memory, a commit point (user's decision, 2026-12-10; an option, off by default)
 
@@ -835,7 +891,7 @@ plugin reads it from `nav2_params.yaml`, `nav2_params_follow_lane.yaml` and
 | T8 box within the last 1.0 m | as T6 (body 0.037-0.068 m) | PASS |
 | T9 box appearing 0.6 m before its face | as T6 | PASS |
 | T10 long boxes and boxes before a zone | 3.0 m box on a free road: passes, d max 0.351-0.352 m, body 0.152-0.153 m, back 1.64-1.85 m after; 2.8 m box ending 0.2 m before a zone: stops beside it in the oncoming lane before the zone (D13 (b): the held trajectory is stopped before its first pose in the zone), d 0.35 m, body 0.153-0.154 m, circle 0.020-0.021 m, no cell; 0.2 m box ending 0.8 m before a zone: stops in its lane where version 1 stops, no contact | PASS (the 2.8 m case documents D5's limit) |
-| Late boxes, rover settings (0.5 to 2.0 m before the face, every 0.05 m, 4 periods, 2 seeds, 248 runs, each also with version 1 alone) | up to 1.10 m: stop in the lane, no borrow start; 1.15 m: 4 pass, 4 stop; from 1.20 m: every run passes. None off the road (corners up to 0.567 m), none touching (body 0.034 m or more), version 1 alone touching in none; no borrow started and given up; held trajectory kept in 2 plans and stopped on in 1 (1.15 m, passes that completed) | PASS |
+| Late boxes, rover settings (0.5 to 2.0 m before the face, every 0.05 m, 4 periods, 2 seeds, 248 runs, each also with version 1 alone) | up to 1.10 m: stop in the lane, no borrow start; 1.15 m: 4 pass, 4 stop; from 1.20 m: every run passes. None off the road (corners up to 0.567 m), none touching (body 0.034 m or more), version 1 alone touching in none; no borrow started and given up; held trajectory kept in 2 plans and stopped on in 1 (1.15 m, passes that completed). After the give-up fix (2026-12-11, R3): up to 1.20 m stop in the lane, from 1.25 m every run passes; none given up, none off the road, none touching | PASS |
 | D13 (b): a second box in the oncoming lane 0.3 m beyond the first, appearing during the move-out (4 periods, 2 seeds) | 8 of 8 stop on the held trajectory before it, past the first box in the oncoming lane (x 5.09-5.11 m, d 0.35 m), and stand there to the end of the run (22.6-22.7 s); while standing body 0.051-0.071 m and circle 0.030-0.033 m from the boxes (over the run circle 0.021-0.022 m); on the road | PASS |
 | D14: the same, 0.8 m beyond | every way back inside the band refused (24-206 per run); the rover slows on the held trajectory (4-16 plans) and goes back once a way back with the band free fits, without standing still; 8 of 8 reach the goal; circle 0.017-0.018 m, body 0.150-0.151 m, no cell; on the road (before D14: circle overlapping by up to 1 mm in 6 runs) | PASS |
 | D14 in the planner (`WayBackDuringABorrowKeepsTheBandFree`) | rover 0.35 m out, borrowing, a band every way back reaches: 30 ways back refused, plan stays out at +0.20 m (the first offset clear of the band); a band only the centre and -0.05 m reach: way back to +0.05 m taken; no band: way back to 0; the same band in the own lane without a borrow: nothing refused, fewest band poses taken (d_end 0) | PASS |
@@ -851,7 +907,7 @@ plugin reads it from `nav2_params.yaml`, `nav2_params_follow_lane.yaml` and
 | T13 simulator file, free lanes with borrowing on (straights, lap, both junction sequences, 4 periods) | 20 runs: largest difference to version 1 0.000 mm, no borrow, no d_end != 0 (with version 1's rule within the lane, D4) | PASS |
 | T13 simulator file, passes (half circle with the hall's zones, straight; 4 periods x 3 seeds) | 24 of 24 reach the goal; d max 0.340-0.421 m; corners up to 0.515 m; body 0.150-0.152 m; circle 0.018-0.019 m, no cell; back 1.41-2.16 m after; stop at the path end within 1.4 cm. Pass speed 0.50 m/s (2026-12-10): 24 of 24; d max 0.340-0.353 m; corners up to 0.457 m; body 0.148-0.154 m; circle 0.016-0.021 m, no cell; back 1.42-1.74 m after; stop within 1.0 cm | PASS |
 | T13 simulator file, both lanes blocked | 12 stops, no contact (body 0.088-0.131 m), no move-out; stop within one check step + one cycle's travel + 1 cm of version 1's (the plans start at other stations once D11 slows the rover). Pass speed 0.50 m/s (2026-12-10): the same, body 0.094-0.138 m | PASS |
-| T13 simulator file, late boxes (0.5 to 2.5 m, every 0.05 m, 4 periods, 2 seeds, 328 runs) | up to 1.60 m: stop in the lane; 1.65-1.75 m: mixed; from 1.80 m: every run passes. None off the road (corners up to 0.568 m); touching only at 0.50 m (8 of 8) and 0.55 m (5 of 8), exactly where version 1 alone touches (the box appears inside its stopping distance from 2.0 m/s); no borrow started and given up; held trajectory stopped on in 2 plans (1.65 m, passes that completed). Pass speed 0.50 m/s (2026-12-10, on the main tree of that day): up to 1.65 m stop in the lane; 1.70-1.80 m mixed; from 1.85 m every run passes; none off the road (corners up to 0.571 m); touching at 0.50 m (4 of 8), 0.55 m (2) and 0.60 m (1), each where version 1 alone touches too (version 1's own counts differ from the earlier round's on this tree); one run at 1.70 m (0.025 s, seed 1) started a borrow and stopped in the lane with a body corner 0.249 m left of the lane centre (0.06 m over the centre line's face, see Findings 15) | PASS |
+| T13 simulator file, late boxes (0.5 to 2.5 m, every 0.05 m, 4 periods, 2 seeds, 328 runs) | up to 1.60 m: stop in the lane; 1.65-1.75 m: mixed; from 1.80 m: every run passes. None off the road (corners up to 0.568 m); touching only at 0.50 m (8 of 8) and 0.55 m (5 of 8), exactly where version 1 alone touches (the box appears inside its stopping distance from 2.0 m/s); no borrow started and given up; held trajectory stopped on in 2 plans (1.65 m, passes that completed). Pass speed 0.50 m/s (2026-12-10, on the main tree of that day): up to 1.65 m stop in the lane; 1.70-1.80 m mixed; from 1.85 m every run passes; none off the road (corners up to 0.571 m); touching at 0.50 m (4 of 8), 0.55 m (2) and 0.60 m (1), each where version 1 alone touches too (version 1's own counts differ from the earlier round's on this tree); one run at 1.70 m (0.025 s, seed 1) started a borrow and stopped in the lane with a body corner 0.249 m left of the lane centre (0.06 m over the centre line's face, see Findings 15). After the give-up fix (2026-12-11, R1 and R3): up to 1.75 m stop in the lane, 1.80 m (3 of 8 pass) and 1.85 m (7 of 8) mixed, from 1.90 m every run passes; none given up, none off the road; touching at 0.50 m (4 of 8), 0.55 m (2) and 0.60 m (1), each where version 1 alone touches too (Findings 17) | PASS |
 | Clearance default | largest tracking error during a pass: rover 5.7 mm, simulator file 12.0 mm; + 1.4 mm, needed 0.02 m, default 0.02 m. Pass speed 0.50 m/s (2026-12-10): rover 5.7 mm, simulator file 9.8 mm, needed 0.02 m (D12) | PASS |
 | Plugin: off by default, zones in another frame, confirmation on the node clock, pass with a real costmap | as before (pass: y max 0.394 m, back within 2 cm at x 4.79 m, body 0.201 m, no lethal footprint) | PASS |
 
@@ -919,6 +975,95 @@ seeds: 12 runs per cell. "Gap": base_link's distance along the lane to the box's
 | Plugin with a real costmap and published scans (`PluginBorrowViewTest`) | no scan: stops at the lane edge (base_link y at most 0.031 m, body corner 0.149 m), INFO "waiting at the lane edge" and the borrow line "moving out up to the lane edge only"; the camera's scans: passes (y max 0.392 m, body 0.197 m from the box, no lethal footprint, no wait); scans cut to +-10 degrees: stops at the lane edge (corner 0.158 m), INFO | | PASS |
 | Margin sweep (`DISABLED_CommitPointMarginSweep`) | see D17: corner while waiting at most 0.176 m (0.0 m margin, plant variants) | at most 0.183 m | default 0.0 m |
 | Variants by hand (`DISABLED_ViewVariants`) | cells by centre: forward half circle 12 of 12 (seen at heading +4.4 to +5.7 degrees, none stood); whole oncoming lane cut until 3 s, then nominal: every case waits on (4 of 4) | cells by centre: forward half circle 4 of 12; whole lane cut: waits on | documents Findings 16 and Limits |
+
+### Test results of the give-up fix (D16 as built, 2026-12-11)
+
+Worktree `wip/pass-give-up` (base dc418df), container `jazzy_slam_x86_64`, `colcon build
+--packages-select frenet_pursuit_controller --symlink-install` (niced, worktree overlay), tests on
+ROS domain 72 with localhost discovery. "Before" is dc418df's `frenet_pursuit.cpp` and plugin with
+the planner without R3, built against the new headers (only new fields, left at their defaults),
+so the same test binary runs both. `colcon test`: 133 results, 0 failures, 13 skipped (before
+this step 124 and 7: new `MoveOutKeepsTheBandFree` and the two `LatePassPassesOrStopsInTheLane`, and
+six disabled tests run by hand). Late-box sweep (`DISABLED_LateBoxSweep`,
+`DISABLED_GiveUpLateBoxSweep`): a 0.20 m box on the own lane's centre appears when base_link's true
+station is "gap" before its near face; the straight (no zones), the forward lane's and the backward
+lane's half circles (the hall's zones); four periods; "P" pass completed (no contact, on the road,
+back in the lane), "S" stopped in the own lane without a move out, "Go" given up and standing with
+a body corner beyond the centre line's inner face (0.19 m), "Gi" given up and standing in the lane,
+"GP" given up then passed, "M" moved out and standing (not given up).
+
+Acceptance, three seeds (12 runs per cell), simulator profile:
+
+| gap m | straight before | after | forward half circle before | after | backward half circle before | after |
+|---|---|---|---|---|---|---|
+| 1.20-1.40 | 12 S | same | 12 S | same | 12 S | same |
+| 1.45 | 12 S | same | 12 S | same | 6 P 6 S | 12 S |
+| 1.50 | 12 S | same | 12 S | same | 9 P 3 S | 3 P 9 S |
+| 1.55 | 12 S | same | 12 S | same | 12 P | 8 P 4 S |
+| 1.60 | 12 S | same | 12 S | same | 12 P | 10 P 2 S |
+| 1.65 | 12 S | same | 4 P 8 S | 12 S | 12 P | same |
+| 1.70 | 10 S 2 Go | 12 S | 6 P 6 S | 3 P 9 S | 12 P | same |
+| 1.75 | 6 P 6 S | 12 S | 12 P | 10 P 2 S | 12 P | same |
+| 1.80 | 10 P 2 S | 4 P 8 S | 12 P | same | 12 P | same |
+| 1.85 | 12 P | 10 P 2 S | 12 P | same | 12 P | same |
+| 1.90-2.20 | 12 P | same | 12 P | same | 12 P | same |
+
+Rover settings (0.30 m/s):
+
+| gap m | straight before | after | forward half circle before | after | backward half circle before | after |
+|---|---|---|---|---|---|---|
+| 1.20 | 12 P | 12 S | 12 S | same | 12 P | 2 P 10 S |
+| 1.25 | 12 P | same | 12 S | same | 12 P | same |
+| 1.30 | 12 P | same | 9 P 3 S | 12 S | 12 P | same |
+| 1.35 | 12 P | same | 12 P | 9 P 3 S | 12 P | same |
+| 1.40-2.20 | 12 P | same | 12 P | same | 12 P | same |
+
+Before: 2 of 1512 runs started a pass, gave it up and stand outside the lane (simulator profile,
+straight, 1.70 m, 0.025 s, seeds 1 and 3; corners 0.249 and 0.300 m, after the give-up and at the
+end). After: none given up, none standing outside, none touching (circle and body), none off the
+road; every run passes or stops in its own lane. The largest corner after a give-up: no give-up
+left in the sweeps after the fix (before: 0.300 m).
+
+Ten seeds around the edges (40 runs per cell), simulator profile 1.55 to 1.95 m:
+
+| gap m | straight before | after | forward half circle before | after | backward half circle before | after |
+|---|---|---|---|---|---|---|
+| 1.55 | 40 S | same | 40 S | same | 40 P | 27 P 13 S |
+| 1.60 | 40 S | same | 40 S | same | 40 P | 36 P 4 S |
+| 1.65 | 40 S | same | 12 P 28 S | 40 S | 40 P | same |
+| 1.70 | 5 P 33 S 2 Go | 40 S | 21 P 19 S | 10 P 30 S | 40 P | same |
+| 1.75 | 20 P 20 S | 40 S | 40 P | 35 P 5 S | 40 P | same |
+| 1.80 | 37 P 3 S | 16 P 24 S | 40 P | same | 40 P | same |
+| 1.85 | 40 P | 31 P 9 S | 40 P | same | 40 P | same |
+| 1.90-1.95 | 40 P | same | 40 P | same | 40 P | same |
+
+Rover settings 0.90 to 1.50 m:
+
+| gap m | straight before | after | forward half circle before | after | backward half circle before | after |
+|---|---|---|---|---|---|---|
+| 0.90-1.10 | 40 S | same | 40 S | same | 40 S | same |
+| 1.15 | 10 P 20 S 2 Gi 8 Go | 40 S | 40 S | same | 30 P 10 S | 40 S |
+| 1.20 | 40 P | 40 S | 40 S | same | 40 P | 8 P 32 S |
+| 1.25 | 40 P | same | 40 S | same | 39 P 1 M | 40 P |
+| 1.30 | 40 P | same | 30 P 10 S | 40 S | 40 P | same |
+| 1.35 | 40 P | same | 39 P 1 GP | 34 P 6 S | 40 P | same |
+| 1.40-1.50 | 40 P | same | 40 P | same | 40 P | same |
+
+Before, at the rover's settings: 10 give-ups at 1.15 m on the straight (8 standing outside,
+corners up to 0.318 m), one on the forward half circle at 1.35 m that passed afterwards (corner
+0.563 m after the give-up), and one run that moved out and stood beside the box in the oncoming
+lane for good (backward half circle, 1.25 m, 0.05 s, seed 8, Findings 17). After: none of these;
+the seed 8 run keeps its held way back once and passes.
+
+| test | result | status |
+|---|---|---|
+| The simulator's geometry (`DISABLED_AfterTheJ2Turn`, `DISABLED_GiveUpAfterTheJ2Turn`): the box 1.8 to 2.4 m after J2's left turn, known, seen by the camera model, or appearing 1.8 to 2.4 m before it (the box at the simulator's 2.117 m), three seeds | 468 runs per setting before and after: every run passes, none given up (confirmations 0.94 to 1.86 m before the face); the simulator's give-up is not reproduced there (Findings 17) | documents |
+| Both lanes blocked on the east half circle with the camera (`BothLanesBlockedOnTheArcWithTheCamera`, both settings, nominal and first-sight camera) | unchanged: nominal camera no move out (corners at most 0.089 / 0.096 m); first-sight camera, D17+D16: rover 12 of 12 given up (corners at most 0.116 m), simulator 10 given up and 2 version 1's stop (0.150 m); D16 alone 0.095 / 0.123 m; the body never leaves the own lane | PASS |
+| D16 alone, a box appears beside the own box as the move out starts (`PassBlockedBeforeTheBodyLeftTheLaneIsGivenUp`) | unchanged: 8 of 8 given up, corners at most 0.090 m | PASS |
+| The runs that stood outside before (`LatePassPassesOrStopsInTheLane`: rover 1.15 m, 0.025 s seeds 1 to 3, 0.05 s seeds 2 and 7; simulator 1.70 m, 0.025 s seeds 1 and 3) | before: fail (given up, standing outside); after: each stops in its lane | PASS |
+| R3 in the planner (`MoveOutKeepsTheBandFree`, rover on the lane centre, the box's near face 1.6 m ahead) | the circle's band: move out to +0.35 m (1 refused); a band every move out reaches: 23 refused, the own lane's obstacle stop; no band: +0.35 m | PASS |
+| Room for a move out from standstill (`MoveOutNeedsRoomBeforeTheBox`) | 0.95 m before the face at 80 % (was 0.85 m), 0.80 m at 100 % (was 0.75 m); at the obstacle stop and after one or two back-ups of 0.30 m none (two used to fit), after three (1.22 m) one | PASS (none at the stop) |
+| Oncoming box appearing 0 to 0.6 s after the move out started (`DISABLED_OncomingBoxDuringTheMoveOut`, by hand) | unchanged by the fix (same output before and after): all 84 runs per setting given up; corners at the end at most 0.088 m (rover, every delay), at the simulator's profile 0.088 to 0.133 m up to 0.4 s, 0.228 m at 0.5 s and 0.291 m at 0.6 s (Limits); nothing touched. With R2 (measured, not built): simulator 0.5 s 1 run and 0.6 s 12 runs stopped on the held pass instead, corners at the end 0.440 and 0.447 m | documents D16 and R2 |
 
 ### Planning time against the cycle budget
 
@@ -1086,7 +1231,9 @@ optimisation.
     back: no contact, on the road. Not seen at 0.30 m/s. My reading: D13 (a)'s share keeps the
     re-plan feasible, but not free of the box when the move out starts this late; D16 judges the
     measured pose, not where the turning body still goes. Not changed (no rule asked for); for the
-    lead.
+    lead. Correction (2026-12-11, Findings 17): the corner did not come back; that run stands at
+    the end with the corner at 0.249 m (and the same sweep has a second such run, seed 3, 0.300 m).
+    Settled by D16 as built (Findings 17).
 
 16. **D17 on the forward lane's half circles: the oncoming lane's inner half beside the box comes
     into the scan only at the commit point (2026-12-10)**: one box on the forward lane (left
@@ -1107,6 +1254,82 @@ optimisation.
     choose, none taken: accept the wait (Nav2's progress checker and the lane tree's recovery end
     it), a wider or second sensor, or let the commit point take the body nearer the centre line
     (more heading at the stop). The default stays off (D17).
+
+17. **A pass confirmed, then given up half way, the rover standing half outside its lane
+    (simulator, 2026-12-11, `pass_box_on_straight`, pass speed 0.50 m/s; settled by D16 as built)**.
+    The simulator (lead's evidence, `step8/accept3`): the rover came out of J2's left turn onto the
+    top straight, the box 2.1 m after the turn's end. Sim 60.51 s first "obstacle on the trajectory"
+    (in the turn, 0.98 m/s, 2.14 m from the box); 61.97 s "passing through the oncoming lane: end
+    offset +0.40 m" (base_link on the lane centre, heading +0.1 degrees, 0.50 m/s, 1.62 m before the
+    near face); 62.73 s, 0.76 s later, "pass given up: the oncoming lane is blocked" (d +0.036 m,
+    heading +11.0 degrees, 1.0 m before the face) although the box was the only one in the world;
+    the rover went on out of its lane (d +0.18 m at road s 15.14) and stood from 65.45 s at d
+    +0.195 m, body corner 0.283 m left of the lane centre (the centre line's face at 0.19 m), 0.054
+    m from the box, 24 s, until the goal was aborted.
+
+    Reproduced in the closed loop (dc418df's library, `DISABLED_GiveUpLateBoxSweep`,
+    `DISABLED_LateBoxSweep`): a box that appears late on the straight. At the simulator's profile 2
+    of the 756 runs of the acceptance sweep (gap 1.70 m, 0.025 s, seeds 1 and 3; with ten seeds 2
+    of 40 at that gap, none elsewhere in 1.55 to 1.95 m): confirmed 0.85 m before the near face,
+    given up 0.66 to 0.68 m before it, standing at the end with a corner 0.249 and 0.300 m left of
+    the lane centre. At the rover's settings none in 1.2 to 2.2 m, but at 1.15 m (ten seeds) 10 of
+    40 runs gave up (confirmed 0.84 m before the face), 8 of them stand outside the lane (corners up
+    to 0.318 m), so it is not limited to 0.50 m/s. The simulator's own geometry
+    (`DISABLED_GiveUpAfterTheJ2Turn`: the loop, J1, the cross road, J2's left turn, the box 1.8 to
+    2.4 m after the turn, known from the start, seen by the camera model, or appearing 1.8 to 2.4 m
+    before it) never gave up, before or after (0 of 468 runs per setting; confirmations 0.94 to
+    1.86 m before the face, all passing): the model does not reproduce a give-up after a
+    confirmation 1.62 m before the box. My reading, not checked: the simulator's move out lagged
+    further behind its plan than the model's (its control loop missed the 10 Hz rate in that run)
+    or its re-plan started from the measured state; the log has no plan debug line to tell.
+
+    Why the re-plan had no valid candidate (diagnostics at each of the 12 give-ups, the re-plan
+    repeated from the same start): it started from the held trajectory's state (tracking within 1
+    cm), base_link d 0.000 to +0.016 m with slope up to 0.22, the box 0.66 to 0.84 m ahead; 96 to
+    134 of 143 candidates were feasible, 4 to 6 refused by D13 (a)'s move-out share (it applies to
+    every candidate from inside the own lane to outside it, also in the middle of a move out), all
+    others in contact with the box. With the share at 1.0 the same re-plan found a valid move out
+    (+0.35 or +0.40 m) in all 12; without the costmap too. Not the band (no way back was refused;
+    before R3 the band did not refuse a move out), not a tracking lag.
+
+    Was the held pass free: in 8 of the 12 yes (free and inside the corridor from base_link's
+    station). In the other 4 (sim seed 3; rover 0.025 s seed 7, 0.05 s seeds 2 and 7) it was in
+    contact at one pose (1.4 mm sagitta) that lay between the poses its own plan had checked: the
+    check starts at base_link's station, the plan's at its start; on the plan's poses all 12 were
+    free.
+
+    Why the rover then stood half outside: D16 took the own lane's plan, version 1's fallback, which
+    takes the candidate that gets furthest before the obstacle; from a rover already turning out
+    that is the one that bends out most: its body went 0.143 to 0.164 m beyond the own lane in the
+    plan itself (0.000 and 0.020 m in the runs that gave up at the start of the move out), and the
+    plant's lag added the rest (sim seed 1: 0.020 m in the plan, the corner at 0.249 m).
+
+    The lead's reading checked: right that D16 ignored the held trajectory (8 of 12 were free) and
+    that the own lane's stop swings out from that state. Where it falls short: (1) the held
+    trajectory was "blocked" in 4 of 12 by the check's pose grid alone, so R1 as first worded (the
+    check from base_link's station) would not have kept it; the held check now takes the plan's
+    poses (D13 (b)). (2) The swing out is mostly in the plan, not only the steering's lag (the
+    furthest-reaching fallback candidate). (3) It happens at 0.30 m/s too.
+
+    The steps as measured (`wip/pass-give-up`, the lead's order): R1 (held check from base_link's
+    station) with R2: no give-up left the lane, and seed 3 (held "blocked" between the plan's poses)
+    was refused by R2, stopped on its held pass and then passed; but seed 1 now kept its free held
+    pass and completed it with the costmap circle in the box's cells by less than 0.5 mm (6 samples;
+    body 0.132 m): that pass had started on a move out with 4 poses in the band (no band-free move
+    out 0.85 m before the face). The plan's pose grid also for the every-cycle check (tried, dropped)
+    let seed 3 keep its pass in the cells the same way. R3 (a move out keeps the band) removes both:
+    such late boxes are stopped for in the lane. The held check on the plan's poses (in D13 (b)
+    only) was then added for the stuck run below. With these, R2 never fired in any sweep, and in
+    the one case where it fires (an oncoming box appearing during the move out) it takes the body
+    further out than giving up (D16): not built (D16, "R2"). Cost of R3: passes start 0.05 to 0.10 m
+    later in the sweeps (Test results), and from standstill a move out needs 0.95 m before the face
+    instead of 0.85 m (after three back-ups of 0.30 m, not two).
+
+    Found on the way (before the fix as well): a rover beside its box in the oncoming lane whose
+    held way back was "out of the corridor" by a millimetre at its own station, between two of the
+    plan's poses, was stopped on it for good by D13 (b) (rover settings, backward half circle, gap
+    1.25 m, 0.05 s, seed 8: corner 0.569 m, 131 held stops). The held check on the plan's poses
+    settles it: the run keeps its held way back once and passes.
 
 ## Limits
 
@@ -1164,7 +1387,25 @@ optimisation.
   1.2 m before its face at the rover's settings and 1.8 m with the
   simulator's file for a pass, less than that ends in a stop (measured
   before D15, with a costmap that knows the box at once; D15 asks for more,
-  Findings 14).
+  Findings 14). Since R3 (D16 as built, 2026-12-11) a move out must keep the
+  band free, which asks 0.05 to 0.10 m more: every run passes from 1.25 m
+  (rover, straight and backward half circle) and 1.40 m (forward half
+  circle), from 1.90 m (simulator's file, straight), 1.80 m and 1.65 m on the
+  half circles; from standstill a move out needs 0.95 m before the face.
+- A pass whose held trajectory becomes truly blocked (an obstacle in the
+  oncoming lane seen during the move out) while the body is still in the own
+  lane is given up, and the own lane's stop (version 1's fallback, the
+  furthest-reaching candidate) can still swing the body over the centre
+  line: an oncoming box appearing 0.5 or 0.6 s after the move out started
+  left corners of 0.228 and 0.291 m at the simulator's profile (0.4 s and
+  earlier at most 0.154 m; the rover's settings at most 0.110 m;
+  `DISABLED_OncomingBoxDuringTheMoveOut`). The lead's R2 would stop on the
+  held pass instead, further out (0.447 m). A fallback that prefers a stop
+  inside the own lane is not built.
+- The closed loop does not reproduce the simulator's give-up after a
+  confirmation 1.62 m before the box (Findings 17); the fix rests on the
+  mechanism the model shows at late confirmations (0.84 to 0.85 m), which
+  the simulator's log is consistent with but cannot confirm.
 - D13 (c) stops `obstacle_stop_margin_m` before the first pose further out
   than the start; a rover already at the road's edge heading out gets a
   stop where it stands, which the plant cannot hold at speed: a last net,
@@ -1244,6 +1485,30 @@ Left out, not needed for a first check at the rover's speed:
 Not needed any more: a speed limit action (the speed profile is a session key),
 and "the stop against version 1's stop point" (`clearance_at` and
 `forward_after_stop` hold the stop as `stop_for_box` does).
+
+### Simulator checks after the give-up fix: what to run and watch (written, not run)
+
+D16 as built (R1 to R3, the held check on the plan's poses) on the simulator profile, D17 off (the
+default), pass speed 0.50 m/s:
+
+1. `pass_box_on_straight`, at least three runs (the run of 2026-12-11 failed, the one before passed:
+   it goes one way or the other). Expected: the pass completes (corner offset left at most 0.59 m,
+   back within the centre line's face before the last metre) or, if the box is confirmed too late
+   for a move out that keeps the band, a stop in the own lane; never "pass given up" with the
+   rover then standing over the centre line. Watch the INFO lines: "pass given up: the pass
+   trajectory is blocked by an obstacle / by the lane corridor's edge at <s> m along the path (<d>
+   m ahead)" should not appear here (if it does, it now names the pose that blocked the pass, which
+   tells whether the box's cells grew towards the oncoming lane or the corridor ended). With the
+   controller's debug log on, the re-plan lines
+   during the move out may say "none valid: lane centre plan" (the held pass is then kept) and
+   "N ways back and M moves out refused inside the clearance".
+2. `both_lanes_blocked` (D16's own case): unchanged, the stop in the own lane; with D17 on, the
+   give-up line now names the oncoming box ("blocked by an obstacle at ...").
+3. `pass_box_on_arc` and `pass_box_on_right_curve`: still pass; R3 asks 0.05 to 0.10 m more room
+   for the move out, which a box known in time leaves (the model's single-box passes, confirmed
+   1.45 to 1.9 m before the box, all still pass: `PassesABox`, `SingleBoxPassesWithTheCamera`).
+4. The not-in-scope items seen in the failed run (the next route started on the oncoming lane: "the
+   rover heads 3.12 rad off the path"; the view rule on left curves) are unchanged by this fix.
 
 ### Simulator checks after D17: what to watch (written, not run)
 
