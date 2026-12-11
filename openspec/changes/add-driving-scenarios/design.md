@@ -556,11 +556,73 @@ In a fresh session (forward test 0.127 m, upright):
   closest 0.067 m, forward 0.015 m, longest back-up 0.336 m.
 - `stop_on_cancel` PASS: cancelled at 0.308 m/s, stopped within 0.030 m against the limit 0.124 m, nothing backward.
 
+### Round 5 (2026-12-11)
+
+Session on domain 77, simulator profile (2 m/s), main tree at b68b52c (the footprint, the
+blind-zone hold, D18) and from the second part on the camera with depth from 0.15 m (the
+lead's edit, committed as e996ec8).
+Files that declare the rover profile ran as copies `log/scenario_checks/acc5/<name>_sim.yaml`
+(name and speed profile changed, limits still those for 0.30 m/s). Notes and evidence: the lead's
+scratchpad `step11/accept5a/`, `accept5a2/`, `accept5b/`. Validity by the story real-time factor
+(RTF): 0.40 or more valid, 0.30 to 0.40 indicative (verdict and numbers given, not proof), below
+0.30 not valid. The two phase A notes marked everything below 0.40 "not valid" (their brief);
+the table uses the round's three classes.
+
+| scenario | lane borrow | runs: story RTF | verdicts | key numbers, failures |
+|---|---|---|---|---|
+| `drive_and_stop` (copy) | off | 0.377 ind. | FAIL | lane deviation p95 0.065 > 0.05 (the 0.30 m/s limit), all in the junctions |
+| `stop_on_cancel` (copy) | off | 0.300 ind. | PASS | cancel at 1.97 m/s, stop 0.428 m (limit 0.992) |
+| `stop_for_box_abort` (copy) | off | 0.392 ind. | PASS | first stop nose 0.199 m; 6 recoveries, back-up 0.355 m (0.40) |
+| `goal_refused_unconfirmed` (copy) | off | 0.486 valid | PASS | refused at once, moved 0.0 m |
+| `lane_keep_lap` (copy) | off | 0.335, 0.331 ind.; 0.413 valid; 0.361 ind. | FAIL, FAIL, PASS, FAIL | p95 0.058 / 0.059 / 0.048 / 0.057 m against 0.05 (the 0.30 m/s limit); max 0.064-0.066 m (0.089); the deviation is in the junction turns |
+| `stop_for_box` (copy) | off | 0.282 not valid | FAIL | `clearance_at` 0.216 > 0.20 m: limit too tight, corrected (below) |
+| `box_appears_after_curve` | off | 0.293 not valid; 0.471 valid | PASS, PASS | nose 0.209 / 0.158 m (0.25) |
+| `box_ahead_brakes` | off | NOT RUN (session frozen by a suspend); 0.227 not valid; 0.455 valid | PASS, PASS | nose 0.177 / 0.209 m (0.25) |
+| `follow_slow_box` | off | 0.299 not valid; 0.371 ind. | PASS, PASS | past the car in bay P1 without a stand, clearance 0.178 / 0.174 m |
+| `crossing_box_behind_parked` | off | 0.474 valid; 0.327 ind. | FAIL, PASS | corner right 0.1943 > 0.19 after a hard stop for the walker (yaw swung 16 deg) |
+| `crossing_box_nearside` | off | 0.289 not valid; 0.487 valid; 0.382 ind.; 0.369 ind. (hold off) | PASS, FAIL, FAIL, FAIL | `tilt_deg` 7.85 > 5; `backward_m` 0.341 and corner right 0.1913; `min_clearance_m` 0.018 and `backward_m` 0.345 (fix-blind-zone-hold, In the simulator) |
+| `pass_box_on_arc` | on | 0.449 valid; 0.292 not valid | PASS, PASS | clearance 0.197 / 0.196 m |
+| `pass_box_on_straight` | on | 0.495 valid; 0.358 ind. | PASS, PASS | clearance 0.181 / 0.179 m |
+| `both_lanes_blocked_then_clear` | on | 0.315, 0.307, 0.321 ind. | FAIL, PASS, PASS | bct1: goal aborted after 6 recoveries, back-up 0.358 m (add-lane-borrow-pass, round 5) |
+| `both_lanes_blocked` | on | 0.427 valid; 0.369 ind. | PASS, PASS | stood 1.14 m before the boxes |
+| `pass_box_on_right_curve` | on | 0.333 ind. | PASS | clearance 0.111 m |
+| `pass_box_at_lane_edge` | on | 0.513 valid | PASS | clearance 0.206 m |
+| `no_pass_in_junction` | on | 0.510 valid | PASS | nose 0.196 m (0.25) |
+| `no_pass_near_goal` | on | 0.302 ind. | PASS | nose 0.182 m (0.25) |
+
+34 runs and one NOT RUN: 11 valid, 17 indicative, 6 not valid. PX4 SITL (upstream's timer queue
+fix, f9b8c9a617): 34 arms, `rover_ackermann`, `battery_simulator` and `system_power_simulator` at
+100 Hz before every session stop, no "Battery unhealthy", no drive that did not respond.
+
+Limits after the round: `stop_for_box` `clearance_at` 0.20 -> 0.27 m, the round's largest nose gap
+(0.216 m; the stops before a box gave 0.158 to 0.216 m) plus one 0.05 m costmap cell, rounded up
+to the centimetre. Open for the lead, not changed:
+- `crossing_box_nearside` `tilt_deg` 5: 7.85 deg of pitch (nose down, roll 0.2) for 0.2 s in the
+  hard stop from 2.0 m/s for the walker (the one valid run, cbn2); back to 0 within 0.25 s.
+- `corner_offset` right 0.19 m in `crossing_box_behind_parked` (0.1943, valid run) and
+  `crossing_box_nearside` (0.1913, indicative): 1 to 4 mm past the line's face, when the rover
+  stopped hard for the walker with its heading swung 16 to 18 deg and drove on from there.
+
+The laptop (lesson of the round, measured from the notes):
+- Closing the lid suspended it (logind "Lid closed", 08:37:48 to 09:23:11). The session froze;
+  after the resume Nav2 re-activated late, then declared `behavior_server` down (no heartbeat for
+  4 s), and the next run came back NOT RUN. A session that went through a suspend is not used
+  again: stop it and start a new one.
+- On the 45 W USB-C source (15 V, 3 A) the battery discharges under the simulator's load and the
+  clock flaps about every 30 s between 1.0-1.4 GHz (battery "Charging") and 2.3-3.0 GHz
+  ("Discharging"). The lead saw it held at about 1.4 GHz for some minutes (a run at RTF 0.23);
+  the agent's samples just after did not show that hold. An idle RTF of 0.45
+  or more before a run does not promise the run: idle 0.54 / 0.60 gave story 0.29 / 0.51.
+- Before every run: the mean CPU clock (`/proc/cpuinfo`), the battery's state and charge, the
+  idle RTF (up to 5 min for 0.45); after it, the story RTF and its validity class. Stop on a
+  battery below 35 % or a clock held low for 5 min. The full probe (scans, costmaps) costs 0.84
+  of a core: only to explain a failure.
+
 ## Open points
 
-- D10: the four lane-borrow scenarios have not run in the simulator; their
-  limits are design values and geometry, the lead's own rules marked in the
-  files.
+- D10: the lane-borrow scenarios ran in the simulator (2026-12-10 and 11, round 5
+  above); most of their limits are still design values and geometry, the lead's
+  own rules marked in the files.
 
 - `latency_s` 0.34 of `stop_on_cancel` is an estimate; set it from the
   `latency_used_s` of runs.

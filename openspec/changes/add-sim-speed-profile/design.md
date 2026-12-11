@@ -333,6 +333,12 @@ robustness map); several cycles see the same 25 Hz odometry pose without its age
 smoother limits per configured period (Jazzy headers: no time step in `applyConstraints`), so in
 sim time its limits are the configured ones divided by the RTF.
 
+Further points of the same pattern (2026-12-11, round 5, footprint and blind-zone hold in the
+stack, rates V0, laptop on a 45 W source; add-driving-scenarios, Simulator results): four laps at
+2 m/s, max / 95 %: 6.6 / 4.8 cm at an RTF of 0.41; 6.4 / 5.9, 6.4 / 5.8 and 6.6 / 5.7 cm at 0.33,
+0.34 and 0.36; the largest deviations again in the junction turns. The cause stays open (being
+measured).
+
 Decisions (lead):
 
 - The rates stay as they are: controller 10 Hz, smoother 20 Hz, local costmap 5 Hz, relay 30 Hz.
