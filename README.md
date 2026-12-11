@@ -402,31 +402,7 @@ NCAP, ISO 23374-1); the files are not those tests.
 | `park_nose_in` | A goal in perpendicular bay A2, nose in. | Stands in the bay: within 0.123 m along, 0.103 m across, 28 deg; no reversing. |
 | `park_parallel` | A goal in parallel bay P1. | Stands in the bay: within 0.17 m along, 0.073 m across, 19 deg (reversing allowed). |
 
-### Status (2026-12-11)
-
-Open targets are scenarios that describe behaviour the stack does not have yet; they are
-expected to fail until it is built.
-
-- **Lane keeping, refusals and cancel:** behaviour the stack has.
-- **Stopping for obstacles:** `low_object_in_lane` is an open target: the object is below the
-  depth scan (0.221 m above the floor) and the collision monitor's least height (0.15 m), so the
-  rover does not see it and pushes it. The other three describe behaviour the stack has.
-- **Passing:** lane borrowing is built (off by default). `oncoming_box_during_pass` is an open
-  target: the stack has no model of oncoming traffic. In `both_lanes_blocked_then_clear` the last
-  round found that a wait for the oncoming lane lasts only about 10 s before Nav2's progress
-  checker ends it, after which the rover can drive on to where no pass fits; the fix is in
-  work and not merged yet.
-- **No-pass rules:** behaviour the stack has (part of lane borrowing).
-- **Moving road users:** the stack keeps behind them or stops for them in its lane. A hard stop
-  from 2.0 m/s for a walker has tipped the rover past 5 deg for a moment, or put a corner a few
-  millimetres over the line; whether these limits or the stack should change is still open.
-- **Parking:** both are open targets. The stack drives goals along the lanes only, so the rover
-  stops on the lane beside the bay and Nav2 reports the goal as reached; they fail on the stop
-  error.
-
-The suite's last results (2026-12-11) were measured in the RoverManual drive mode. The suite
-will be run again in the speed and rate mode once PX4's speed and yaw-rate loops are tuned for
-the simulated rover, so no pass counts are given here. The measured results are in
+Measured results are kept with the design documents, not here:
 [`openspec/changes/add-driving-scenarios/`](openspec/changes/add-driving-scenarios/design.md)
 (section "Simulator results") and, for lane borrowing,
 [`openspec/changes/add-lane-borrow-pass/`](openspec/changes/add-lane-borrow-pass/design.md).
