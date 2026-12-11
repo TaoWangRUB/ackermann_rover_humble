@@ -18,8 +18,9 @@
 // and cell size): every scan of the topic is queued by the subscription and marked in the next
 // control cycle with the sensor's pose from TF at the scan's stamp (a scan without a transform
 // marks nothing), together with the costmap footprint at the rover's pose at that stamp. The
-// core asks whether the cells under the footprint (its circumscribed circle) at a pose were seen
-// within borrow_view_memory_s; while they are not, the move out stops at the commit point.
+// core asks whether every cell under the costmap footprint's area (the padded polygon at the
+// pose's heading) was seen within borrow_view_memory_s; while it is not, the move out stops at
+// the commit point.
 #ifndef FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 #define FRENET_PURSUIT_CONTROLLER__FRENET_PURSUIT_CONTROLLER_HPP_
 
@@ -87,6 +88,8 @@ private:
   bool touches(double x, double y, double yaw, const std::vector<geometry_msgs::msg::Point> & fp);
   /// Marks the scans queued since the last cycle in the seen space (D17).
   void markQueuedScans();
+  /// The view footprint placed with base_link at (x, y, yaw) of the costmap frame, in view_polygon_.
+  void placeFootprint(double x, double y, double yaw);
   /// The view check of this cycle (D17): empty without the rule; else whether the seen space covers
   /// the footprint at a pose (path frame, through this cycle's path -> costmap transform).
   ViewFn viewCheck(double t_now);
@@ -138,8 +141,11 @@ private:
   std::mutex scan_mutex_;
   std::deque<QueuedScan> scan_queue_;
   SeenSpace seen_;
-  // The footprint's circumscribed radius (for a circle footprint its radius).
-  double view_radius_{0.22};
+  // The costmap's footprint (padded) around base_link, and the same placed at a pose in the
+  // costmap frame (placeFootprint; scratch, control thread only): the view rule checks and marks
+  // the cells under its area.
+  std::vector<Point2> view_footprint_;
+  std::vector<Point2> view_polygon_;
   // Wall time of marking one scan, the last one and the largest (microseconds, for the log).
   double mark_us_last_{0.0};
   double mark_us_max_{0.0};

@@ -149,6 +149,86 @@ void SeenSpace::markCircle(double cx, double cy, double radius, double t)
   }
 }
 
+template<typename Visit>
+bool SeenSpace::forEachPolygonCell(const std::vector<Point2> & polygon, Visit && visit) const
+{
+  const std::size_t n = polygon.size();
+  if (n < 3) {
+    return true;
+  }
+  constexpr double kEps = 1e-9;
+  double xmin = std::numeric_limits<double>::infinity();
+  double xmax = -xmin;
+  for (const auto & p : polygon) {
+    xmin = std::min(xmin, p.x);
+    xmax = std::max(xmax, p.x);
+  }
+  // Columns whose x interval overlaps the polygon's by more than a hair (positive area).
+  for (std::int32_t i = cellOf(xmin); i * res_ < xmax - kEps; ++i) {
+    const double xa = i * res_;
+    const double xb = (i + 1) * res_;
+    if (xb <= xmin + kEps) {
+      continue;
+    }
+    // The y extent of the polygon within the column: its vertices inside the column and its edges'
+    // crossings of the column's two sides.
+    double ymin = std::numeric_limits<double>::infinity();
+    double ymax = -ymin;
+    for (std::size_t k = 0; k < n; ++k) {
+      const Point2 & a = polygon[k];
+      const Point2 & b = polygon[(k + 1) % n];
+      if (a.x >= xa && a.x <= xb) {
+        ymin = std::min(ymin, a.y);
+        ymax = std::max(ymax, a.y);
+      }
+      for (const double xl : {xa, xb}) {
+        if ((a.x - xl) * (b.x - xl) < 0.0) {
+          const double y = a.y + (b.y - a.y) * (xl - a.x) / (b.x - a.x);
+          ymin = std::min(ymin, y);
+          ymax = std::max(ymax, y);
+        }
+      }
+    }
+    if (!(ymax > ymin)) {
+      continue;
+    }
+    for (std::int32_t j = cellOf(ymin); j * res_ < ymax - kEps; ++j) {
+      if ((j + 1) * res_ <= ymin + kEps) {
+        continue;
+      }
+      if (!visit(i, j)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+int SeenSpace::markPolygon(const std::vector<Point2> & polygon, double t)
+{
+  if (slots_.empty()) {
+    return 0;
+  }
+  int written = 0;
+  forEachPolygonCell(polygon, [&](std::int32_t i, std::int32_t j) {
+      mark(i, j, t);
+      ++written;
+      return true;
+    });
+  return written;
+}
+
+bool SeenSpace::polygonSeen(
+  const std::vector<Point2> & polygon, double t_now, double memory_s) const
+{
+  if (slots_.empty() || polygon.size() < 3) {
+    return false;
+  }
+  return forEachPolygonCell(polygon, [&](std::int32_t i, std::int32_t j) {
+             return cellSeen(i, j, t_now, memory_s);
+           });
+}
+
 bool SeenSpace::seen(double x, double y, double t_now, double memory_s) const
 {
   return !slots_.empty() && cellSeen(cellOf(x), cellOf(y), t_now, memory_s);

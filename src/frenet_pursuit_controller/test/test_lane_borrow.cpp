@@ -2650,6 +2650,7 @@ int bothLanesOnTheArcWithTheCamera(
   for (const auto & [k, n] : ended) {
     how += " " + k + ": " + std::to_string(n) + ";";
   }
+  std::printf("[%s both] camera near limit %.2f m\n", tag.c_str(), cam.near_m);
   std::printf("[%s both] D17+D16: %d runs, corners up to %+.3f m, body %s from the boxes; ended "
     "by%s before both rules the body left the own lane in %d of %d runs\n", tag.c_str(), runs,
     corner_max, clearanceText(body_min).c_str(), how.c_str(), old_out, runs);
@@ -2669,9 +2670,11 @@ struct ViewPassCase
   /// face; cut_near), or all of it (cut_all).
   camera::CutFn cut_near;
   camera::CutFn cut_all;
-  /// With the nominal camera the stretch comes into view in every run (false: on the forward
-  /// lane's half circle a cell at the oncoming lane's inner edge beside the box may stay unseen,
-  /// Findings 16, and the rover then waits at the commit point).
+  /// With the nominal camera and the view checked on a circle (the rule before 2026-12-11, the
+  /// variants) the stretch comes into view in every run (false: on the forward lane's half circle
+  /// a cell at the oncoming lane's inner edge beside the box may stay unseen under the circle,
+  /// Findings 16, and the rover then waits at the commit point). Checked on the footprint's area
+  /// (the plugin's rule) it comes into view in every case (Findings 19 (c)).
   bool always_seen{true};
 };
 
@@ -2745,12 +2748,13 @@ void viewPasses(
           start_min = std::min(start_min, gs);
           start_max = std::max(start_max, gs);
         }
-        // The stretch is seen in these cases with the view checked on a 0.234 m circle (the
-        // stack's circle before 2026-12-11) or on the footprint's own cells; with the plugin's
-        // rule for a polygon, its circumscribed circle (0.318 m), it is never seen and the rover
-        // waits at the commit point in every case (design Findings 19).
-        const bool seen_case = c.always_seen &&
-          (cam.footprint_cells || cam.footprint_radius_m <= 0.25);
+        // The stretch is seen in these cases with the view checked on the footprint's area (the
+        // plugin's rule since 2026-12-11) or on a circle of at most 0.25 m (the stack's 0.234 m
+        // circle before); with the footprint's circumscribed circle (0.318 m, the rule as first
+        // built for the polygon) it is never seen and the rover waits at the commit point in every
+        // case (design Findings 19).
+        const bool seen_case = cam.view_circle_radius_m <= 0.0 ||
+          (c.always_seen && cam.view_circle_radius_m <= 0.25);
         if (seen_case) {
           EXPECT_TRUE(p.r.finished);
         }
@@ -2777,6 +2781,7 @@ void viewPasses(
         EXPECT_FALSE(offRoad(off));
       }
     }
+    std::printf("[%s view pass] camera near limit %.2f m\n", tag.c_str(), cam.near_m);
     std::printf("[%s view pass] %s: %d of %d pass (without the rule %d) | gap at the first "
       "confirming plan %s..%s m, at the borrow start %s..%s m | %d waited for the view, %d stood "
       "at the commit point (up to %.2f s), body corner while the view was missing up to %s m | "
@@ -2841,15 +2846,6 @@ void viewMissing(
           // The whole oncoming lane cut until then: the first poses of the move out, beside the
           // rover by now, were never in the scan and cannot be seen from the commit point.
           ok += !p.r.finished && p.view_cleared == 0 ? 1 : 0;
-        } else if (late > 0.0 && (!c.always_seen || obstacles::circumscribedRadius() > 0.25) &&
-          !p.r.finished)
-        {
-          // With the footprint's circumscribed circle (0.318 m) the view never clears, also on the
-          // straight and the backward lane's half circle (design Findings 19).
-          // The forward lane's half circle: the stretch's cells at the oncoming lane's inner edge
-          // stay outside the scan from the commit point (Findings 16): the rover keeps waiting.
-          EXPECT_EQ(p.view_cleared, 0);
-          EXPECT_LE(p.max_corner, kCentreLineFace);
         } else if (late > 0.0) {
           EXPECT_GE(p.stood_for_view_s, late - 1e-6);
           EXPECT_EQ(p.view_cleared, 1);
@@ -2867,6 +2863,8 @@ void viewMissing(
         }
       }
     }
+    std::printf("[%s %s%s] camera near limit %.2f m\n", tag.c_str(), late > 0.0 ? "view late" :
+      "never seen", all ? ", all cut" : "", camera::CameraParams().near_m);
     std::printf("[%s %s%s] %s: %d of %d as required | commit point %s..%s m before the near face | "
       "stood %.1f..%.1f s, creep up to %.4f m | body corner while the view was missing up to %s m "
       "| body %s from the box\n", tag.c_str(), late > 0.0 ? "view late" : "never seen",
@@ -2940,6 +2938,52 @@ TEST(LaneBorrowView, SeenSpaceMarksAndForgets)
   f.markCircle(13.0, 5.0, 0.22, 1.0);
   EXPECT_FALSE(f.circleSeen(5.0, 5.0, 0.22, 1.0, 30.0));
   EXPECT_TRUE(f.circleSeen(13.0, 5.0, 0.22, 1.0, 30.0));
+  // The footprint's area (the view rule's cells since 2026-12-11): every cell whose square overlaps
+  // the polygon, inside as well as along its edges; a cell it only touches does not count.
+  using frenet_pursuit_controller::Point2;
+  const auto rect = [](double x, double y, double yaw) {
+      const double c = std::cos(yaw), sn = std::sin(yaw);
+      const double px[4] = {0.287, 0.287, -0.116, -0.116};
+      const double py[4] = {0.137, -0.137, -0.137, 0.137};
+      std::vector<Point2> v;
+      for (int i = 0; i < 4; ++i) {
+        v.push_back({x + c * px[i] - sn * py[i], y + sn * px[i] + c * py[i]});
+      }
+      return v;
+    };
+  SeenSpace q(0.05, 160);
+  // Along the grid, base_link at (5.017, 5.0): x 4.901 .. 5.304 -> 9 columns (4.90 .. 5.35), y
+  // 4.863 .. 5.137 -> 6 rows (4.85 .. 5.15): 54 cells.
+  EXPECT_EQ(q.markPolygon(rect(5.017, 5.0, 0.0), 0.0), 54);
+  EXPECT_TRUE(q.polygonSeen(rect(5.017, 5.0, 0.0), 0.0, 30.0));
+  EXPECT_TRUE(q.seen(5.1, 5.0, 0.0, 30.0));         // a cell inside, not on an edge
+  EXPECT_FALSE(q.seen(5.33, 5.18, 0.0, 30.0));      // beside it
+  // Exactly on cell boundaries (x 4.90 .. 5.30 with front 0.30 / rear 0.10): the cells it only
+  // touches are not counted.
+  SeenSpace q2(0.05, 160);
+  EXPECT_EQ(q2.markPolygon({{4.90, 4.90}, {5.30, 4.90}, {5.30, 5.10}, {4.90, 5.10}}, 0.0), 8 * 4);
+  // One unseen cell inside the area makes the pose unseen; the circumscribed circle asks for more.
+  SeenSpace q3(0.05, 160);
+  q3.markPolygon(rect(5.0, 5.0, 0.4), 0.0);
+  EXPECT_TRUE(q3.polygonSeen(rect(5.0, 5.0, 0.4), 0.0, 30.0));
+  EXPECT_FALSE(q3.polygonSeen(rect(5.05, 5.0, 0.4), 0.0, 30.0));
+  EXPECT_FALSE(q3.circleSeen(5.0, 5.0, 0.318, 0.0, 30.0));
+  // Its cost: the check of one pose (most of its cells seen), and the marking of one.
+  std::vector<double> pq;
+  SeenSpace q4(0.05, 160);
+  for (int i = 0; i < 2000; ++i) {
+    q4.markPolygon(rect(5.0 + 0.003 * i, 5.0, 0.001 * i), 0.0);
+  }
+  bool any = false;
+  for (int i = 0; i < 2000; ++i) {
+    const double c0 = threadCpuUs();
+    any = q4.polygonSeen(rect(5.0 + 0.003 * i, 5.0, 0.001 * i), 0.0, 30.0) || any;
+    pq.push_back(threadCpuUs() - c0);
+  }
+  EXPECT_TRUE(any);
+  const Stats sq = summarise(pq);
+  std::printf("[seen space] the footprint's area at one pose: CPU mean %.2f us, p95 %.2f us, max "
+    "%.1f us\n", sq.mean, sq.p95, sq.max);
   // The cost of one scan of the camera that sees nothing within 2.5 m (the most cells).
   SeenSpace bench(0.05, 160);
   std::vector<double> us;
@@ -3633,12 +3677,14 @@ TEST_F(LaneBorrowSimSpeed, DISABLED_CommitPointMarginSweep)
   }
 }
 
-// Variants (run by hand): (1) the view check counting only the cells whose centre lies in the
-// footprint circle (not the plugin's rule), single box at both settings; (2) the whole oncoming
-// lane cut until the rover has stood 3 s at the commit point, then the nominal camera.
+// Variants (run by hand): (1) the view check on the footprint's circumscribed circle counting only
+// the cells whose centre lies in it (not the plugin's rule), single box at both settings; (2) the
+// whole oncoming lane cut until the rover has stood 3 s at the commit point, then the nominal
+// camera.
 TEST_F(LaneBorrowSimSpeed, DISABLED_ViewVariants)
 {
   camera::CameraParams centre_in;
+  centre_in.view_circle_radius_m = obstacles::circumscribedRadius();
   centre_in.cells_centre_in = true;
   viewPasses("rover, cell centres in the circle",
     [](unsigned seed, double period) {return measuredPlant(seed, period);}, {1u, 2u, 3u},
@@ -3648,18 +3694,19 @@ TEST_F(LaneBorrowSimSpeed, DISABLED_ViewVariants)
     {1u}, 3.0, true);
   viewMissing("sim", simSpeed, {1u}, 3.0, true);
 }
-// The view rule with the footprint (G6, by hand): the plugin's rule (the footprint's circumscribed
-// circle, 0.318 m) is the regular test; here two variants: the cells of the footprint rectangle
-// itself, and the circle of the stack's footprint before 2026-12-11 (0.234 m).
+// The view rule with the footprint (G6, by hand): the plugin's rule (the footprint's area) is the
+// regular test; here two variants: the footprint's circumscribed circle (0.318 m, the rule as
+// first built for the polygon, which never saw the stretch, Findings 19 (c)), and the circle of
+// the stack's footprint before 2026-12-11 (0.234 m).
 TEST_F(LaneBorrowSimSpeed, DISABLED_ViewWithTheFootprint)
 {
-  camera::CameraParams rect;
-  rect.footprint_cells = true;
+  camera::CameraParams circumscribed;
+  circumscribed.view_circle_radius_m = obstacles::circumscribedRadius();
   camera::CameraParams old_circle;
-  old_circle.footprint_radius_m = 0.234;
+  old_circle.view_circle_radius_m = 0.234;
   const auto rover = [](unsigned seed, double period) {return measuredPlant(seed, period);};
-  viewPasses("rover, footprint cells", rover, {1u, 2u, 3u}, rect);
-  viewPasses("sim, footprint cells", simSpeed, {1u, 2u, 3u}, rect);
+  viewPasses("rover, circumscribed circle", rover, {1u, 2u, 3u}, circumscribed);
+  viewPasses("sim, circumscribed circle", simSpeed, {1u, 2u, 3u}, circumscribed);
   viewPasses("rover, circle 0.234 m", rover, {1u, 2u, 3u}, old_circle);
   viewPasses("sim, circle 0.234 m", simSpeed, {1u, 2u, 3u}, old_circle);
 }
@@ -3694,19 +3741,19 @@ TEST_F(LaneBorrowSimSpeed, DISABLED_WhereTheStretchIsNotSeen)
           continue;
         }
         const CartesianState q = traj.cartesian(ref, s);
-        if (cam->inView(q.x, q.y, t)) {
+        if (cam->inView(q.x, q.y, t, q.theta)) {
           continue;
         }
         std::string cells;
         int n = 0;
         const double r = obstacles::circumscribedRadius();
+        const obstacles::Rect fr = obstacles::footprintRect({q.x, q.y, q.theta});
         for (double x = std::floor((q.x - r) / 0.05) * 0.05; x <= q.x + r; x += 0.05) {
           for (double y = std::floor((q.y - r) / 0.05) * 0.05; y <= q.y + r; y += 0.05) {
             const double cx = x + 0.025;
             const double cy = y + 0.025;
-            const double dx = std::max({x - q.x, 0.0, q.x - (x + 0.05)});
-            const double dy = std::max({y - q.y, 0.0, q.y - (y + 0.05)});
-            if (dx * dx + dy * dy >= r * r || cam->seenSpace().seen(cx, cy, t, 30.0)) {
+            const obstacles::Rect cell{cx, cy, 0.0, 0.025, 0.025};
+            if (!obstacles::overlap(fr, cell) || cam->seenSpace().seen(cx, cy, t, 30.0)) {
               continue;
             }
             ++n;

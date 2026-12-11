@@ -126,18 +126,15 @@ controller_server:
                                     # the obstacle's picture growing by a cell, plus the largest
                                     # tracking error in a pass plus what the footprint can cut
                                     # between two check poses, see the change's design (D12)
-      borrow_view_scan_topic: ""    # the view rule (D17); "" = none (the default: unseen space
-                                    # counts as free; not on by default because on the forward
-                                    # lane's half circles the oncoming lane's inner edge beside
-                                    # the obstacle stays outside the +-40 degree scan in some
-                                    # runs, and the rover then waits at the lane edge; see the
-                                    # change's design). With a topic (e.g. "/scan") a pass
-                                    # leaves the own lane only once this scan has
+      borrow_view_scan_topic: "/scan"  # the view rule (D17), on with lane borrowing; "" switches
+                                    # it off (unseen space then counts as free). A pass leaves
+                                    # the own lane only once this scan has
                                     # seen the space it moves into: every pose of the move out
                                     # whose body is outside the own lane, up to the own lane's
                                     # first contact + borrow_view_beyond_contact_m, needs every
-                                    # cell under the costmap footprint there (its circumscribed
-                                    # circle) seen within borrow_view_memory_s. Until then the
+                                    # cell under the costmap footprint's area there (the padded
+                                    # polygon at the pose's heading, inside as well as along its
+                                    # edges) seen within borrow_view_memory_s. Until then the
                                     # same move out stops at the commit point (the last station
                                     # with the stopped body inside the own lane, less
                                     # borrow_view_stop_margin_m) and the rover waits there while
@@ -145,8 +142,8 @@ controller_server:
                                     # costmap's frame and cell size, every scan marking the cells
                                     # along its rays up to the hit (its cell included) or up to
                                     # borrow_view_max_range_m (+inf), with the sensor pose from TF
-                                    # at the scan's stamp, and the footprint where the rover stood
-                                    # then; NaN, -inf and returns nearer than range_min mark
+                                    # at the scan's stamp, and the footprint's area where the
+                                    # rover stood then; NaN, -inf and returns nearer than range_min mark
                                     # nothing, a scan without a transform marks nothing
       borrow_view_max_range_m: 2.5  # rays mark at most this far from the sensor (the local
                                     # costmap's obstacle_max_range: beyond it an obstacle would not

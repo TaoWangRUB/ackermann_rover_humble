@@ -190,11 +190,10 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
             "must be in (0, 1]");
   }
   // The view rule (D17): a pass leaves the own lane only once this scan has seen the space it
-  // moves into (a memory of seen space); until then it stops at the commit point. Empty (the
-  // default): no rule. Not on by default: on the forward lane's half circles the oncoming lane's
-  // inner edge beside the obstacle stays outside the +-40 degree scan in some runs, and the rover
-  // then waits at the commit point (design D17, Findings 16).
-  view_scan_topic_ = declareAndGet(node, p + "borrow_view_scan_topic", std::string(""));
+  // moves into (a memory of seen space, checked on the cells under the costmap footprint's area);
+  // until then it stops at the commit point. On by default with lane borrowing (/scan, the depth
+  // camera's scan); empty: no rule (design D17).
+  view_scan_topic_ = declareAndGet(node, p + "borrow_view_scan_topic", std::string("/scan"));
   view_max_range_m_ = declareAndGet(node, p + "borrow_view_max_range_m", 2.5);
   view_memory_s_ = declareAndGet(node, p + "borrow_view_memory_s", 30.0);
   lb.view_beyond_contact_m = declareAndGet(node, p + "borrow_view_beyond_contact_m",
@@ -381,12 +380,6 @@ void FrenetPursuitController::markQueuedScans()
   if (todo.empty()) {
     return;
   }
-  // The footprint's circumscribed circle around base_link (for a circle footprint its radius).
-  double max_dist = 0.0;
-  for (const auto & q : costmap_ros_->getRobotFootprint()) {
-    max_dist = std::max(max_dist, std::hypot(q.x, q.y));
-  }
-  view_radius_ = max_dist;
   const std::string frame = costmap_ros_->getGlobalFrameID();
   const std::string base = costmap_ros_->getBaseFrameID();
   std::deque<QueuedScan> retry;
@@ -407,8 +400,9 @@ void FrenetPursuitController::markQueuedScans()
       const double t = rclcpp::Time(m.header.stamp, clock_->get_clock_type()).seconds();
       seen_.markScan(rays, sensor.transform.translation.x, sensor.transform.translation.y,
         yawOf(sensor.transform.rotation), view_max_range_m_, t);
-      seen_.markCircle(rover.transform.translation.x, rover.transform.translation.y, view_radius_,
-        t);
+      placeFootprint(rover.transform.translation.x, rover.transform.translation.y,
+        yawOf(rover.transform.rotation));
+      seen_.markPolygon(view_polygon_, t);
       mark_us_last_ = std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - t0).count();
       mark_us_max_ = std::max(mark_us_max_, mark_us_last_);
@@ -431,11 +425,23 @@ ViewFn FrenetPursuitController::viewCheck(double t_now)
   if (!params_.borrow.enabled || view_scan_topic_.empty()) {
     return ViewFn();
   }
-  return [this, t_now](double x, double y, double) {
+  return [this, t_now](double x, double y, double yaw) {
            const double wx = tf_x_ + tf_cos_ * x - tf_sin_ * y;
            const double wy = tf_y_ + tf_sin_ * x + tf_cos_ * y;
-           return seen_.circleSeen(wx, wy, view_radius_, t_now, view_memory_s_);
+           placeFootprint(wx, wy, yaw + tf_yaw_);
+           return seen_.polygonSeen(view_polygon_, t_now, view_memory_s_);
          };
+}
+
+void FrenetPursuitController::placeFootprint(double x, double y, double yaw)
+{
+  const double c = std::cos(yaw);
+  const double s = std::sin(yaw);
+  view_polygon_.resize(view_footprint_.size());
+  for (std::size_t i = 0; i < view_footprint_.size(); ++i) {
+    const Point2 & q = view_footprint_[i];
+    view_polygon_[i] = {x + c * q.x - s * q.y, y + s * q.x + c * q.y};
+  }
 }
 
 void FrenetPursuitController::cleanup()
@@ -615,6 +621,13 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
   // borrow confirmation and the seen space's memory count on the node clock (sim time in a
   // simulation).
   if (view_rule) {
+    // The costmap's footprint (padded; for a circle footprint its polygon) around base_link: the
+    // cells under its area at a pose are the ones the view check asks for, and where the rover
+    // stood when a scan was taken they count as seen (its own place is free).
+    view_footprint_.clear();
+    for (const auto & q : costmap_ros_->getRobotFootprint()) {
+      view_footprint_.push_back({q.x, q.y});
+    }
     markQueuedScans();
   }
   const ViewFn in_view_fn = viewCheck(t_call);

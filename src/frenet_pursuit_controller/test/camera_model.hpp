@@ -3,7 +3,7 @@
 // (D17, seen_space.hpp).
 //
 // The simulator's sensor chain (2026-12-10): the depth camera 0.198 m ahead of base_link (30 Hz,
-// near clip 0.3 m), depthimage_to_laserscan to /scan (-39.9 .. +40.0 degrees, 640 rays), the
+// near clip 0.3 m, being set to 0.15 m, the D435i's least depth at 640 x 480), depthimage_to_laserscan to /scan (-39.9 .. +40.0 degrees, 640 rays), the
 // local costmap's ObstacleLayer marking hits up to obstacle_max_range 2.5 m and updating at 5 Hz
 // of wall time (every second cycle of the 10 Hz controller loop). Model: a scan every
 // scan_period_s of plant time from the true pose (rays cast against the boxes present, the
@@ -12,8 +12,11 @@
 // (called by the harness) marks the cell of every hit of the newest scan within mark_range_m of
 // the sensor. Marks stay once made (the boxes do not move; nothing clears them). The seen space is
 // the plugin's: every scan, queued, is marked at the next control cycle (updateSeen) with the
-// sensor's pose and the footprint circle where base_link stood when it was taken; the view check
-// asks whether the cells under the footprint circle at a pose were seen within view_memory_s.
+// sensor's pose and the costmap footprint (the padded rectangle) where base_link stood when it was
+// taken; the view check asks whether every cell under the footprint's area at a pose (at its
+// heading) was seen within view_memory_s, with the plugin's code (SeenSpace::polygonSeen). The
+// camera's near limit (near_m, default 0.15 m) is a setting: CAMERA_NEAR_M in the environment
+// changes it for runs by hand (the D17 gates gave the same tables at 0.30 and 0.15 m, 2026-12-11).
 // A cut (a region the camera cannot see into) turns every ray that would enter it before its hit
 // into NaN: the camera "cut so that it cannot see" the oncoming lane.
 #ifndef FRENET_PURSUIT_CONTROLLER__TEST__CAMERA_MODEL_HPP_
@@ -21,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -44,27 +48,40 @@ struct CameraParams
   double angle_min_rad{-39.9 * M_PI / 180.0};
   double angle_max_rad{40.0 * M_PI / 180.0};
   int rays{640};
-  double near_m{0.3};
+  /// Hits nearer than this give no depth (NaN): the D435i's least depth at 640 x 480, 0.15 m
+  /// (the simulated camera's near clip was 0.3 m until the lead set it to 0.15 m).
+  double near_m{nearDefault()};
   double mark_range_m{2.5};
   double scan_period_s{1.0 / 30.0};
   /// The seen space (the plugin's parameters): rays mark up to view_max_range_m, a cell counts as
   /// seen for view_memory_s, the footprint's circle, the costmap's cell size and window.
   double view_max_range_m{2.5};
   double view_memory_s{30.0};
-  /// The footprint's circumscribed radius, as the plugin takes it for the view (its farthest
-  /// vertex).
-  double footprint_radius_m{obstacles::circumscribedRadius()};
   double resolution_m{0.05};
   int window_cells{160};
   /// A region the camera cannot see into (empty: none).
   CutFn cut;
-  /// A variant of the view check (not the plugin's): a cell counts as under the footprint only if
-  /// its centre lies inside the circle (the plugin: every cell the circle overlaps).
+  /// A variant of the view check (not the plugin's since 2026-12-11): a circle of this radius
+  /// around base_link instead of the footprint's area, for the check and for the rover's own place
+  /// (the plugin's rule before: the footprint's circumscribed circle, 0.318 m; 0.234 m with the
+  /// stack's footprint before). 0: the plugin's rule.
+  double view_circle_radius_m{0.0};
+  /// With the circle variant: a cell counts as under the circle only if its centre lies inside it
+  /// (else every cell the circle overlaps).
   bool cells_centre_in{false};
-  /// A variant of the view check (not the plugin's): the cells the footprint rectangle itself
-  /// overlaps at the pose's heading (the plugin: its circumscribed circle).
-  bool footprint_cells{false};
+
+  static double nearDefault()
+  {
+    return std::getenv("CAMERA_NEAR_M") ? std::atof(std::getenv("CAMERA_NEAR_M")) : 0.15;
+  }
 };
+
+/// The costmap footprint's vertices with base_link at (x, y, yaw), as the plugin places them.
+inline std::vector<frenet_pursuit_controller::Point2> footprintPolygon(double x, double y, double yaw)
+{
+  const auto v = obstacles::footprintVertices(x, y, yaw);
+  return {v.begin(), v.end()};
+}
 
 /// Distance along the ray (ox, oy) + t (dx, dy), t >= 0, to the rectangle, or +inf.
 inline double rayToRect(double ox, double oy, double dx, double dy, const obstacles::Rect & r)
@@ -232,7 +249,11 @@ public:
     const int n = static_cast<int>(queued_.size());
     for (const auto & q : queued_) {
       seen_.markScan(q.rays, q.sensor.x, q.sensor.y, q.sensor.yaw, p_.view_max_range_m, q.t);
-      seen_.markCircle(q.base.x, q.base.y, p_.footprint_radius_m, q.t);
+      if (p_.view_circle_radius_m > 0.0) {
+        seen_.markCircle(q.base.x, q.base.y, p_.view_circle_radius_m, q.t);
+      } else {
+        seen_.markPolygon(footprintPolygon(q.base.x, q.base.y, q.base.yaw), q.t);
+      }
     }
     queued_.clear();
     return n;
@@ -241,28 +262,18 @@ public:
   const obstacles::Grid & costmap() const {return costmap_;}
   const frenet_pursuit_controller::SeenSpace & seenSpace() const {return seen_;}
 
-  /// The view rule's check at time now: the cells under the footprint circle at (x, y) were seen.
+  /// The view rule's check at time now: every cell under the footprint's area at (x, y, yaw) was
+  /// seen (or, with the circle variant, under the circle at (x, y)).
   bool inView(double x, double y, double now, double yaw = 0.0) const
   {
-    if (p_.footprint_cells) {
-      const obstacles::Rect fr = obstacles::footprintRect({x, y, yaw});
-      const double res = p_.resolution_m;
-      const double r = obstacles::circumscribedRadius();
-      for (double cx = (std::floor((x - r) / res) + 0.5) * res; cx <= x + r; cx += res) {
-        for (double cy = (std::floor((y - r) / res) + 0.5) * res; cy <= y + r; cy += res) {
-          const obstacles::Rect cell{cx, cy, 0.0, 0.5 * res, 0.5 * res};
-          if (obstacles::overlap(fr, cell) && !seen_.seen(cx, cy, now, p_.view_memory_s)) {
-            return false;
-          }
-        }
-      }
-      return true;
+    if (p_.view_circle_radius_m <= 0.0) {
+      return seen_.polygonSeen(footprintPolygon(x, y, yaw), now, p_.view_memory_s);
     }
     if (!p_.cells_centre_in) {
-      return seen_.circleSeen(x, y, p_.footprint_radius_m, now, p_.view_memory_s);
+      return seen_.circleSeen(x, y, p_.view_circle_radius_m, now, p_.view_memory_s);
     }
     const double res = p_.resolution_m;
-    const double r = p_.footprint_radius_m;
+    const double r = p_.view_circle_radius_m;
     for (double cx = (std::floor((x - r) / res) + 0.5) * res; cx <= x + r; cx += res) {
       for (double cy = (std::floor((y - r) / res) + 0.5) * res; cy <= y + r; cy += res) {
         if ((cx - x) * (cx - x) + (cy - y) * (cy - y) <= r * r &&

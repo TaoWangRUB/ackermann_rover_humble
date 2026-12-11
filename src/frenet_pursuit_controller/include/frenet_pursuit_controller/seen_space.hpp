@@ -15,12 +15,22 @@
 // anything: a cell n cells away from a kept one takes over its slot, and a query of a cell whose
 // slot holds another cell finds it not seen. With n cells of the costmap's width the memory covers
 // the costmap's rolling window around the rover. All memory is allocated by configure().
+//
+// The footprint (D17 as built 2026-12-11): the view check asks for every cell whose square
+// overlaps the area of the costmap's footprint polygon at a pose (not only the cells along its
+// edges: a pass must not start into space of which only an outline was seen), and a scan marks the
+// same cells where the rover stood when it was taken (the rover's own place is free). The cells are
+// found column by column: the polygon clipped to the column's x interval, its y extent there, the
+// cells of the column within it. Exact for a convex polygon (the stack's rectangle); for a
+// non-convex one the cells between its lowest and highest point in each column, a superset.
 #ifndef FRENET_PURSUIT_CONTROLLER__SEEN_SPACE_HPP_
 #define FRENET_PURSUIT_CONTROLLER__SEEN_SPACE_HPP_
 
 #include <cstdint>
 #include <limits>
 #include <vector>
+
+#include "frenet_pursuit_controller/reference_line.hpp"
 
 namespace frenet_pursuit_controller
 {
@@ -54,13 +64,19 @@ public:
   /// Returns the number of cells written.
   int markScan(
     const ScanRays & scan, double sx, double sy, double syaw, double max_range, double t);
-  /// Marks every cell whose square overlaps the circle (the rover's own footprint where it stands).
+  /// Marks every cell whose square overlaps the circle.
   void markCircle(double cx, double cy, double radius, double t);
+  /// Marks every cell whose square overlaps the polygon's area (the rover's own footprint where it
+  /// stood; vertices in the grid frame, either orientation). Returns the number of cells marked.
+  int markPolygon(const std::vector<Point2> & polygon, double t);
 
   /// The cell holding (x, y) was seen within memory_s before t_now.
   bool seen(double x, double y, double t_now, double memory_s) const;
   /// Every cell whose square overlaps the circle was seen within memory_s before t_now.
   bool circleSeen(double cx, double cy, double radius, double t_now, double memory_s) const;
+  /// Every cell whose square overlaps the polygon's area was seen within memory_s before t_now
+  /// (false for fewer than three vertices).
+  bool polygonSeen(const std::vector<Point2> & polygon, double t_now, double memory_s) const;
 
 private:
   struct Slot
@@ -76,6 +92,10 @@ private:
   const Slot & slot(std::int32_t i, std::int32_t j) const;
   void mark(std::int32_t i, std::int32_t j, double t);
   bool cellSeen(std::int32_t i, std::int32_t j, double t_now, double memory_s) const;
+  /// Calls visit(i, j) for every cell whose square overlaps the polygon's area (see the top of
+  /// this file) until visit returns false; returns false then, else true.
+  template<typename Visit>
+  bool forEachPolygonCell(const std::vector<Point2> & polygon, Visit && visit) const;
   /// Marks the cells the segment from (x0, y0) to (x1, y1) passes through, both end cells included.
   int markSegment(double x0, double y0, double x1, double y1, double t);
 
