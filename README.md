@@ -297,6 +297,143 @@ tmux kill-session -t host
 
 > **Note:** Edit `src/rover_monitor/config/publisher.yaml` to set `broker_host` to the host machine IP before deploying to Jetson.
 
+## Driving Scenarios (Simulator Verification)
+
+The `driving_scenarios` package drives the simulated rover through scripted situations on the
+hall course and checks each drive against stated limits, measured on Gazebo's true pose of the
+rover. The real stack stays in the loop: Gazebo, PX4 SITL, Nav2 with the lane controller,
+RTAB-Map and the course localizer. The runner only sends and cancels goals, gives the localizer
+a start position, arms and disarms PX4, and adds, moves or removes boxes. It refuses to run
+without Gazebo's pose feed, so it never drives a real rover.
+
+The hall course is a small model road, about 1:9 of a real one: a loop with one 0.40 m lane in
+each direction and two half circles, a cross road with junctions J1 and J2, and parking bays.
+Other road users (cars, walkers) are boxes, and their speeds are divided by 9 as well (the
+rover's 2.0 m/s stands for about 65 km/h).
+
+### Running
+
+On the host, with the dev container running and the workspace built in it (see Docker Image
+Usage above):
+
+```bash
+# One scenario. With no session running, it starts a simulator session that fits the
+# scenario (speed profile, lane borrowing, start place) and leaves it running afterwards.
+./scripts/run_scenario.sh lane_keep_lap
+
+# A running session that does not fit the scenario is left alone (nothing runs);
+# --fresh restarts it with the options the scenario needs.
+./scripts/run_scenario.sh pass_box_on_arc --fresh
+
+# Every scenario, in name order, restarting the session where needed; one summary line
+# per scenario, and the session is stopped at the end.
+./scripts/run_scenario.sh --all --fresh --stop-after
+
+# A session by hand (hall course, headless, ROS domain 78), and stopping it.
+./scripts/start_sim_session.sh
+./scripts/stop_sim_session.sh
+```
+
+Each run writes `result.json` (every verdict with its measured value and limit, the stack's
+parameters, the git commit) and `samples.csv` (the true pose at 20 Hz of sim time) to
+`${XDG_RUNTIME_DIR:-/tmp}/sim_session_78/scenarios/<name>_<date>_<time>/`. A run ends as PASS
+(exit code 0), FAIL (1), ABORTED (2: the runner stopped the rover, for example on a tilt above
+15 deg or an act's time-out) or NOT RUN (3: it could not start); the script exits with the
+worst. Whatever happens, the runner cancels the goal, disarms PX4 and removes its boxes.
+
+- **Drive mode.** The simulator session drives in PX4's speed and rate mode (Rover Speed Rate:
+  the stack sends a speed and a yaw rate, PX4 closes both loops) unless it is started with
+  `--drive-mode manual` (RoverManual, the open-loop mode the real rover boots into). The drive
+  mode is not part of a scenario's fit: a run uses the session's mode, and every result names it
+  (`drive_mode` in `result.json`). For a RoverManual run, start the session yourself with
+  `--drive-mode manual` and the options the scenario needs; sessions that `run_scenario.sh`
+  starts or restarts use the default.
+- **Speed profile.** Each scenario says which speeds its limits are for: `rover` (the real
+  rover's 0.30 m/s; the six first scenarios, kept as a regression set) or `sim` (the simulator's
+  profile, lanes at up to 2.0 m/s). `run_scenario.sh` starts the session with the profile the
+  scenario names (`--rover-speed` for `rover`).
+- **Lane borrowing** (passing a blocked lane through the oncoming lane) is off in a session
+  unless started with `--lane-borrow`; the scenarios that need it say so, and `run_scenario.sh`
+  starts their session with it.
+
+### The scenarios
+
+Most scenarios also check, from start to end: the goal is reached within 0.10 m along and
+0.089 m across its target and 20 deg in heading; the rover never drives more than 0.02 m
+backwards; its course position stays confirmed; roll and pitch stay within 5 deg. The table
+gives the limits particular to each. Distances to the lane centre are taken at the rear axle
+centre (`base_link`); "clearance" is the gap between the rover's body outline and a box;
+"corners" are the corners of that outline, measured across the lane centre (0.19 m is the inner
+face of the lane's line). The header of each file in
+[`src/driving_scenarios/scenarios/`](src/driving_scenarios/scenarios/) says where every limit
+comes from. Several are modelled on public test catalogues (CARLA leaderboard scenarios, Euro
+NCAP, ISO 23374-1); the files are not those tests.
+
+| scenario | situation | what must happen |
+|---|---|---|
+| **Lane keeping and goals** (`rover` profile) | | |
+| `lane_keep_lap` | One lap of the loop on its outer lane: start, bays, back to the start. | Within 0.089 m of the lane centre all the time and within 0.05 m for 95 % of the lap; both goals reached. |
+| `drive_and_stop` | Drive to the stop line of junction J2 (left turn at J1), wait 3 s, go on to the bays. | Stops before the line; moves less than 0.01 m while waiting; lane centre as in `lane_keep_lap`. |
+| **Refusals and cancel** (`rover` profile) | | |
+| `goal_refused_unconfirmed` | The localizer gets a start position 40 deg off, so the course position stays unconfirmed; then a lane goal is sent. | The goal is refused within 2 s (error code 91, "course position unconfirmed") and the rover moves less than 0.01 m; the right start position confirms it again. |
+| `stop_on_cancel` | Drive towards the bays; after 2 m the operator cancels the goal. | Goal cancelled; stands within v²/(2·d) + v·0.34 s (v: speed at the cancel; d: the velocity smoother's deceleration, read at run time). |
+| **Stopping for obstacles** | | |
+| `stop_for_box` (`rover`) | A 0.20 x 0.20 x 0.30 m box on the outer lane inside junction J1; taken away after the rover has stood 3 s. | Stops with at least 0.05 m clearance and at most 0.27 m; creeps no more than 0.05 m towards the box; then reaches its goal. |
+| `stop_for_box_abort` (`rover`) | The same box stays. | At least 0.05 m clearance through all of Nav2's retries, no more than 0.05 m past its first stop; Nav2 gives the goal up (error code 105, no progress); back-ups of up to 0.40 m allowed. |
+| `box_appears_after_curve` | The rover comes round the east half circle at curve speed (1.48 m/s); a box appears 1.8 m ahead, inside junction J2. | Stops in its lane (corners within 0.19 m) with 0.05 to 0.25 m clearance; drives on once the box is taken away. |
+| `low_object_in_lane` | A light box only 0.08 m high on the bottom straight, where the rover drives at 2.0 m/s. | At least 0.05 m clearance; stays upright (5 deg) and reaches its goal. |
+| **Passing with lane borrowing** (lane borrowing on) | | |
+| `pass_box_on_arc` | A box on the outer lane at the top of the east half circle. | Passes through the oncoming lane only as far as needed (corners at most 0.54 m left of the lane centre), at least 0.05 m clearance, back in its lane (0.19 m) for the path's last metre. |
+| `pass_box_on_straight` | Through the cross road and left at J2; a box on the top straight. | Passes and stays on the road (corners at most 0.59 m), at least 0.05 m clearance, back in its lane for the last metre. |
+| `pass_box_on_right_curve` | Right at J2 onto the inner lane; a box on it in the east half circle (a right curve). | As `pass_box_on_straight`, passing through the outer lane. |
+| `pass_box_at_lane_edge` | A box half over the edge line (its centre 0.15 m right of the lane centre). | Moves out only as far as this box needs (corners at most 0.39 m), at least 0.05 m clearance, back in its lane for the last metre. |
+| `both_lanes_blocked_then_clear` | Boxes side by side on both lanes of the top straight; the oncoming one is taken away after the rover has stood 5 s. | Waits in its own lane where a pass can still start (clearance at most 0.95 m), then passes from standstill without reversing (corners at most 0.59 m) and is back in its lane for the last metre. |
+| `oncoming_box_during_pass` | As `pass_box_on_arc`, plus a car (a box) coming in the oncoming lane at 0.5 m/s, timed to meet the rover during the pass. | At least 0.05 m clearance to both boxes; pass limits as `pass_box_on_arc`. |
+| **No-pass rules** (lane borrowing on) | | |
+| `no_pass_in_junction` | The `stop_for_box` box inside junction J1's zone, the goal beyond the junction. | No pass (corners within 0.19 m); stops with 0.05 to 0.25 m clearance; drives on once the box is taken away after 3 s. |
+| `no_pass_near_goal` | A box at the top of the east half circle, the goal 0.60 m beyond it (a pass would end in the path's last metre). | As `no_pass_in_junction`. |
+| `both_lanes_blocked` | Boxes side by side on both lanes at the top of the east half circle; taken away after the rover has stood 3 s. | Never leaves its lane (corners within 0.19 m); waits about 0.9 m before the boxes (clearance at most 0.95 m, at least 0.05 m); then reaches its goal. |
+| **Moving road users** (lane borrowing off) | | |
+| `follow_slow_box` | A car 2 m ahead at 0.5 m/s, round the east half circle and through J2; it parks in bay P1. | Stays behind it in its lane (corners within 0.19 m), at least 0.05 m clearance, stop and go allowed; then drives past it to the bays. |
+| `box_ahead_brakes` | A car ahead at 1.5 m/s brakes at 3.0 m/s² and stands after J2, while the rover closes at 2.0 m/s. | Stops behind it in its lane with 0.05 to 0.25 m clearance; drives on once the car is taken away. |
+| `crossing_box_nearside` | A walker (0.10 x 0.10 x 0.30 m) crosses from the bays' side at 0.15 m/s, entering the rover's path when the rover is 2 m away at 2.0 m/s. | Stops for it in its lane (corners within 0.19 m) with at least 0.05 m clearance; then reaches its goal. |
+| `crossing_box_behind_parked` | As `crossing_box_nearside`, but the walker steps out from behind a van parked in bay P1. | As `crossing_box_nearside`. |
+| **Parking** | | |
+| `park_nose_in` | A goal in perpendicular bay A2, nose in. | Stands in the bay: within 0.123 m along, 0.103 m across, 28 deg; no reversing. |
+| `park_parallel` | A goal in parallel bay P1. | Stands in the bay: within 0.17 m along, 0.073 m across, 19 deg (reversing allowed). |
+
+### Status (2026-12-11)
+
+Open targets are scenarios that describe behaviour the stack does not have yet; they are
+expected to fail until it is built.
+
+- **Lane keeping, refusals and cancel:** behaviour the stack has.
+- **Stopping for obstacles:** `low_object_in_lane` is an open target: the object is below the
+  depth scan (0.221 m above the floor) and the collision monitor's least height (0.15 m), so the
+  rover does not see it and pushes it. The other three describe behaviour the stack has.
+- **Passing:** lane borrowing is built (off by default). `oncoming_box_during_pass` is an open
+  target: the stack has no model of oncoming traffic. In `both_lanes_blocked_then_clear` the last
+  round found that a wait for the oncoming lane lasts only about 10 s before Nav2's progress
+  checker ends it, after which the rover can drive on to where no pass fits; the fix is in
+  work and not merged yet.
+- **No-pass rules:** behaviour the stack has (part of lane borrowing).
+- **Moving road users:** the stack keeps behind them or stops for them in its lane. A hard stop
+  from 2.0 m/s for a walker has tipped the rover past 5 deg for a moment, or put a corner a few
+  millimetres over the line; whether these limits or the stack should change is still open.
+- **Parking:** both are open targets. The stack drives goals along the lanes only, so the rover
+  stops on the lane beside the bay and Nav2 reports the goal as reached; they fail on the stop
+  error.
+
+The suite's last results (2026-12-11) were measured in the RoverManual drive mode. The suite
+will be run again in the speed and rate mode once PX4's speed and yaw-rate loops are tuned for
+the simulated rover, so no pass counts are given here. The measured results are in
+[`openspec/changes/add-driving-scenarios/`](openspec/changes/add-driving-scenarios/design.md)
+(section "Simulator results") and, for lane borrowing,
+[`openspec/changes/add-lane-borrow-pass/`](openspec/changes/add-lane-borrow-pass/design.md).
+
+To write a scenario (file format, actions, triggers, verdicts), see
+[`src/driving_scenarios/README.md`](src/driving_scenarios/README.md).
+
 ## Architecture Blueprints
 
 The full system architecture (Gazebo ↔ RTAB-Map interfaces, topic contracts, and node graph) lives in the `docs/architecture` directory:

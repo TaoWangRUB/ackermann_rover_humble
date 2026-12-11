@@ -25,7 +25,10 @@ profile), and `--lane-borrow` when its `lane_borrow` is `true` (`false` and `any
 default: the lane controller keeps to its lane)). A session that does not
 fit, or one that is not ready (its start has not finished or failed, or its simulation has ended),
 is not changed: the script says what is wrong and stops; `--fresh` restarts it. A ready session
-that fits is used as it is. `--all` runs every scenario of the package in name order and prints
+that fits is used as it is. The session's PX4 drive mode (`start_sim_session.sh --drive-mode`,
+default `speed_rate`, PX4's Rover Speed Rate; `manual` is RoverManual) is not part of the fit:
+the run takes the session's, and its result names it. A session the script starts or restarts
+gets the default. `--all` runs every scenario of the package in name order and prints
 one line per scenario. Ctrl-C or SIGTERM goes on to the runner, which stops the rover and writes
 its result; no further scenario starts. In `--all`, a scenario PX4 could not run (a PX4 health
 failure or a drive that did not respond while armed, or arming refused: `px4_failure` in
@@ -49,7 +52,8 @@ The session file defaults to `/tmp/sim_session_<ROS_DOMAIN_ID>/session.env` (the
 a session.env whose simulation (`LAUNCH_PID`) has ended gives NOT RUN.
 
 Results go to `--result-dir` (default `/tmp/driving_scenarios/<name>_<date>_<time>/`):
-`result.json` (scenario, git commit, session options, the stack parameters the run used, per act
+`result.json` (scenario, git commit, session options, the PX4 drive mode (`drive_mode`), the
+stack parameters the run used, per act
 the times, events, verdicts with values and limits, the report values) and `samples.csv` (20 Hz
 of sim time). After a PX4 watch stopped the run, also `px4_work_queue.txt`
 (`px4-work_queue status`), `px4_perf.txt` (`px4-perf`) and `px4_threads_bt.txt` (gdb, `thread apply
@@ -302,7 +306,8 @@ the limit and PASS or FAIL. The first four belong to an act whose action is `acq
 A limit input may be a number or a stack parameter read at run time, written `node/name` or
 `node/name[index]` for an element of a list, e.g. `velocity_smoother/max_decel[0]`; the size of its
 value is used (Nav2 writes decelerations as negative numbers). Every result records the stack's
-speed and acceleration parameters (Frenet controller, velocity smoother, RoverManual mapping) and
+speed and acceleration parameters (Frenet controller, velocity smoother, and those of the
+session's PX4 drive mode: RoverManual's mapping or Rover Speed Rate's) and
 the real-time factor, so runs at different speeds can be compared.
 
 New verdicts go into `judges.VERDICTS`: a function (limit, JudgeInput) returning verdicts, plus the
@@ -310,9 +315,9 @@ key's check in `scenario._expect`.
 
 ## Lane borrowing
 
-The scenarios `pass_box_on_arc`, `both_lanes_blocked`, `no_pass_in_junction` and
-`no_pass_near_goal` check the frenet lane controller's lane borrowing (change
-`add-lane-borrow-pass`: pass a box that blocks the lane through the oncoming lane, only as far as
+The scenarios `pass_box_on_arc`, `both_lanes_blocked`, `no_pass_in_junction`,
+`no_pass_near_goal` and `both_lanes_blocked_then_clear` (and the passes of the next section)
+check the frenet lane controller's lane borrowing (change `add-lane-borrow-pass`: pass a box that blocks the lane through the oncoming lane, only as far as
 needed; never in a junction zone or on a path's last metre; stop when both lanes are blocked).
 They need `lane_borrow: true` and the simulator's speed profile (lane goals up to 2.0 m/s, the
 general case in the simulator; the six older scenarios are the regression set at the rover's
