@@ -36,16 +36,18 @@ story:
     timeout_s: 180
     expect:
       # Designed: the Frenet controller stops obstacle_stop_margin_m 0.10 m before the
-      # first contact of the 0.22 m footprint circle (costmap robot_radius), which falls
-      # 0.017 m short of the front: 0.083 m; 0.033 m for what the design does not model
-      # (lead's own rule).
+      # first contact of the costmap footprint (the body outline grown by footprint_padding
+      # 0.05 m, add-lane-borrow-pass D6): 0.15 m from the body's front; the floor stays the
+      # lead's 0.05 m (lead's own rule). The box stands in junction J1's zone: no pass and no
+      # wait point there (lane borrowing's D3 and D18), the stop is the one of before.
       min_clearance_m: 0.05
-      # Lead's own rule: the designed 0.083 m plus one 0.05 m costmap cell, rounded up.
-      # A larger gap means the stack sees the box nearer than it is. Taken in the sample
-      # at which box_taken_away fires: by its trigger the rover has stood there 3 s.
+      # Lead's own rule: the designed 0.15 m plus one 0.05 m costmap cell (the closed loop of
+      # add-lane-borrow-pass: 0.113 to 0.153 m at this profile). A larger gap means the stack
+      # sees the box nearer than it is. Taken in the sample at which box_taken_away fires: by
+      # its trigger the rover has stood there 3 s.
       clearance_at:
         event: box_taken_away
-        max_m: 0.15        # lead's own rule (above)
+        max_m: 0.20        # lead's own rule (above)
       # Once stopped before the box, the rover must not drive on towards it while the box
       # is there: base_link at most max_m ahead of where it first stopped, along the heading
       # it stood with (backing up is allowed). The first stop: 1 s standing (as the act's

@@ -39,13 +39,14 @@ story:
     # min_speed_mps 0.30 m/s) is 28 s, plus the stop and the wait; as stop_for_box.
     timeout_s: 180
     expect:
-      # The designed stop leaves 0.133 m (the simulator profile's obstacle_stop_margin_m 0.15 m
-      # before the 0.22 m circle's contact, the circle 0.017 m short of the front); the floor
-      # is stop_for_box's 0.05 m (lead's own rule).
+      # The designed stop leaves 0.20 m (the simulator profile's obstacle_stop_margin_m 0.15 m
+      # before the contact of the costmap footprint, the body's outline grown by
+      # footprint_padding 0.05 m); the floor is stop_for_box's 0.05 m (lead's own rule). Where
+      # borrowing is not allowed there is no wait point (D18): the stop is this one.
       min_clearance_m: 0.05
       clearance_at:
         event: box_taken_away
-        max_m: 0.185       # lead's own rule: the designed 0.133 m plus one 0.05 m cell
+        max_m: 0.25        # lead's own rule: the designed 0.20 m plus one 0.05 m cell
       forward_after_stop:
         stop: [[{traveled_distance: 5.0}, {stand_still: 1.0}]]   # the first stop (geometry, above)
         # Stack, as stop_for_box: one step of the controller's collision check (0.05 m).

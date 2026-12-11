@@ -46,8 +46,9 @@ story:
         along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
         across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
         yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
-      # Lead's own rule, the floor of pass_box_on_arc (designed obstacle stop 0.133 m; beside
-      # the box the body's front corners reach 0.0325 m outside the costmap circle).
+      # Lead's own rule, the floor of pass_box_on_arc (designed obstacle stop 0.20 m; beside the
+      # box the plan keeps pass_clearance_m 0.10 m beyond the footprint, the body 0.15 m from the
+      # box's cells).
       min_clearance_m: 0.05
       backward_m: 0.02     # lead's own rule: a forward drive does not reverse
       # The outline's corners against the own lane's centre (left of the lane positive):

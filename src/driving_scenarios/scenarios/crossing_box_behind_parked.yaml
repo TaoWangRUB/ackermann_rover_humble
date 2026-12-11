@@ -84,9 +84,10 @@ story:
     # stop_for_box.
     timeout_s: 180
     expect:
-      # Lead's own rule, the floor of stop_for_box: the designed obstacle stop leaves 0.133 m
-      # (obstacle_stop_margin_m 0.15 m before the 0.22 m circle's contact, the circle 0.017 m
-      # short of the front); 0.083 m for what the design does not model.
+      # Lead's own rule, the floor of stop_for_box: the designed obstacle stop leaves 0.20 m
+      # (obstacle_stop_margin_m 0.15 m before the costmap footprint's contact, the footprint the
+      # body's outline grown by footprint_padding 0.05 m); 0.15 m for what the design does not
+      # model.
       min_clearance_m: 0.05
       goal: succeeded
       stop_error:

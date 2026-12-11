@@ -27,9 +27,9 @@ entities:
     box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
     # Course (-2.02, 2.20), road s 15.8. J2's no-borrow zone with its margin ends at road s
     # 13.98 (J2's split 13.683 + borrow_zone_margin_m 0.30). The rover's stop place before the
-    # box is 0.37 m before its near face (s 15.70; costmap circle 0.22 + obstacle_stop_margin_m
-    # 0.15), s 15.33; a move out of about 1.05 m (the parameter file's lane change estimate)
-    # ending there starts at s 14.28, after the zone.
+    # box is 0.44 m before its near face (s 15.70; the costmap footprint's front 0.287 +
+    # obstacle_stop_margin_m 0.15), s 15.26; a move out of about 1.05 m (the parameter file's
+    # lane change estimate) ending there starts at s 14.21, after the zone.
     position: {lane: {road: loop, lane: forward, s: 15.8, offset: 0.0}}
     yaw_deg: 0.0
     added: init
@@ -51,10 +51,10 @@ story:
         along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
         across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
         yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
-      # Lead's own rule, the floor of pass_box_on_arc: the designed obstacle stop leaves
-      # 0.133 m (obstacle_stop_margin_m 0.15 m before the 0.22 m circle's contact, the circle
-      # 0.017 m short of the front); beside the box the body's front corners reach 0.0325 m
-      # outside the circle, so no larger bound holds for every pose of a move out or back.
+      # Lead's own rule, the floor of pass_box_on_arc: the designed obstacle stop leaves 0.20 m
+      # (obstacle_stop_margin_m 0.15 m before the contact of the costmap footprint, the body's
+      # outline grown by footprint_padding 0.05 m); beside the box the plan keeps the body 0.15 m
+      # from the box's cells (pass_clearance_m 0.10 m beyond the footprint).
       min_clearance_m: 0.05
       backward_m: 0.02     # lead's own rule: a forward drive does not reverse
       # The outline's corners against the own lane's centre (left of the lane positive):

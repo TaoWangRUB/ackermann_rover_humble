@@ -44,8 +44,8 @@ story:
     timeout_s: 120
     expect:
       # Expected FAIL today (the gap above). Lead's own rule, the floor of stop_for_box: a rover
-      # that saw the object would stop 0.133 m before it (obstacle_stop_margin_m 0.15 m before
-      # the 0.22 m circle, the circle 0.017 m short of the front).
+      # that saw the object would stop 0.20 m before it (obstacle_stop_margin_m 0.15 m before
+      # the costmap footprint, the outline grown by footprint_padding 0.05 m).
       min_clearance_m: 0.05
       goal: succeeded
       stop_error:

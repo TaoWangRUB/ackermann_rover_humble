@@ -43,12 +43,11 @@ story:
         along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
         across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
         yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
-      # Lead's own rule, the floor of stop_for_box: the designed obstacle stop leaves 0.133 m
-      # (the simulator profile's obstacle_stop_margin_m 0.15 m before the 0.22 m circle's
-      # contact, the circle 0.017 m short of the front). Beside the box the design
-      # keeps the circle pass_clearance_m 0.02 m from the box's cells (0.153 m for the body's
-      # side), but the body's front corners reach 0.0325 m outside the circle, so no larger
-      # bound holds for every pose of a move out or back.
+      # Lead's own rule, the floor of stop_for_box: the designed obstacle stop leaves 0.20 m
+      # (the simulator profile's obstacle_stop_margin_m 0.15 m before the contact of the costmap
+      # footprint, the body's outline grown by footprint_padding 0.05 m). Beside the box the
+      # design keeps the footprint pass_clearance_m 0.10 m from the box's cells (0.15 m for the
+      # body); the floor stays the lead's.
       min_clearance_m: 0.05
       backward_m: 0.02     # lead's own rule: a forward drive does not reverse
       # The outline's corners against the own lane's centre (left of the lane positive),

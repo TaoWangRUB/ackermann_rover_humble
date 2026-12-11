@@ -51,7 +51,7 @@ def place_pose(name):
 PACKAGE_FILES = sorted(glob.glob(os.path.join(SCENARIO_DIR, '*.yaml')))
 
 
-LANE_BORROW_SCENARIOS = ('both_lanes_blocked', 'no_pass_in_junction', 'no_pass_near_goal', 'oncoming_box_during_pass',
+LANE_BORROW_SCENARIOS = ('both_lanes_blocked', 'both_lanes_blocked_then_clear', 'no_pass_in_junction', 'no_pass_near_goal', 'oncoming_box_during_pass',
                          'pass_box_at_lane_edge', 'pass_box_on_arc', 'pass_box_on_right_curve', 'pass_box_on_straight')
 # The rover must not pass: following, braking ahead, crossing walkers.
 NO_BORROW_SCENARIOS = ('box_ahead_brakes', 'crossing_box_behind_parked', 'crossing_box_nearside', 'follow_slow_box')
@@ -64,7 +64,8 @@ ROVER_SPEED_SCENARIOS = ('drive_and_stop', 'goal_refused_unconfirmed', 'lane_kee
 
 def test_the_scenarios_are_there():
     assert [os.path.basename(f)[:-5] for f in PACKAGE_FILES] == [
-        'both_lanes_blocked', 'box_ahead_brakes', 'box_appears_after_curve', 'crossing_box_behind_parked',
+        'both_lanes_blocked', 'both_lanes_blocked_then_clear', 'box_ahead_brakes', 'box_appears_after_curve',
+        'crossing_box_behind_parked',
         'crossing_box_nearside', 'drive_and_stop', 'follow_slow_box', 'goal_refused_unconfirmed', 'lane_keep_lap',
         'low_object_in_lane', 'no_pass_in_junction', 'no_pass_near_goal', 'oncoming_box_during_pass', 'park_nose_in',
         'park_parallel', 'pass_box_at_lane_edge', 'pass_box_on_arc', 'pass_box_on_right_curve', 'pass_box_on_straight',

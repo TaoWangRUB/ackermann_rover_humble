@@ -22,6 +22,7 @@ from route_check import Routes, densify, distance_to, station
 # position or a point of its move_entity path within ON_ROUTE_M of the route).
 ON_ROUTE = {
     'box_ahead_brakes': ['car'],
+    'both_lanes_blocked_then_clear': ['box_own'],
     'box_appears_after_curve': ['box1'],
     'crossing_box_behind_parked': ['walker'],
     'crossing_box_nearside': ['walker'],

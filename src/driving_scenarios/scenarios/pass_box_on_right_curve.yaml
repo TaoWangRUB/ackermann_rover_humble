@@ -26,9 +26,10 @@ entities:
     box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
     # Course (4.14, 0.75) on the backward lane, road s 9.0. Coming from J2 (stations falling),
     # the lane leaves J2's no-borrow zone at road s 11.58 (J2's split 11.883 - borrow_zone_margin_m
-    # 0.30); the box's near face is at road s 9.11, 2.25 m of lane later. The stop place 0.37 m
-    # before it (circle 0.22 + obstacle_stop_margin_m 0.15) less a move out of about 1.05 m (the
-    # parameter file's lane change estimate) leaves 0.83 m after the zone.
+    # 0.30); the box's near face is at road s 9.11, 2.25 m of lane later. The stop place 0.44 m
+    # before it (the costmap footprint's front 0.287 + obstacle_stop_margin_m 0.15) less a move
+    # out of about 1.05 m (the parameter file's lane change estimate) leaves 0.76 m after the
+    # zone.
     position: {lane: {road: loop, lane: backward, s: 9.0, offset: 0.0}}
     yaw_deg: 0.0
     added: init
@@ -54,8 +55,9 @@ story:
         # outer front corner at most at the line's face, sqrt(1.99^2 - 0.237^2) - 1.8 - 0.087 = 0.088.
         across_m: 0.088
         yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
-      # Lead's own rule, the floor of pass_box_on_arc (designed obstacle stop 0.133 m; beside
-      # the box the body's front corners reach 0.0325 m outside the costmap circle).
+      # Lead's own rule, the floor of pass_box_on_arc (designed obstacle stop 0.20 m; beside the
+      # box the plan keeps pass_clearance_m 0.10 m beyond the footprint, the body 0.15 m from the
+      # box's cells).
       min_clearance_m: 0.05
       backward_m: 0.02     # lead's own rule: a forward drive does not reverse
       # The outline's corners against the own (backward) lane's centre, left of its driving
