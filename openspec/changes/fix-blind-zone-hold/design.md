@@ -114,7 +114,7 @@ range_max) or blind (NaN, -inf, below range_min).
 | parameter | value | reason |
 |---|---|---|
 | `enabled` | true | the switch; false publishes nothing held (the monitor's source stays valid) |
-| `near_distance_m` | 0.40 | simulator's least distance 0.30 m + 0.10 m: the walker's last valid rays read 0.30-0.35 m; the same value on the rover (least ~0.15 m), one rule |
+| `near_distance_m` | 0.40 | set from the old simulated camera's least distance 0.30 m + 0.10 m (the walker's last valid rays read 0.30-0.35 m); kept since the simulated camera gives depth from 0.15 m (e996ec8), as the rover's (~0.15 m): one rule |
 | `start_window_s` | 0.20 | scans at 15-30 Hz; one or two missed scans (the probe's recording has 15 per sim s) |
 | `join_gap_deg` | 0.5 | 4 rays of 0.125 deg: the natural NaN columns are single bins and must not split a run |
 | `hold_timeout_s` | 30.0 | longer than the way to the first BackUp (23.4 s measured + 2 s of BackUp); in the replay the holds that a BackUp ended lasted 24.5-24.9 s |
@@ -150,7 +150,7 @@ The monitor lists the held scan with `source_timeout` 5 s: no message for 5 s st
 ("invalid source"). The costmaps keep the last held message's marks (observation_keep_time 0
 keeps the newest message; no `expected_update_rate`, as for `/scan`). `use_respawn` applies.
 
-### D7. The simulated camera's near range (proposal, not done here)
+### D7. The simulated camera's near range (proposed here; built in e996ec8, checked 2026-12-11: In the simulator)
 
 The simulated camera is blind to 0.30 m and sees through objects wholly nearer than about
 0.23 m; the D435i at 640x480 is blind to about 0.13-0.15 m and never sees through. Proposal for
@@ -194,6 +194,78 @@ out per scan. Not measured on the Xavier.
   report "Subscribed to Topics: scan blind_zone_hold", the monitor creates the source.
 - **G5** `ackermann_nav2_bringup`: 142 tests, 0 failures (104 before).
 
+## In the simulator (2026-12-11)
+
+Round 5, main tree at b68b52c and then e996ec8, simulator profile (2 m/s), lane borrowing off;
+notes and evidence in the lead's scratchpad `step11/accept5a/` (old camera, morning runs) and
+`step11/accept5a2/` (new camera, crossing runs, laps, CPU). A run's validity is its story
+real-time factor (RTF): 0.40 or more valid, 0.30 to 0.40 indicative, below 0.30 not valid
+(add-driving-scenarios, Simulator results, round 5). Measured unless marked.
+
+**The camera's near range, a static box (measured).** A 0.20 x 0.20 x 0.30 m box on the scan
+frame's axis (the runner's Gazebo spawn / set_pose / remove), near face at D from
+`d435i_depth_frame`, 10 scans per step, the rays whose line meets the box:
+
+| D (m) | old camera (image clip 0.30 m) | new camera (image 0.05, depth 0.15 m; e996ec8) |
+|---|---|---|
+| 0.50, 0.40, 0.30 | valid, error <= 0.2 mm | valid, error <= 0.2 mm |
+| 0.25, 0.20, 0.16 | -inf | valid, error <= 0.3 mm |
+| 0.14, 0.10, 0.06 | -inf | -inf |
+| hold starts | stepping 0.30 -> 0.25 m (305 rays, held at 0.30-0.32 m) | stepping 0.16 -> 0.14 m (523 rays, held at 0.16-0.19 m) |
+
+Both cameras with nothing near: 45 NaN rays per scan, no -inf or +inf, least finite 1.263 m,
+nothing of the rover; "hold over" when the box was removed. At some steps 1 or 2 edge rays per
+scan read far beyond the box, the same rays and ranges with both cameras (the agent's reading:
+grazing rays, not see-through). The box's far face was never nearer than 0.26 m, so Fact 2's
+see-through (an object wholly inside about 0.23 m) was not tested. The hold therefore starts
+only inside about 0.15 m now. The camera's first edit broke the session start: ": " in an XML
+comment of the xacro made launch_ros fail to parse `robot_description` as YAML.
+
+**Stops before a static box (measured).** Old camera: a hold started at every stop (nose 0.158
+to 0.216 m from the face) and ended when the box was taken away, or at each BackUp in
+`stop_for_box_abort` (holds of 24 to 26 s, no timeout). New camera: no hold line in 13
+lane-borrow runs, the stops with the nose 0.182 and 0.196 m before a box included.
+
+**`crossing_box_nearside`, new camera (measured; time lines `tl_cbn1..4.txt`).**
+
+| run | hold | RTF | verdict | FollowLane's stop line: walker from the camera, rover speed | hold started | least clearance | stand |
+|---|---|---|---|---|---|---|---|
+| cbn1 | on | 0.289, not valid | PASS | 0.64 m, 1.5 m/s | no (walker never nearer than 0.28 m) | 0.159 m (driving past it) | 2.05 s |
+| cbn2 | on | 0.487, valid | FAIL `tilt_deg` 7.85 > 5 (pitch in the hard stop from 2.0 m/s) | 0.63-0.70 m, 1.3-1.5 m/s | no | 0.142 m | 0.9 s + 0.8 s |
+| cbn3 | on | 0.382, indicative | FAIL `backward_m` 0.341 (BackUp), corner right 0.1913 > 0.19 (standing yawed 162 deg) | 0.51 m, 2.0 m/s | yes: 516.378, 120 -> 196 rays at 0.15-0.28 m, over at 517.66 | 0.085 m | 1.4 s, then 23.1 s |
+| cbn4 | off | 0.369, indicative | FAIL `min_clearance_m` 0.018 < 0.05, `backward_m` 0.345 | about 0.4 m, 2.0 m/s | (off) | 0.018 m | 25.0 s |
+
+Findings:
+- FollowLane stops for a crossing box only once it is inside the footprint's path: 0.4 to 0.5 m
+  ahead of the camera at 2.0 m/s in cbn3 and cbn4. Hard stops follow: pitch up to 7.85 deg, yaw
+  swings of 9 to 18 deg that push a corner 1 to 4 mm past 0.19 m (also `crossing_box_behind_parked`
+  run 1, 0.1943 m). Reading, from the geometry only: the rectangle (0.137 m beside base_link)
+  makes this later than the 0.22 m circle did; no crossing run with the circle on this camera.
+- On or off, the hold made no visible difference (agent's reading): every stop came from
+  FollowLane's costmap check; the one hold (cbn3) started while the rover already stood and ended
+  1.3 s later, when the walker left the view.
+- One lethal cell beside the nose stayed 23 s (cbn3, from the recorded local costmap): at 0.317 m
+  ahead of base_link and 0.167 m to its left (0.12 m ahead of the camera, 0.15 m off its axis),
+  outside the camera's view at that range; lethal in every update from 517.13 to 540.90, gone at
+  541.43 after Nav2's BackUp began. It was marked at the view's edge during the first stand (the
+  walker between it and the camera; -inf clears nothing), and a creep of 0.06 m took it out of
+  view. Not the hold (over at 517.66). Hypothesis, not measured: the same caused a 25 s stall at
+  the start of `follow_slow_box` run 1, after the box check had removed a box 0.06 m from the camera.
+- The runner's walker halt can deadlock (cbn4): the runner halts a moving entity whose next pose
+  comes within 0.02 m of the rover's outline; with the rover stopped on the walker's line (walker
+  0.057 m from the camera) the walker waited for the rover and the rover for the walker from
+  616.17 to 641.29, until the BackUp. A fault of the scenario, not of the stack.
+- CPU: `blind_zone_hold` took 0.041 of a core in two laps (RTF 0.41 and 0.36; `/proc` per process
+  over the story), against 0.2 % for the rule in the replay (D8); `collision_monitor` 0.075,
+  `velocity_smoother` 0.074. Lead's reading, not measured: most of a sim-time node's share is its
+  `/clock` subscription, which the rover's nodes do not carry. Not measured on the Xavier.
+
+Still open for the crossing case: the late stop at 2 m/s for objects that enter the path from
+the side (no rule looks beyond the footprint's path); a cell marked beside the nose that no ray
+can clear from the stand (ended only by the BackUp); the walker halt in the runner; whether the
+hold helps here at all (one hold in four runs, none of them valid with the hold off); the
+`tilt_deg` and `corner_offset` limits these runs failed (add-driving-scenarios, open for the lead).
+
 ## Risks / Limits
 
 - An object that stays in the blind zone longer than `hold_timeout_s`: the monitor no longer sees
@@ -205,3 +277,4 @@ out per scan. Not measured on the Xavier.
   measured).
 - The real camera is untested; its NaN regions, holes and false near depths are not modelled.
 - Only a near-field sensor sees what stays in the blind zone.
+- Crossing objects at 2 m/s: what the simulator left open (In the simulator).

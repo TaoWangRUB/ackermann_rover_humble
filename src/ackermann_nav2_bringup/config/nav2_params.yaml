@@ -503,10 +503,11 @@ monitor_steering_adapter:
 
 # The blind-zone hold (openspec change fix-blind-zone-hold; include/ackermann_nav2_bringup/
 # blind_zone_hold.hpp). Started by nav2_bringup.launch.py in every profile, rover and simulator.
-# The depth camera sees nothing nearer than its least distance (simulated D435i: 0.30 m along its
-# axis, -inf rays; real D435i at 640x480: about 0.13-0.15 m, NaN rays); Nav2 drops those rays, so an
-# object that moves on inside that zone is lost. The node keeps the bearings of an object that was
-# seen close and then went blind at the range it was last seen at, until the camera sees them again.
+# The depth camera sees nothing nearer than its least distance (simulated D435i: 0.15 m along its
+# axis since e996ec8, -inf rays; real D435i at 640x480: about 0.13-0.15 m, NaN rays); Nav2 drops
+# those rays, so an object that moves on inside that zone is lost. The node keeps the bearings of
+# an object that was seen close and then went blind at the range it was last seen at, until the
+# camera sees them again.
 blind_zone_hold:
   ros__parameters:
     # The switch: false = nothing is held (the node still publishes, all NaN, so the monitor's
@@ -514,9 +515,10 @@ blind_zone_hold:
     enabled: true
     input_topic: /scan
     output_topic: /scan_blind_zone_hold
-    # A run starts only on a ray last seen nearer than this along the camera's axis: the
-    # simulated camera's least distance 0.30 m plus 0.10 m (the walker's last valid rays read
-    # 0.30-0.35 m, 2026-12-11). The same value on the rover (least distance ~0.15 m): one rule.
+    # A run starts only on a ray last seen nearer than this along the camera's axis. Set from the
+    # old simulated camera's least distance 0.30 m plus 0.10 m (the walker's last valid rays read
+    # 0.30-0.35 m, 2026-12-11); kept now that the simulated camera, like the rover's, gives depth
+    # from about 0.15 m (e996ec8; a hold then starts only inside about 0.15 m): one rule.
     near_distance_m: 0.40
     # Last valid to first blind reading, at most (scans at 15-30 Hz; 0.2 s covers a missed scan
     # or two). Also how much earlier than a run's start a joining ray may have turned blind.
