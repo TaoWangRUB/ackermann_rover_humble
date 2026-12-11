@@ -3,7 +3,7 @@
 Worktree branch `wip/step6-lane-borrow`, one commit on `add-sim-speed-profile`
 (for review); D15 and D16 on `wip/borrow-view`; the pass speed 0.50 m/s and D17 (replacing D15) in
 the main tree on `task/motion-control-tuning` (2026-12-10). See `design.md` for the decisions D1 to
-D17, the approach budget, the test results and the findings.
+D18, the approach budget, the test results and the findings.
 
 ## Code and tests, without the simulator
 
@@ -79,6 +79,10 @@ D17, the approach budget, the test results and the findings.
 
 - [x] 7.1 D17 on the footprint's area: `SeenSpace::markPolygon`/`polygonSeen` (every cell whose square overlaps the polygon's area, column by column); the plugin checks the padded footprint polygon at each pose of the stretch and marks the rover's own place with it (`view_radius_` removed); the camera model does the same (`view_circle_radius_m` keeps the circle as a variant, `CAMERA_NEAR_M`, near limit default 0.15 m); cost per pose measured.
 - [x] 7.2 Gates A1 to A3 at both settings and near limits 0.30 and 0.15 m, A5 in the plugin (design, Test results of D17 on the footprint's area); D17 on by default (`borrow_view_scan_topic: /scan` in the plugin and `config/follow_lane.yaml`; empty switches it off); Findings 16 and 19 (c) settled.
+- [x] 7.3 D18, waiting where a pass can still start: `LaneBorrowParams::wait_gap_m`/`wait_follow_m`, the extra plan before the confirmation (from the pass speed), the refined contact, the wait stop (`Trajectory::wait_stop`, held, followed when it moves on by a cell), `StepResult::wait_*`; plugin parameter `borrow_wait_gap_m` 0.85 (`config/follow_lane.yaml`), INFO lines; the gap from the closed loop (`DISABLED_WaitGapSweep`).
+- [x] 7.4 Gates B1 to B8 (design, Test results of D18): closed loop (`LaneBorrowWait.*`, the simulator profile's twins), plugin (`WaitsWhereAPassCanStillStartWhenBothLanesAreBlocked`, `StopsBeforeTheBoxWithTheWaitOff`), late-box sweeps before and after, a slow box ahead; re-derived expectations listed; Findings 20.
+- [x] 7.6 Scenario files: `stop_for_box` 0.20, `both_lanes_blocked` at the wait point (0.95), `no_pass_in_junction`/`no_pass_near_goal` 0.25, `box_ahead_brakes`/`box_appears_after_curve` 0.25, the circle's comments corrected; new `both_lanes_blocked_then_clear` (top straight); the package's tests.
+- [ ] 7.7 In the simulator (not run here): `both_lanes_blocked`, `both_lanes_blocked_then_clear`, `no_pass_in_junction`, `no_pass_near_goal`, `stop_for_box` (design, Simulator checks after D18).
 - [ ] 7.5 In the simulator (not run here): D17 on with lane borrowing; `pass_box_on_arc` (the forward half circle, where the circle waited twice, tasks 5.7) and the other pass scenarios (design, Simulator checks after the view on the footprint's area).
 
 ## Simulator (later, in the main tree, after the scenario runner)

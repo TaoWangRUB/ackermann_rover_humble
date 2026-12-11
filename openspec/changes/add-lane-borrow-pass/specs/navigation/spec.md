@@ -46,8 +46,8 @@ Candidates SHALL be walked in this order: the smallest |end offset| first, at eq
 - **THEN** the rover SHALL pass it as at the rover's speed: no lethal cell entered, the body on the road, back in its lane and at the goal
 
 #### Scenario: Both lanes blocked
-- **WHEN** boxes block both lanes
-- **THEN** the rover SHALL stop before them without touching them, where it stops without borrowing (within one control cycle's travel at the lowest speed plus 1 cm, plus one check step with the simulator's speed file), and never move out of its lane
+- **WHEN** boxes block both lanes and `borrow_wait_gap_m` is 0
+- **THEN** the rover SHALL stop before them without touching them, where it stops without borrowing (within one control cycle's travel at the lowest speed plus 1 cm, plus one check step with the simulator's speed file), and never move out of its lane; with the default gap it SHALL stop at the wait point instead (see "With the own lane blocked and no pass possible, the rover waits where a pass can still start")
 
 #### Scenario: Footprint already in contact
 - **WHEN** the costmap's footprint at the rover's pose already touches a lethal cell in its lane
@@ -196,6 +196,29 @@ During a borrow, when no candidate is valid, the held trajectory rule (b) of "A 
 #### Scenario: Re-plan without a valid candidate while the held pass is free
 - **WHEN** a box seen late (1.15 m before its near face at the rover's settings, 1.70 m at the simulator's speed file) is passed, and a re-plan during the move out, with the body still in the own lane, finds no valid candidate while the held pass trajectory is free
 - **THEN** the pass SHALL not be given up; every run of the late-box sweep (gaps 1.2 m to 2.2 m, the straight and both half circles, both settings, four control periods, three seeds) SHALL either complete its pass without contact or stop in its own lane, and no run SHALL end standing with a body corner beyond the centre line's inner face
+
+### Requirement: With the own lane blocked and no pass possible, the rover waits where a pass can still start
+With `lane_borrow` true, when a plan finds the own lane blocked by an obstacle (not by the road's edge), no pass is possible now (the plan with the oncoming lane allowed finds no valid candidate: the confirming plan once the block is confirmed, before that an extra plan from the rover's state with its speed capped at `borrow_max_speed_mps`) and borrowing is allowed at every station from the wait point over `collision_check_length_m`, the controller SHALL stop at the wait point, `borrow_wait_gap_m` (default 0.85 m: the room a pass needs from standstill in the closed loop, 0.80 m, plus one costmap cell) before the station at which the costmap footprint first touches the blockage on the own lane's stop plan, instead of `obstacle_stop_margin_m` before it, if it can still stop there at `max_decel_mps2`; otherwise it SHALL stop as before. Once taken, the rover SHALL wait there until a pass starts or the own lane is free; it SHALL never back up for it and SHALL not move closer than the wait point while waiting: a wait point that moves back SHALL not be followed, one that moves on by at least 0.8 of the costmap's cell SHALL be. A pass that becomes possible SHALL start from there (from standstill). Where borrowing is not allowed, with `lane_borrow` false and with `borrow_wait_gap_m` 0, the stop SHALL be as before. One INFO line SHALL say when the rover takes the wait point and one when it goes on. A negative gap SHALL be refused at configure.
+
+#### Scenario: Both lanes blocked, the oncoming lane clears
+- **WHEN** boxes block both lanes on a straight or a hall half circle and the oncoming box is taken away after the rover has stood 5 s, the costmap holding the boxes, at the rover's settings or the simulator's profile and control periods 0.025 to 0.1 s
+- **THEN** the rover SHALL stand at the wait point with its body in its lane, then pass from there without contact, on the road, and come back into its lane; with `borrow_wait_gap_m` 0 it SHALL stand where it stopped before and not pass
+
+#### Scenario: Both lanes stay blocked
+- **WHEN** nothing is taken away
+- **THEN** the rover SHALL stand at the wait point for 60 s, its body in its lane, without creeping and without a move out
+
+#### Scenario: The own lane clears
+- **WHEN** the box in the own lane is taken away while the rover waits
+- **THEN** the rover SHALL drive on in its lane
+
+#### Scenario: A pass is possible
+- **WHEN** one box blocks the own lane and the oncoming lane is free (with or without the view rule)
+- **THEN** the wait point SHALL never be taken and the pass SHALL be as before
+
+#### Scenario: No borrowing at the place
+- **WHEN** the blockage is in a no-borrow zone or near the goal
+- **THEN** the rover SHALL stop where it stops without borrowing
 
 ### Requirement: Lane geometry and zones from the course
 With a route graph whose course has a lane map and the launch argument `lane_borrow` true, `nav2_bringup.launch.py` SHALL pass `FollowLane` the lane width, the line width, the side of the oncoming lane and the no-borrow zones in the course frame: per junction the through road between its split stations, the side road from the junction to its mouth line, and every connector. Without a lane map the launch SHALL pass none of these. The lane overlay SHALL keep `lane_borrow` false; a launch argument `lane_borrow` of `nav2_bringup.launch.py` (default false), which `robot_bringup.launch.py` SHALL declare and pass through, SHALL set it. With the argument false the controller SHALL get the same parameter sources as without this change (the parameter file and the lane overlay).

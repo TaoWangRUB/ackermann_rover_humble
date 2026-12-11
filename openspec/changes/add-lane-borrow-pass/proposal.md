@@ -115,6 +115,12 @@ car, and it spends the least time in the oncoming lane."
   length speed, measured control period); the interactions are in design.md.
   Its test helpers that read the parameter files through the plugin moved
   to a shared test header (`test/sim_speed_params.hpp`), unchanged.
+- **With the own lane blocked and no pass possible, the rover waits where a
+  pass can still start** (D18, 2026-12-11): it stops `borrow_wait_gap_m`
+  (0.85 m) before the blockage instead of driving up to it, if it can still
+  stop there; once the oncoming lane clears the pass starts from there, from
+  standstill. No long BackUp. 0 switches it off; where borrowing is not
+  allowed the stop is as before.
 - **One collision shape (2026-12-11, design D6)**: both costmaps of
   `nav2_params.yaml` and `nav2_params_rpp.yaml` use the body's outline as
   `footprint` grown by `footprint_padding` 0.05 m instead of `robot_radius`

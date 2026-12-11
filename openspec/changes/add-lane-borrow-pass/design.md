@@ -787,6 +787,83 @@ on the circle the forward lane's half circles passed in 10 of 12 runs (rover) an
 (simulator profile), Findings 16.
 
 
+### D18. With the own lane blocked and no pass possible now, wait where a pass can still start (lead's rule, 2026-12-11)
+
+What it replaces (Findings 18, 19): the rover stopped `obstacle_stop_margin_m` before a blockage
+(the nose 0.11 to 0.19 m before the box); a pass from standstill needs about 1.1 m before the box
+(below), so when the oncoming lane cleared there was no way on. The footprint agent proposed a
+1.0 m BackUp; the lead rejected it (Nav2's BackUp drives straight: on the half circles, r 2.2 and
+1.8 m, 1.0 m back puts base_link 0.23 to 0.28 m off the lane centre, with no rear sensor).
+
+The rule as built (`FrenetPursuit::step`, the re-plan while not borrowing):
+
+1. **When.** Lane borrowing on, the own lane blocked (the own lane's plan stops for an obstacle,
+   not for the road's edge), and **no pass possible now**: the plan with the oncoming lane allowed
+   finds no valid candidate (any reason: contact, corridor, the move-out share, the band). Once D9
+   has confirmed the block this is the confirming plan itself; before, one extra plan is made only
+   to ask (`StepResult::wait_probe`), from the rover's state with its speed capped at the pass
+   speed: D11 brakes the rover to it while the block is confirmed, and from a faster start (1.48
+   m/s on the forward half circle at the simulator's profile) every move out was refused although
+   the confirming plan 1 s later passed (measured; with the cap the wait point is never taken in
+   the single-box passes, B6). D17's view does not count here: an unseen stretch is the commit
+   point's business, not "no pass".
+2. **Where borrowing is allowed.** Over the stretch a move out from the wait point is checked on:
+   from the wait point over `collision_check_length_m` (the corridor's `borrowAllowed` every
+   0.05 m; zones, the path's last `no_borrow_before_path_end_m`, a path in another frame). Else the
+   stop of before (B5). My reading of the lead's "at that place": a pass from the wait point needs
+   that stretch, so a wait before a box that is just before a zone, or near the goal, could never
+   end in a pass.
+3. **The wait point**: `borrow_wait_gap_m` before the blockage, along the path, from base_link's
+   station where the rover stands to the station at which the costmap footprint first touches the
+   blockage on the own lane's stop plan (the station refined to 2 mm by bisection between the plan's
+   last free check pose and its first colliding one, so the wait point does not jump with the
+   0.05 m check grid). The same distance `obstacle_stop_margin_m` keeps today; the wait replaces it.
+   The profile is built like the obstacle stop (`SpeedProfile::build` to that station, D11's cap,
+   the half-cycle rule) and held like it (`Trajectory::wait_stop` with `obstacle_stop`).
+4. **Taken only if the rover can still stop there**: the wait point lies at or beyond the nearest
+   station the profile can stop at (from the start speed down to `min_speed_mps` at `max_decel`,
+   then `stop_approach_m`; at `min_speed_mps` or slower: where it is). Else the stop of before,
+   nothing new (the lead's "a blockage that becomes known when the rover is already nearer than the
+   gap"). My reading of "(as early as it can)" was first "brake now, short of the stop of before";
+   built and measured, it changed the stop of a box appearing 0.6 m ahead
+   (`BoxAppearingTooCloseStops`) and contradicts "as today": taken out. What it would buy is in
+   Findings 20.
+5. **Once taken, the rover waits** until a pass starts (the confirming plan finds one; INFO "the
+   wait before the obstacle ends: a pass is possible, passing") or the own lane is free; no extra
+   plan meanwhile, so a pass that looks possible before the confirmation does not move the rover on
+   towards the blockage. It never backs up and never creeps closer: a wait point that moves back
+   (the obstacle's picture grows towards the rover) is not followed (it stops where it can, at most
+   at the stop of before), one that moves on by at least `wait_follow_m` is followed (the hold's
+   restart distance for a wait stop; the plugin sets it to 0.8 of the costmap's cell, 0.04 m: a
+   cell of the picture less the refinement's scatter).
+6. **Log**: INFO "lane blocked, no pass possible now: waiting X m before it (at s m along the path,
+   the obstacle at c m)" when taken, "the wait before the obstacle ends: ..." when it goes on; the
+   plan debug line names the wait point; the configure line names the gap.
+
+**The gap** (`DISABLED_WaitGapSweep`, closed loop, both lanes blocked by 0.20 m boxes side by side
+on the straight, the forward lane's east half circle (oncoming lane inside) and the backward lane's
+(outside); the oncoming box taken away after the rover has stood 5 s at the wait point; four
+periods, three seeds; "pass" = borrow, back, goal, nothing touched, on the road, from the wait
+point):
+
+| gap m | rover settings: straight / forward / backward of 12 | simulator profile |
+|---|---|---|
+| 0.50-0.55 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 0.60 | 1 / 0 / 12 | 1 / 0 / 12 |
+| 0.65-0.70 | 12 / 0 / 12 | 12 / 0 / 12 |
+| 0.75 | 12 / 10 / 12 | 12 / 11 / 12 |
+| 0.80-1.20 | 12 / 12 / 12 | 12 / 12 / 12 |
+
+At 0.80 m base_link stands 1.09-1.12 m (rover) and 1.08-1.12 m (simulator profile) before the
+box's near face. The same 0.80 m at both settings: from standstill the speeds are the same (the
+pass speed, the acceleration does not bind). **Default 0.85 m** = 0.80 m + one costmap cell (0.05
+m): the obstacle's picture may grow towards the rover by a cell after the wait point is taken, and
+the rover does not follow it back. Both profiles: the simulator's file carries no value of its
+own. 0 switches the rule off. (Against the footprint agent's "room from standstill", 1.20 m and
+1.30-1.40 m base_link to the face: that was measured from the path's start with the box known from
+the start, this from the held wait stop; the passes from the wait point need less.)
+
+
 ## Control periods in the closed-loop tests
 
 Every lane-borrow closed-loop test runs at 0.025, 0.037, 0.05 and 0.1 s
@@ -1294,6 +1371,45 @@ the circumscribed circle nothing was required to pass); the variants keep the ci
 expectations (`view_circle_radius_m`). `SeenSpaceMarksAndForgets` checks the footprint's cells (54
 cells along the grid, cells only touched not counted, an unseen cell inside the area found).
 
+### Test results of D18 (2026-12-11)
+
+Worktree `wip/pass-wait-view` (on the view rule's commits), container `jazzy_slam_x86_64`, same
+commands. `borrow_wait_gap_m` 0.85 m. Both lanes blocked by 0.20 m boxes side by side: on the
+straight, the forward lane's east half circle (oncoming lane inside) and the backward lane's
+(outside); the costmap holds every box (no camera) unless said; four periods, three seeds (12 runs
+per cell). "Stood" is base_link's true distance to the own box's near face 1 s after the stop.
+
+| gate | rover settings | simulator profile | status |
+|---|---|---|---|
+| B1 the oncoming box taken away after 5 s at the wait point (`PassStartsFromTheWaitPoint`) | every case 12 of 12: stood 1.135-1.150 m (straight), 1.157-1.172 m (forward), 1.162-1.172 m (backward) before the face, corner while waiting at most 0.102 m, the pass starts at the wait point (within 0.02 m) after the box went and completes, back in the lane, at the goal; corners up to 0.565 m (face 0.59 m), body at least 0.149 m from the box | every case 12 of 12: stood 1.120-1.140 / 1.147-1.167 / 1.152-1.177 m, corner while waiting at most 0.117 m; corners up to 0.545 m, body at least 0.149 m | PASS |
+| B1 baseline, the rule off (`borrow_wait_gap_m` 0) | every case 12 of 12 stand where they stood before (no wait point), no pass; corners at most 0.103 m, body 0.110 m or more | the same; corners at most 0.117 m, body 0.151 m or more | as before |
+| B1 with the camera model and D17 on, by hand (`DISABLED_PassStartsFromTheWaitPointWithTheCamera`) | straight 12 of 12 pass; forward half circle 0 of 12 (wait at the commit point for good, corner at most 0.170 m); backward 11 of 12 | straight 12, forward 0 (corner at most 0.177 m), backward 12 of 12 | FAIL on the forward half circle (Findings 20 (a), (b)) |
+| B2 nothing taken away (`BothLanesBlockedStandsAtTheWaitPoint`, 60 s and more at the wait point) | every case 12 of 12: no move out, creep 0.0000 m, corners at most 0.102 m (face 0.19 m), body 0.846 m or more from the boxes | every case 12 of 12: creep 0.0000 m, corners at most 0.117 m, body 0.836 m or more | PASS |
+| B3 the own box taken away while waiting (`OwnLaneClearsDrivesOn`) | every case 12 of 12 drive on in the lane, no move out, corners at most 0.104 m | every case 12 of 12 drive on, corners at most 0.117 m | PASS |
+| B4 late boxes (the give-up sweeps of G2: a box appearing 1.20 to 2.20 m before its face on the straight and both half circles, three seeds, both settings, 1512 runs) | every per-gap count the same before and after (126 rows), and the same end station in every run: no run takes the wait point | | PASS (no change) |
+| B5 no-borrow zone and near the goal (`NoPassInsideAJunctionZone`, `NoPassNearThePathEnd`) | the stop of version 1 within a cycle's travel + 1 cm, as before | | PASS |
+| B6 one box, oncoming lane free (`SingleBoxPassesWithTheCamera`, D17 on and off, every case; the passes of T3/T4/T13) | the wait point never taken (`wait_cycles` 0 in every run), the passes as before | the same (after the extra plan was made from the pass speed: from 1.48 m/s it found no pass on the forward half circle and the wait point was held for 40 cycles before the confirmation, pass unchanged) | PASS |
+| B7 a slow box ahead, 0.30 x 0.20 m, lane borrowing on (`SlowBoxAheadIsFollowedOrPassed`) | 0.055 m/s: confirmed and passed in 12 of 12, no wait point, nothing touched; base_link at least 2.01 m behind its rear before the pass | 0.055 m/s: 12 of 12 passed, at least 1.82 m behind; 0.5 m/s (`follow_slow_box`'s car): never confirmed, followed, no pass, 9 of 12 take the wait point, at least 1.45 m behind, nothing touched | as found (Findings 20 (e)) |
+| Plugin (`WaitsWhereAPassCanStillStartWhenBothLanesAreBlocked`, `StopsBeforeTheBoxWithTheWaitOff`) | with the wait: base_link 1.270 m before the face (the contact 0.42 m before it in that costmap: the stop with the wait off is 0.512 m before the face), INFO "no pass possible now: waiting" once, no move out | | PASS |
+| Cost | the extra plan is made only before the confirmation and only while the lane is blocked and no wait is taken; such a cycle costs the own lane's plan and one plan with the oncoming lane, as the confirming cycle does (library: confirmed re-plan, all blocked, max 2.2 ms; plugin, both lanes blocked, re-plan every cycle: max 1.8 ms); no new worst case | | PASS |
+| B8 every test (`colcon test`, domain 72) | `frenet_pursuit_controller` 161 results, 0 failures, 25 skipped (by hand; before this step 146 and 20: 8 closed-loop and 2 plugin tests new, 5 by hand); `ackermann_nav2_bringup` 142, 0 failures (unchanged); `driving_scenarios` 358, 0 failures (354 + the new file's 4) | | PASS |
+
+Re-derived expectations (old -> new, why):
+
+| test | old | new | why |
+|---|---|---|---|
+| `LaneBorrow.BothLanesBlockedStopsAsVersionOne`, `LaneBorrowSimSpeed.BothLanesBlockedStops` | the stop of version 1 | with `borrow_wait_gap_m` 0 the stop of version 1; with the default the wait point, version 1's stop less (gap - `obstacle_stop_margin_m`) within 0.10 m, no move out | D18 |
+| `LaneBorrowView.PassBlockedBeforeTheBodyLeftTheLaneIsGivenUp` | after the give-up the stop of version 1 | the wait point (0.78 m earlier), the wait taken | the give-up at the move out's start leaves room before the box (Findings 20 (d)) |
+| `PluginBorrowTimeTest.PlanningTimeWithTheFullBandCount` | lane borrowing as the launch sets it | own fixture with `borrow_wait_gap_m` 0 | the static rover 1.0 m before the box finds no pass at its first plan and would wait; the test measures the cost of a borrow |
+| `SingleBoxPassesWithTheCamera` | - | the wait point never taken | B6 |
+
+New tests: `LaneBorrowWait.PassStartsFromTheWaitPoint`, `BothLanesBlockedStandsAtTheWaitPoint`,
+`OwnLaneClearsDrivesOn`, `SlowBoxAheadIsFollowedOrPassed` (and the simulator profile's twins); by
+hand `DISABLED_WaitGapSweep` (`WAIT_GAP_FROM`, `WAIT_GAP_TO`), `DISABLED_PassStartsFromTheWaitPointWithTheCamera`
+(`WAIT_GAP_OVERRIDE`), `DISABLED_WhyNoPassFromTheWaitPoint`; plugin `WaitsWhereAPassCanStillStartWhenBothLanesAreBlocked`,
+`StopsBeforeTheBoxWithTheWaitOff`. The camera model's `forget` (a box taken away leaves its costmap,
+the newest scan's hits on it included).
+
 ### Planning time against the cycle budget
 
 The controller server calls the plugin every 100 ms of wall time, in the
@@ -1659,6 +1775,44 @@ optimisation.
     variant above still marked the circle there). Every gate passes at both settings and both
     near limits (Test results of D17 on the footprint's area); D17 is on by default.
 
+20. **Waiting where a pass can still start (D18, closed loop, 2026-12-11)**.
+    (a) **With the view rule on the forward lane's half circle the pass after the wait never
+    starts.** Both lanes blocked on the east half circle with the camera model feeding the costmap
+    and the view (`DISABLED_PassStartsFromTheWaitPointWithTheCamera`): the rover waits at the wait
+    point in its lane, the oncoming box goes, the confirming plan starts the pass with the view
+    pending, the rover moves to the commit point (base_link d about +0.03 m) and waits there for
+    good: 0 of 12 at both settings. The stretch's cells beside the own box were hidden by the
+    oncoming box during the approach, and from the wait point and the commit point on this left
+    curve they lie outside the scan (Findings 16's geometry). A larger gap helps a little (0.90 m:
+    simulator profile 4 of 12; 0.95 m: rover 11 of 12; measured), not as a rule. On the straight 12
+    of 12 at both settings, on the backward lane's half circle 12 of 12 (simulator profile) and 11
+    of 12 (rover). Without the camera (the costmap knows every box) every case passes (B1).
+    (b) **One run on the backward lane's half circle never passes from the wait point** (camera
+    model, rover settings, 0.025 s seed 1, also with gaps 0.90 and 0.95 m): the camera's picture of
+    the own box reaches one cell further towards the oncoming lane (a hit on the box's corner lies on
+    a cell boundary, `DISABLED_WhyNoPassFromTheWaitPoint`: cells up to x 4.45 against the box's
+    4.40), and of 130 feasible moves out from the wait point 121 are in contact and 9 over the
+    move-out share. Not looked into further; my reading: the wider picture asks for a larger end
+    offset than a move out from standstill fits in the room.
+    (c) **"As early as it can"**: built first as "brake now when the wait point can no longer be
+    reached, never beyond the stop of before"; it changed the stop of a box that appears 0.6 m
+    ahead (`BoxAppearingTooCloseStops`, 0.78 m earlier than version 1) and a pass given up at its
+    move out's start then stood further back. Taken out for the lead's "as today" (D18 item 4). What
+    it would buy: after a late box or a pass given up (D16, the oncoming box seen late) the rover
+    would stand with more room, in some runs enough for a pass from standstill (the commit point
+    lies 1.0 to 1.4 m before the box, the pass needs 1.08-1.12 m). The lead's choice.
+    (d) **A pass given up at its move out's start now waits.** `PassBlockedBeforeTheBodyLeftTheLaneIsGivenUp`
+    (D16, the oncoming box appears as the move out starts, about 1.9 m before the box): after the
+    give-up the next plan finds no pass, the wait point is still reachable, and the rover stops
+    there, 0.78 m before the stop of before (gap 0.85 less the margin 0.10 m, within a cycle).
+    (e) **A slow car ahead (B7)**: a 0.30 x 0.20 m box moving along the lane at 0.055 m/s (the
+    brief's speed) is confirmed as a block (its first contact moves 0.055 m per second, within the
+    0.15 m tolerance) and passed: 12 of 12 at both settings, no wait point, nothing touched. At 0.5
+    m/s (`follow_slow_box`'s car; that file has lane borrowing off) at the simulator's profile it is
+    never confirmed (the contact moves 0.5 m per second) and followed: no pass, nothing touched, 9
+    of 12 runs take the wait point (no pass possible from behind a car at 0.5 m/s), the rover keeps
+    base_link at least 1.45 m behind the car's rear. With lane borrowing off nothing changes.
+
 ## Limits
 
 - Static obstacles only; there is no model of oncoming traffic. With D17
@@ -1721,6 +1875,22 @@ optimisation.
 - A gap too short for a way back with the clearance leaves the rover
   stopped in the oncoming lane before the second box (D14 with D13 (b));
   Nav2's recovery (wait, back-up) follows; there is no other way out.
+- D18 waits only where the rover can still stop at the wait point: a box seen
+  late, or a pass given up (D16) after the wait point is passed, still ends in
+  the stop of before, 0.11 to 0.19 m before the box, with no way on once the
+  oncoming lane clears (no pass fits from there; Findings 20 (c) for the
+  alternative). No long BackUp is built: Nav2's BackUp drives straight, and on
+  the half circles 1.0 m back puts the rover 0.23 to 0.28 m off its lane centre
+  with no rear sensor (lead's decision). The lane trees' BackUp (0.30 m) is
+  unchanged and does not make room for a pass.
+- With D17 on, a wait on the forward lane's half circle (both lanes blocked,
+  then the oncoming lane clears) ends at the commit point for good: the space
+  the oncoming box hid is outside the camera's view from there (Findings 20
+  (a)); Nav2's progress checker ends the goal.
+- D18 decides "no pass possible now" from one plan: an obstacle the costmap
+  does not hold yet (unseen, or beyond the checked length) does not count, and
+  a pass that becomes possible only further on (a slower start) is found by the
+  confirming plan from the wait point, not before it.
 - A box seen late is stopped for in the own lane (D13 (a)): it needs about
   1.2 m before its face at the rover's settings and 1.8 m with the
   simulator's file for a pass, less than that ends in a stop (measured
@@ -1855,6 +2025,31 @@ Left out, not needed for a first check at the rover's speed:
 Not needed any more: a speed limit action (the speed profile is a session key),
 and "the stop against version 1's stop point" (`clearance_at` and
 `forward_after_stop` hold the stop as `stop_for_box` does).
+
+### Simulator checks after D18 (waiting where a pass can still start): what to run and watch (written, not run)
+
+D18 on with lane borrowing (`borrow_wait_gap_m` 0.85 m, both profiles), D17 on.
+
+1. Before judging: FollowLane's configure line ends "with the lane blocked and no pass possible
+   now, waiting 0.85 m before the obstacle (where a pass can still start)".
+2. `both_lanes_blocked` (east half circle): INFO "lane blocked, no pass possible now: waiting 0.85
+   m before it" while the rover is still coming, then a stand with base_link about 1.15 m before
+   the boxes (model 1.147-1.167 m), `clearance_at` at most 0.95 m, the corners within 0.19 m;
+   after the boxes go "the wait before the obstacle ends" and the drive on. If the oncoming box is
+   seen only after a pass started (the simulator's first run, Findings 12), D16 gives it up and the
+   rover stops where it stopped before: that is the case D18 does not cover (Limits).
+3. `both_lanes_blocked_then_clear` (new, top straight): the wait as above (body to the box about
+   0.90 m), after 5 s the oncoming box goes, the pass from the wait point ("a pass is possible,
+   passing", then the borrow line, perhaps "moving out up to the lane edge only" and "has been
+   seen"), the goal without a BackUp (`backward_m`). Bring back where it stood, the time from the
+   box's removal to the move out, the largest corner offset left and the clearance.
+4. `no_pass_in_junction`, `no_pass_near_goal`, `stop_for_box`: no wait line, the stop as before
+   (`clearance_at` 0.25 / 0.25 / 0.20 m with the footprint).
+5. `pass_box_on_arc`, `pass_box_on_straight`, `pass_box_on_right_curve`: no wait line at all (a pass
+   is possible; model B6). A wait line here means the extra plan found no pass: bring back the
+   speed and the gap at that moment.
+6. Not to run as a pass: the same two boxes on the forward lane's half circle with D17 on waits at
+   the lane edge for good after the oncoming box goes (Findings 20 (a)).
 
 ### Simulator checks after the view on the footprint's area: what to run and watch (written, not run)
 
