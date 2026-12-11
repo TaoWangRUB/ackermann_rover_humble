@@ -207,6 +207,13 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
             "borrow_view_memory_s must be positive, borrow_view_beyond_contact_m and "
             "borrow_view_stop_margin_m not negative");
   }
+  // Waiting where a pass can still start (D18): with the own lane blocked and no pass possible
+  // now, the stop is this far before the blockage (0: off, the stop of version 1).
+  lb.wait_gap_m = declareAndGet(node, p + "borrow_wait_gap_m", lb.wait_gap_m);
+  if (!(lb.wait_gap_m >= 0.0)) {
+    throw std::runtime_error("FrenetPursuitController: " + p + "borrow_wait_gap_m must not be "
+            "negative");
+  }
   const std::string zones = declareAndGet(node, p + "no_borrow_zones", std::string(""));
   zones_frame_ = declareAndGet(node, p + "no_borrow_zones_frame", std::string(""));
   const std::string zones_error = parsePolygons(zones, &lb.no_borrow_zones);
@@ -248,6 +255,14 @@ void FrenetPursuitController::configure(
   clock_ = node->get_clock();
 
   loadParameters(node);
+  // A wait point (D18) that moves on by a cell of the obstacle's picture is followed: 0.8 cell
+  // (the refined contact station scatters by a few millimetres).
+  {
+    const double res = costmap_ros_->getCostmap()->getResolution();
+    if (res > 0.0) {
+      params_.borrow.wait_follow_m = 0.8 * res;
+    }
+  }
   core_.setParams(params_);
   core_.reset();
   collision_checker_.setCostmap(costmap_ros_->getCostmap());
@@ -301,18 +316,26 @@ void FrenetPursuitController::configure(
           "before it)", view_scan_topic_.c_str(), view_max_range_m_, view_memory_s_,
           lb.view_beyond_contact_m, lb.view_stop_margin_m);
       }
+      char wait[200];
+      if (lb.wait_gap_m > 0.0) {
+        std::snprintf(wait, sizeof(wait), "with the lane blocked and no pass possible now, waiting "
+          "%.2f m before the obstacle (where a pass can still start)", lb.wait_gap_m);
+      } else {
+        std::snprintf(wait, sizeof(wait), "with the lane blocked and no pass possible now, stopping "
+          "before the obstacle (borrow_wait_gap_m 0)");
+      }
       RCLCPP_INFO(logger_, "%s: passes a blocked lane through the oncoming lane (on the %s) "
         "after %.2f s blocked at the same station (+-%.2f m), at %.2f m/s at most, moving out "
         "within %.0f %% of the curvature limit, %s, keeping "
         "%.3f m beyond the footprint where it can: lane %.3f m, lines %.3f m, end offsets every "
         "%.3f m, body %.3f m inside the lines; not in %zu zones (frame '%s', +%.2f m) nor on the "
-        "last %.2f m of a path; a pass blocked before the body left the lane is given up",
+        "last %.2f m of a path; a pass blocked before the body left the lane is given up; %s",
         plugin_name_.c_str(),
         lb.oncoming_left ? "left" : "right", lb.confirm_s, lb.confirm_station_tolerance_m,
         lb.max_speed_mps, 100.0 * lb.move_out_curvature_share, view, lb.pass_clearance_m,
         lb.lane_width_m, lb.line_width_m,
         lb.lateral_sample_step_m, lb.line_margin_m, lb.no_borrow_zones.size(),
-        zones_frame_.c_str(), lb.borrow_zone_margin_m, lb.no_borrow_before_path_end_m);
+        zones_frame_.c_str(), lb.borrow_zone_margin_m, lb.no_borrow_before_path_end_m, wait);
     }
   }
 
@@ -666,8 +689,10 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
           "the clearance", r.plan_stats.way_back_band_refusals,
           r.plan_stats.move_out_band_refusals);
       }
-      char view[96] = "";
-      if (r.view_pending) {
+      char view[160] = "";
+      if (r.wait_point) {
+        std::snprintf(view, sizeof(view), ", no pass possible now: wait point %.2f m", r.s_wait);
+      } else if (r.view_pending) {
         std::snprintf(view, sizeof(view), ", oncoming lane not seen yet: stop at the lane edge "
           "%.2f m", r.s_commit);
       }
@@ -705,6 +730,16 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
   if (r.view_cleared) {
     RCLCPP_INFO(logger_, "%s: the oncoming lane beside the obstacle has been seen: passing, at "
       "%.2f m along the path", plugin_name_.c_str(), r.s);
+  }
+  if (r.wait_taken) {
+    RCLCPP_INFO(logger_, "%s: lane blocked, no pass possible now: waiting %.2f m before it (at "
+      "%.2f m along the path, the obstacle at %.2f m)", plugin_name_.c_str(),
+      params_.borrow.wait_gap_m, r.s_wait, r.wait_contact_s);
+  }
+  if (r.wait_ended) {
+    RCLCPP_INFO(logger_, "%s: the wait before the obstacle ends: %s, at %.2f m along the path",
+      plugin_name_.c_str(), r.wait_ended_by_pass ? "a pass is possible, passing" :
+      "the lane is free or no longer waited for", r.s);
   }
   if (r.pass_given_up) {
     RCLCPP_INFO(logger_, "%s: pass given up: the pass trajectory is blocked %s at %.2f m along "

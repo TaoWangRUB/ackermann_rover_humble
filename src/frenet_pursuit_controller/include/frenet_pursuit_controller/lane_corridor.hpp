@@ -83,6 +83,18 @@ struct LaneBorrowParams
   /// While that stretch has not been seen, the move out's speed profile stops at the commit
   /// point: the last station where the stopped body is still inside the own lane, less this.
   double view_stop_margin_m{0.0};
+  /// D18: with the own lane blocked where borrowing is allowed and no pass possible now (no valid
+  /// candidate with the oncoming lane allowed), the rover stops this far before the blockage
+  /// instead of obstacle_stop_margin_m and waits there: along the path, from base_link's station
+  /// where it stands to the station at which the costmap footprint first touches the blockage on
+  /// the own lane's stop plan (the same distance obstacle_stop_margin_m keeps). The room a pass
+  /// needs from standstill, measured in the closed loop, plus a margin (design D18). 0: off (the
+  /// stop of version 1 as before).
+  double wait_gap_m{0.85};
+  /// A wait point that moves on (away from the rover) by at least this is followed; one that
+  /// moves back is not (the rover does not back up). The plugin sets it from the costmap's cell
+  /// (0.8 cell: a cell of the obstacle's picture, less what the station's refinement scatters).
+  double wait_follow_m{0.04};
   /// D16: during a borrow, when no candidate is valid and the body is still inside the own lane,
   /// the borrow ends and the rover stops in its lane (a new pass needs a new confirmation). Only
   /// the tests that show the case without D16 turn it off; not a parameter of the plugin.

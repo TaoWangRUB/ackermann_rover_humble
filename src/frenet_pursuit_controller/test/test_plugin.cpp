@@ -733,7 +733,19 @@ TEST_F(PluginBorrowTimeTest, PlanningTimeWithBothLanesBlocked)
 // grid), so every candidate free of contact has a pose in the band and the band poses of all of
 // them are counted, every cycle (re-plan every cycle, the rover held in place). Thread CPU time
 // per cycle; reported, not held to a limit.
-TEST_F(PluginBorrowTimeTest, PlanningTimeWithTheFullBandCount)
+// The full band count during a borrow. The rover stands still 1.0 m before the box with the cell
+// in its band: no pass is possible at its first plan, so with D18 it would take the wait point and
+// never borrow; the cost measured here is the borrow's, so the wait is off (borrow_wait_gap_m 0).
+class PluginBorrowBandTimeTest : public PluginBorrowTimeTest
+{
+protected:
+  PluginBorrowBandTimeTest()
+  {
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_wait_gap_m", 0.0));
+  }
+};
+
+TEST_F(PluginBorrowBandTimeTest, PlanningTimeWithTheFullBandCount)
 {
   ctrl_->setPlan(straightPath(8.0));
   auto * cm = costmap_->getCostmap();
@@ -1010,4 +1022,59 @@ TEST_F(PluginBorrowViewTest, NarrowScansHoldAtTheLaneEdge)
   EXPECT_EQ(d.lethal_footprints, 0);
   EXPECT_GE(log.count("waiting at the lane edge"), 1);
   EXPECT_EQ(log.count("has been seen"), 0);
+}
+
+// D18 with a real costmap: boxes in both lanes (the oncoming lane's box beside the own one). The
+// rover stops borrow_wait_gap_m (0.85 m) before the first contact, base_link about 0.85 + 0.287 m
+// before the box's face at x 3.0, and says why; with borrow_wait_gap_m 0 it drives up to the stop
+// of before (obstacle_stop_margin_m before the contact).
+class PluginBorrowNoWaitTest : public PluginTest
+{
+protected:
+  PluginBorrowNoWaitTest()
+  {
+    given_ = borrowParams("course");
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_confirm_s", 0.0));
+    given_.push_back(rclcpp::Parameter("FollowLane.borrow_wait_gap_m", 0.0));
+  }
+};
+
+TEST_F(PluginBorrowTest, WaitsWhereAPassCanStillStartWhenBothLanesAreBlocked)
+{
+  waitOutTheLogThrottle();
+  ctrl_->setPlan(straightPath(8.0));
+  markCourseRect(costmap_->getCostmap(), 3.0, 3.2, 0.3, 0.5, nav2_costmap_2d::LETHAL_OBSTACLE);
+  LogCapture log;
+  const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0);
+  const double gap = node_->get_parameter("FollowLane.borrow_wait_gap_m").as_double();
+  std::printf("[plugin wait] gap %.2f m: y max %.3f m, end x %.3f (base_link %.3f m before the "
+    "face), end v %.2f, body clearance %.3f m, lethal footprints %d; log lines: %d 'waiting', %d "
+    "'passing through'\n", gap, d.max_y, d.end_x, 3.0 - d.end_x, d.end_v, d.min_body_clearance,
+    d.lethal_footprints, log.count("no pass possible now: waiting"),
+    log.count("passing through the oncoming lane"));
+  EXPECT_DOUBLE_EQ(gap, 0.85);
+  EXPECT_LE(d.max_y, 0.083);
+  EXPECT_DOUBLE_EQ(d.end_v, 0.0);
+  // The contact: the padded front 0.287 m before the box's cells, which in this costmap (the
+  // course frame turned against the grid) reach up to 0.13 m nearer than the face (measured: the
+  // stop with the wait off lies 0.51 m before the face, 0.10 m before the contact); the stop
+  // within a cycle's travel of the wait point.
+  EXPECT_GT(3.0 - d.end_x, gap + 0.287);
+  EXPECT_LT(3.0 - d.end_x, gap + 0.287 + 0.15);
+  EXPECT_EQ(d.lethal_footprints, 0);
+  EXPECT_GE(log.count("no pass possible now: waiting"), 1);
+  EXPECT_EQ(log.count("passing through the oncoming lane"), 0);
+}
+
+TEST_F(PluginBorrowNoWaitTest, StopsBeforeTheBoxWithTheWaitOff)
+{
+  ctrl_->setPlan(straightPath(8.0));
+  markCourseRect(costmap_->getCostmap(), 3.0, 3.2, 0.3, 0.5, nav2_costmap_2d::LETHAL_OBSTACLE);
+  const Drive d = driveByTheBox(*ctrl_, *costmap_, 0.0);
+  std::printf("[plugin wait] gap 0: end x %.3f (base_link %.3f m before the face), end v %.2f, "
+    "body clearance %.3f m\n", d.end_x, 3.0 - d.end_x, d.end_v, d.min_body_clearance);
+  EXPECT_DOUBLE_EQ(d.end_v, 0.0);
+  EXPECT_LE(d.max_y, 0.083);
+  EXPECT_LT(3.0 - d.end_x, 0.287 + 0.10 + 0.15);
+  EXPECT_GT(d.min_body_clearance, 0.0);
 }

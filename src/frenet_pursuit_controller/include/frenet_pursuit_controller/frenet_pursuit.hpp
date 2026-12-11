@@ -67,6 +67,20 @@
 // pass needs a new confirmation. This also ends a wait at the commit point when the oncoming lane
 // turns out blocked. With the body already outside, the held trajectory rule above applies.
 //
+// A blocked lane with no way round it now is waited at from where a pass can still start (D18):
+// when the own lane is blocked (the own lane's plan stops for an obstacle), no pass is possible
+// now (the plan with the oncoming lane allowed finds no valid candidate: the confirming plan once
+// D9 has confirmed the block, before that an extra plan made only to ask, from the pass speed D11
+// brakes to) and borrowing is allowed
+// over the stretch a move out from the wait point is checked on (from the wait point over
+// collision_check_length_m), the own lane's stop moves back to the wait point, borrow.wait_gap_m
+// before the first contact (instead of obstacle_stop_margin_m), if the rover can still stop there
+// at decel_max; else the stop of version 1. Once taken, the rover waits there until a pass starts
+// (from standstill) or the own lane is free: a wait point that moves back (the obstacle's picture
+// grows) is not followed (it stops where it can, and never backs up), one that moves on by at
+// least borrow.wait_follow_m is. Where borrowing is not allowed, and without lane borrowing,
+// nothing changes.
+//
 // With lane borrowing the planner also keeps a clearance where it can: the
 // caller's band check (the footprint grown by borrow.pass_clearance_m) ranks
 // the candidates free of contact, inside the own lane as well. The held
@@ -204,6 +218,18 @@ struct StepResult
   /// (false).
   double pass_blocked_s{std::numeric_limits<double>::quiet_NaN()};
   bool pass_blocked_on_road{false};
+  /// D18: the held plan stops at the wait point before a blockage no pass can get round now
+  /// (s_wait, NaN otherwise; wait_contact_s: the first contact it keeps borrow.wait_gap_m from);
+  /// this cycle the rover took the wait point (wait_taken) or left it (wait_ended: a pass starts
+  /// or the own lane is free); and whether this re-plan made the extra plan that asks whether a
+  /// pass is possible now (wait_probe).
+  bool wait_point{false};
+  double s_wait{std::numeric_limits<double>::quiet_NaN()};
+  double wait_contact_s{std::numeric_limits<double>::quiet_NaN()};
+  bool wait_taken{false};
+  bool wait_ended{false};
+  bool wait_ended_by_pass{false};
+  bool wait_probe{false};
 };
 
 class FrenetPursuit
@@ -255,6 +281,11 @@ public:
 
 private:
   double targetSpeed() const;
+  /// D18: the station, to 2 mm, at which the held own lane stop plan first touches the blockage
+  /// (between its first colliding check pose s_hit and the pose one check step before).
+  double refinedContact(double s_from, double s_hit, const CollisionFn & collides) const;
+  /// D18: borrowing is allowed at every station of [s_from, s_to] (0.05 m apart).
+  bool borrowAllowedOver(double s_from, double s_to) const;
   FrenetState measuredState(const Pose2 & pose, double v, double yaw_rate, double s) const;
 
   FrenetPursuitParams params_;
@@ -272,6 +303,9 @@ private:
   // D17: the move out of the borrow has not been seen yet; its stretch ends at view_to_s_.
   bool view_pending_{false};
   double view_to_s_{0.0};
+  // D18: the rover has taken the wait point before the current blockage (it keeps waiting there
+  // until a pass starts or the own lane is free, also when the wait point moves back).
+  bool waiting_{false};
   double clock_s_{0.0};   // cycle time when the caller gives none
   Trajectory held_;
   bool new_path_{false};

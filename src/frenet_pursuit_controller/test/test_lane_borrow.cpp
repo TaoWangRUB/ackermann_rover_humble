@@ -158,6 +158,13 @@ struct World
   /// The footprint the stack had before 2026-12-11: the 0.22 m circle (contact, the band its
   /// radius plus the pass clearance, the clearance check against it), for comparisons.
   bool circle_footprint{false};
+  /// D18: these boxes are taken away once the rover has stood at the wait point for
+  /// remove_after_wait_s (> 0) (with the camera their cells leave its costmap at once).
+  std::vector<obstacles::Rect> remove_on_wait;
+  double remove_after_wait_s{-1.0};
+  /// A box that moves (B7): boxes[moving_index] is moving(t) at plant time t.
+  std::function<obstacles::Rect(double t)> moving;
+  int moving_index{-1};
 };
 
 struct Pass
@@ -252,6 +259,30 @@ struct Pass
   // kept the band free (0: band free), and its end offset.
   int band_poses_at_borrow_start{-1};
   double d_end_at_borrow_start{kNaN};
+  // D18: cycles whose held plan stops at the wait point, wait points taken and left, the extra
+  // plans that asked whether a pass is possible; the first wait point and the contact it keeps
+  // the gap from (controller's s); the time stood there (commanded 0), the true pose and station
+  // 1 s after the first stop there and the largest distance moved from it while still waiting;
+  // the largest body corner left of the own lane's centre while waiting; when the boxes were
+  // taken away; the true station at the first borrow start.
+  int wait_cycles{0};
+  int wait_taken{0};
+  int wait_ended{0};
+  int wait_probes{0};
+  double s_wait{kNaN};
+  double wait_contact_s{kNaN};
+  double stood_at_wait_s{0.0};
+  double t_first_wait_stop{kNaN};
+  Pose2 wait_pose{kNaN, kNaN, kNaN};
+  double wait_s_true{kNaN};
+  double wait_creep_m{0.0};
+  double max_corner_waiting{-1e9};
+  double t_removed{kNaN};
+  double t_borrow_start{kNaN};
+  double s_true_borrow_start{kNaN};
+  // B7: the smallest distance along the lane from base_link to the moving box's rear (its
+  // centre less half its length), and the true station where the rover first stood still.
+  double min_follow_gap{1e9};
 };
 
 Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1e9)
@@ -339,6 +370,9 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
   double last_d = 0.0;
   double last_dyaw = 0.0;
   bool view_missing_now = false;
+  bool waiting_now = false;
+  bool removed = false;
+  double last_s_true = 0.0;
   double prev_cycle_t = -1.0;
   bool in_confirmed_pass = false;
   bool late_switched = false;
@@ -448,8 +482,8 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
     };
   sc.on_result = [&out, &world, &jump_index, &rebuild, &in_pass, &borrowing_now, &borrow_seen,
       &borrow_start_t, &appeared, &present, &last_true, &last_d, &last_dyaw, &view_missing_now, &prev_cycle_t,
-      &in_confirmed_pass, &late_switched, cam, &ctrl_seen, &prev_held, &diagnose](double t,
-      const StepResult & r) {
+      &in_confirmed_pass, &late_switched, cam, &ctrl_seen, &prev_held, &diagnose, &waiting_now,
+      &removed, &last_s_true](double t, const StepResult & r) {
       if (r.pass_given_up && world.diagnose_give_up && ctrl_seen != nullptr && prev_held.valid) {
         diagnose(t, r);
       }
@@ -461,6 +495,52 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
       prev_cycle_t = t;
       view_missing_now = r.view_pending;
       out.view_pending_cycles += r.view_pending ? 1 : 0;
+      // D18.
+      waiting_now = r.wait_point;
+      out.wait_cycles += r.wait_point ? 1 : 0;
+      out.wait_taken += r.wait_taken ? 1 : 0;
+      out.wait_ended += r.wait_ended ? 1 : 0;
+      out.wait_probes += r.wait_probe ? 1 : 0;
+      if (r.wait_point && std::isnan(out.s_wait)) {
+        out.s_wait = r.s_wait;
+        out.wait_contact_s = r.wait_contact_s;
+      }
+      if (r.wait_point && r.v <= 0.0) {
+        if (std::isnan(out.t_first_wait_stop)) {
+          out.t_first_wait_stop = t;
+        }
+        if (std::isnan(out.wait_pose.x) && t - out.t_first_wait_stop >= 1.0 - 1e-9) {
+          out.wait_pose = last_true;
+          out.wait_s_true = last_s_true;
+        }
+        out.stood_at_wait_s += dt;
+      }
+      if (r.wait_point && !std::isnan(out.wait_pose.x)) {
+        out.wait_creep_m = std::max(out.wait_creep_m,
+            std::hypot(last_true.x - out.wait_pose.x, last_true.y - out.wait_pose.y));
+      }
+      if (world.remove_after_wait_s > 0.0 && !removed &&
+        out.stood_at_wait_s >= world.remove_after_wait_s)
+      {
+        for (const auto & b : world.remove_on_wait) {
+          for (auto it = present.begin(); it != present.end(); ++it) {
+            if (std::fabs(it->cx - b.cx) < 1e-9 && std::fabs(it->cy - b.cy) < 1e-9) {
+              present.erase(it);
+              break;
+            }
+          }
+          if (cam) {
+            cam->forget(b);
+          }
+        }
+        rebuild();
+        removed = true;
+        out.t_removed = t;
+      }
+      if (r.borrow_started && std::isnan(out.t_borrow_start)) {
+        out.t_borrow_start = t;
+        out.s_true_borrow_start = last_s_true;
+      }
       if (r.view_pending && std::isnan(out.s_commit)) {
         out.s_commit = r.s_commit;
       }
@@ -595,7 +675,24 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
       const auto & tc = truth[hint];
       const double d = signedOffset(tc, p.x, p.y);
       last_true = p;
+      last_s_true = tc.s;
       last_d = d;
+      if (world.moving && world.moving_index >= 0 &&
+        static_cast<std::size_t>(world.moving_index) < present.size())
+      {
+        const obstacles::Rect m = world.moving(ts);
+        obstacles::Rect & cur = present[static_cast<std::size_t>(world.moving_index)];
+        if (std::hypot(m.cx - cur.cx, m.cy - cur.cy) > 1e-3 || std::fabs(m.yaw - cur.yaw) > 1e-3) {
+          cur = m;
+          rebuild();
+        }
+        // Along the lane: base_link to the box's rear (the box's own heading).
+        const double ahead = std::cos(m.yaw) * (m.cx - p.x) + std::sin(m.yaw) * (m.cy - p.y) -
+          m.hl;
+        if (out.borrow_starts == 0) {
+          out.min_follow_gap = std::min(out.min_follow_gap, ahead);
+        }
+      }
       last_dyaw = normalizeAngle(p.yaw - tc.theta);
       if (d > out.max_d) {
         out.max_d = d;
@@ -616,6 +713,9 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         }
         if (view_missing_now) {
           out.max_corner_view_missing = std::max(out.max_corner_view_missing, dc);
+        }
+        if (waiting_now) {
+          out.max_corner_waiting = std::max(out.max_corner_waiting, dc);
         }
       }
       double body_now = 1e9;
@@ -1083,6 +1183,29 @@ void expectStop(
   expectSafeCommands(p);
 }
 
+/// Lane borrowing with the wait off (borrow_wait_gap_m 0): the stop of version 1 before a blockage
+/// no pass can get round (the tests of "both lanes blocked stops as version 1").
+SimConfig withoutWait(SimConfig c)
+{
+  c.controller.borrow.wait_gap_m = 0.0;
+  return c;
+}
+
+/// With the wait (D18): the rover stands borrow_wait_gap_m before the first contact instead of
+/// obstacle_stop_margin_m, so version 1's stop less the difference, within the stop's scatter; in
+/// its lane, nothing touched, no pass.
+void expectWait(const Pass & p, const Pass & v1, const SimConfig & cfg)
+{
+  EXPECT_FALSE(p.r.finished);
+  EXPECT_EQ(p.borrow_starts, 0);
+  EXPECT_GE(p.wait_taken, 1);
+  EXPECT_EQ(p.fp_hits, 0);
+  EXPECT_LE(p.max_corner, kCentreLineFace);
+  const double shift = cfg.controller.borrow.wait_gap_m - cfg.controller.planner.obstacle_stop_margin_m;
+  EXPECT_NEAR(p.end_s, v1.end_s - shift, 0.10);
+  expectSafeCommands(p);
+}
+
 /// Off the road: a body corner beyond the inner face of the oncoming lane's edge line or of
 /// the own lane's edge line.
 bool offRoad(const Pass & p)
@@ -1181,7 +1304,8 @@ void printVersionOneStop(const Pass & v1)
     "hits)\n", v1.end_s, v1.min_body_clearance, v1.min_fp_clearance, v1.fp_hits);
 }
 
-// Both lanes blocked: stops before the boxes as version 1, never moves out.
+// Both lanes blocked: with the wait off (borrow_wait_gap_m 0) stops before the boxes as version 1;
+// with it (D18) at the wait point, gap - obstacle_stop_margin_m earlier; never moves out.
 TEST(LaneBorrow, BothLanesBlockedStopsAsVersionOne)
 {
   Scenario sc = straight(10.0);
@@ -1192,11 +1316,15 @@ TEST(LaneBorrow, BothLanesBlockedStopsAsVersionOne)
   for (const double period : kPeriods) {
     for (unsigned seed : {1u, 2u, 3u}) {
       const Pass v1 = drive(sc, measuredPlant(seed, period), world);
-      const Pass p = drive(sc, withBorrow(measuredPlant(seed, period), {}), world);
+      const Pass p = drive(sc, withoutWait(withBorrow(measuredPlant(seed, period), {})), world);
+      const SimConfig cfg = withBorrow(measuredPlant(seed, period), {});
+      const Pass w = drive(sc, cfg, world);
       printPass("[blocked] " + periodLabel(period, seed), p);
+      printPass("[blocked, wait] " + periodLabel(period, seed), w);
       printVersionOneStop(v1);
       SCOPED_TRACE(periodLabel(period, seed));
       expectStop(p, v1, period);
+      expectWait(w, v1, cfg);
     }
   }
 }
@@ -2424,11 +2552,15 @@ TEST_F(LaneBorrowSimSpeed, BothLanesBlockedStops)
   for (const double period : kPeriods) {
     for (unsigned seed : {1u, 2u, 3u}) {
       const Pass v1 = drive(sc, simSpeed(seed, period), world);
-      const Pass p = drive(sc, withBorrow(simSpeed(seed, period), {}), world);
+      const Pass p = drive(sc, withoutWait(withBorrow(simSpeed(seed, period), {})), world);
+      const SimConfig cfg = withBorrow(simSpeed(seed, period), {});
+      const Pass w = drive(sc, cfg, world);
       printPass("[sim blocked] " + periodLabel(period, seed), p);
+      printPass("[sim blocked, wait] " + periodLabel(period, seed), w);
       printVersionOneStop(v1);
       SCOPED_TRACE(periodLabel(period, seed));
       expectStop(p, v1, period, 0.30, simFileParams().planner.check_step_m);
+      expectWait(w, v1, cfg);
     }
   }
 }
@@ -2779,6 +2911,9 @@ void viewPasses(
         // Without the rule as before it (unseen space counts as free).
         EXPECT_FALSE(touches(off));
         EXPECT_FALSE(offRoad(off));
+        // D18: a pass is possible here, so the wait point is never taken (B6).
+        EXPECT_EQ(p.wait_cycles, 0);
+        EXPECT_EQ(off.wait_cycles, 0);
       }
     }
     std::printf("[%s view pass] camera near limit %.2f m\n", tag.c_str(), cam.near_m);
@@ -3075,7 +3210,7 @@ TEST(LaneBorrowView, BorrowPastTheViewCheckIsNotCheckedAgain)
 // D16 alone (the costmap knows every box, no view check): a box appears in the oncoming lane,
 // beside the box in the own lane, in the cycle the move out starts. The body is still inside
 // the own lane, so the pass is given up and the rover stops before the first box in its lane,
-// as without lane borrowing; no new pass starts (the oncoming lane stays blocked). Before D16 the
+// at the wait point (D18: the give-up leaves room before the box); no new pass starts (the oncoming lane stays blocked). Before D16 the
 // rover went on along its move out to the stop point of the pass, out of its lane. (The body
 // already outside: BoxAheadInTheOncomingLaneDuringABorrow, D13 (b) as before.)
 TEST(LaneBorrowView, PassBlockedBeforeTheBodyLeftTheLaneIsGivenUp)
@@ -3107,7 +3242,12 @@ TEST(LaneBorrowView, PassBlockedBeforeTheBodyLeftTheLaneIsGivenUp)
       EXPECT_FALSE(touches(p));
       // The give-up plan starts at another station than version 1's plans, so its first contact
       // lies on another point of the 0.05 m check grid.
-      EXPECT_NEAR(p.end_s, v1.end_s, cfg.controller.planner.check_step_m + 0.30 * period + 0.01);
+      // The pass given up at the start of its move out leaves room before the box: the rover then
+      // waits (D18) gap - obstacle_stop_margin_m before version 1's stop (within a cycle's
+      // travel and the scatter of the stop).
+      EXPECT_GE(p.wait_taken, 1);
+      EXPECT_NEAR(p.end_s, v1.end_s - (cfg.controller.borrow.wait_gap_m -
+        cfg.controller.planner.obstacle_stop_margin_m), 0.10);
       expectSafeCommands(p);
       EXPECT_GT(old.max_corner, kCentreLineFace);
     }
@@ -4100,6 +4240,412 @@ TEST(LaneBorrowFootprint, TheCellModelChecksTheFootprintAsNav2)
     }
   }
 }
+
+// ------------------------------------------------------------------------------------------------
+// D18: with the own lane blocked and no pass possible now, the rover waits where a pass can still
+// start (borrow_wait_gap_m before the first contact) instead of driving up to the blockage.
+
+namespace
+{
+
+/// Both lanes blocked by 0.20 m boxes side by side: on the straight, on the forward lane's east
+/// half circle (the simulator's both_lanes_blocked; the oncoming lane inside) and on the backward
+/// lane's (the oncoming lane outside).
+struct WaitCase
+{
+  std::string name;
+  Scenario sc;
+  obstacles::Rect own;
+  obstacles::Rect oncoming;
+  double s_near;
+  double s_far;
+  std::vector<std::vector<Point2>> zones;
+};
+
+std::vector<WaitCase> waitCases()
+{
+  return {
+    {"straight", straight(10.0), obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2),
+      obstacles::box(5.0, 0.4, 0.0, 0.2, 0.2), 4.9, 5.1, {}},
+    {"forward half circle", halfCircle(), obstacles::box(2.5 + 2.2, 0.0, M_PI / 2.0, 0.2, 0.2),
+      obstacles::box(2.5 + 1.8, 0.0, M_PI / 2.0, 0.2, 0.2), kArcBoxS - 0.1, kArcBoxS + 0.1,
+      hall::noBorrowZones()},
+    {"backward half circle", backwardHalfCircle(),
+      obstacles::box(2.5 + 1.8, 0.0, M_PI / 2.0, 0.2, 0.2),
+      obstacles::box(2.5 + 2.2, 0.0, M_PI / 2.0, 0.2, 0.2), kBackArcBoxS - 0.1,
+      kBackArcBoxS + 0.1, hall::noBorrowZones()},
+  };
+}
+
+enum class WaitMode
+{
+  kOncomingRemoved,   ///< B1: the oncoming box goes after 5 s at the wait point
+  kNothingRemoved,    ///< B2: both stay; 60 s at the wait point
+  kOwnRemoved,        ///< B3: the own box goes after 5 s at the wait point
+};
+
+const char * waitModeName(WaitMode m)
+{
+  switch (m) {
+    case WaitMode::kOncomingRemoved: return "oncoming box taken away";
+    case WaitMode::kNothingRemoved: return "nothing taken away";
+    case WaitMode::kOwnRemoved: return "own box taken away";
+  }
+  return "?";
+}
+
+void printWaitRun(const std::string & label, const Pass & p, double s_near)
+{
+  std::printf("%-58s %s | wait taken %d, ended %d, probes %d | wait point %s m before the contact, "
+    "base_link stood %s m before the near face (true), stood %.1f s, creep %.4f m, corner while "
+    "waiting %s m | first stop there at %s s, removed at %s s, borrow start %s s at %s m before the face | borrows %d/%d, "
+    "given up %d | d max %+.3f m, corners %+.3f .. %+.3f m | body %s, footprint %s (%d hits) | "
+    "end s %.2f\n", label.c_str(), p.r.finished ? "goal" : "STOP", p.wait_taken, p.wait_ended,
+    p.wait_probes, num(p.wait_contact_s - p.s_wait).c_str(),
+    num(std::isnan(p.wait_s_true) ? kNaN : s_near - p.wait_s_true, "%5.3f").c_str(),
+    p.stood_at_wait_s, p.wait_creep_m,
+    num(p.max_corner_waiting < -1e8 ? kNaN : p.max_corner_waiting, "%+.3f").c_str(),
+    num(p.t_first_wait_stop, "%.1f").c_str(), num(p.t_removed, "%.1f").c_str(),
+    num(p.t_borrow_start, "%.1f").c_str(),
+    num(std::isnan(p.s_true_borrow_start) ? kNaN : s_near - p.s_true_borrow_start, "%5.3f").c_str(),
+    p.borrow_starts, p.backs, p.given_up, p.max_d, p.min_corner, p.max_corner,
+    clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_fp_clearance).c_str(),
+    p.fp_hits, p.end_s);
+}
+
+struct WaitTally
+{
+  int runs{0};
+  int ok{0};
+  int passed{0};
+  double stand_gap_min{1e9}, stand_gap_max{-1e9};
+  double corner_waiting{-1e9};
+  double creep{0.0};
+  double body_min{1e9};
+  double corner_max{-1e9};
+};
+
+/// Both lanes blocked, every case, period and seed: B1 (the oncoming box taken away after 5 s at
+/// the wait point: the pass starts there from standstill and completes), B2 (nothing taken away:
+/// stands at the wait point for 60 s, never leaves its lane, no creep), B3 (the own box taken away:
+/// drives on in its lane). gap: borrow_wait_gap_m (NaN: the settings' own; 0: the rule off, today's
+/// stop, the baseline). camera: the camera model feeds the costmap (and with view_rule the seen
+/// space, D17). Returns the tallies per case; expect: check the gates' expectations.
+std::vector<WaitTally> waitRuns(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  const std::vector<unsigned> & seeds, WaitMode mode, double gap = kNaN, bool camera = false,
+  bool view_rule = false, bool expect = true)
+{
+  std::vector<WaitTally> out;
+  for (const auto & c : waitCases()) {
+    WaitTally tally;
+    for (const double period : kPeriods) {
+      for (const unsigned seed : seeds) {
+        SimConfig cfg = withBorrow(config(seed, period), c.zones);
+        if (!std::isnan(gap)) {
+          cfg.controller.borrow.wait_gap_m = gap;
+        } else if (std::getenv("WAIT_GAP_OVERRIDE")) {
+          // By hand: the gates with another gap.
+          cfg.controller.borrow.wait_gap_m = std::atof(std::getenv("WAIT_GAP_OVERRIDE"));
+        }
+        const bool rule = cfg.controller.borrow.wait_gap_m > 0.0;
+        World w = camera ? cameraWorld({c.own, c.oncoming}, view_rule) : World();
+        if (!camera) {
+          w.boxes = {c.own, c.oncoming};
+        }
+        if (mode == WaitMode::kOncomingRemoved) {
+          w.remove_on_wait = {c.oncoming};
+        } else if (mode == WaitMode::kOwnRemoved) {
+          w.remove_on_wait = {c.own};
+        }
+        w.remove_after_wait_s = mode == WaitMode::kNothingRemoved ? -1.0 : 5.0;
+        Scenario sc = c.sc;
+        // The approach at 0.30 m/s at most, then 60 s (B2) or the wait and the pass.
+        sc.t_max = c.s_near / 0.30 + (mode == WaitMode::kNothingRemoved ? 65.0 : 40.0);
+        const Pass p = drive(sc, cfg, w, c.s_far);
+        const std::string pl = periodLabel(period, seed);
+        printWaitRun("[" + tag + " " + waitModeName(mode) + (rule ? "] " : ", rule off] ") +
+          c.name + " " + pl, p, c.s_near);
+        ++tally.runs;
+        const double stand = std::isnan(p.wait_s_true) ? kNaN : c.s_near - p.wait_s_true;
+        if (!std::isnan(stand)) {
+          tally.stand_gap_min = std::min(tally.stand_gap_min, stand);
+          tally.stand_gap_max = std::max(tally.stand_gap_max, stand);
+        }
+        tally.corner_waiting = std::max(tally.corner_waiting, p.max_corner_waiting);
+        tally.creep = std::max(tally.creep, p.wait_creep_m);
+        tally.body_min = std::min(tally.body_min, p.min_body_clearance);
+        tally.corner_max = std::max(tally.corner_max, p.max_corner);
+        const bool passed = p.r.finished && p.borrow_starts >= 1 && p.borrow_starts == p.backs &&
+          !touches(p) && !offRoad(p);
+        tally.passed += passed ? 1 : 0;
+        bool ok = false;
+        if (!rule) {
+          // Today's stop: no wait point, no pass (the oncoming box goes only once it has stood at
+          // a wait point, which it never takes).
+          ok = p.wait_cycles == 0 && p.borrow_starts == 0 && !p.r.finished && !touches(p) &&
+            p.max_corner <= kCentreLineFace;
+        } else if (mode == WaitMode::kOncomingRemoved && camera && view_rule &&
+          c.name == "forward half circle")
+        {
+          // With the view rule on the forward lane's half circle (a left curve): the cells beside
+          // the own box that the oncoming box hid are outside the scan from the wait point and from
+          // the commit point (Findings 16's geometry), so once the box has gone the pass waits at
+          // the commit point for the view, its body in the own lane (design D18, Limits).
+          ok = !p.r.finished && p.wait_taken >= 1 && p.view_pending_cycles > 0 &&
+            p.view_cleared == 0 && p.max_corner <= kCentreLineFace && !touches(p);
+        } else if (mode == WaitMode::kOncomingRemoved) {
+          // The pass starts from the wait point, from standstill, after the box went.
+          ok = passed && p.wait_taken >= 1 && p.max_corner_waiting <= kCentreLineFace &&
+            !std::isnan(p.t_removed) && p.t_borrow_start > p.t_removed &&
+            std::fabs(p.s_true_borrow_start - p.wait_s_true) < 0.02;
+        } else if (mode == WaitMode::kNothingRemoved) {
+          ok = !p.r.finished && p.borrow_starts == 0 && p.stood_at_wait_s >= 60.0 &&
+            p.wait_creep_m < 0.005 && p.max_corner <= kCentreLineFace && !touches(p);
+        } else {
+          ok = p.r.finished && p.borrow_starts == 0 && p.max_corner <= kCentreLineFace &&
+            !touches(p) && !std::isnan(p.t_removed);
+        }
+        tally.ok += ok ? 1 : 0;
+        if (expect) {
+          SCOPED_TRACE(tag + " " + c.name + " " + pl);
+          EXPECT_TRUE(ok);
+          EXPECT_FALSE(touches(p));
+          EXPECT_FALSE(offRoad(p));
+          expectSafeCommands(p);
+        }
+      }
+    }
+    std::printf("[%s %s%s] %s: %d of %d as required, %d passed | base_link stood %s..%s m before "
+      "the near face | corner while waiting up to %s m, creep up to %.4f m | corners up to %+.3f "
+      "m, body %s\n", tag.c_str(), waitModeName(mode), (std::isnan(gap) || gap > 0.0) ? "" :
+      ", rule off", c.name.c_str(), tally.ok, tally.runs, tally.passed,
+      num(tally.stand_gap_min > 1e8 ? kNaN : tally.stand_gap_min, "%5.3f").c_str(),
+      num(tally.stand_gap_max < -1e8 ? kNaN : tally.stand_gap_max, "%5.3f").c_str(),
+      num(tally.corner_waiting < -1e8 ? kNaN : tally.corner_waiting, "%+.3f").c_str(),
+      tally.creep, tally.corner_max, clearanceText(tally.body_min).c_str());
+    out.push_back(tally);
+  }
+  return out;
+}
+
+/// The gap by hand: for each gap from WAIT_GAP_FROM to WAIT_GAP_TO (0.05 m apart), B1 on every
+/// case: how many of the runs pass from the wait point.
+void waitGapSweep(const std::string & tag, const std::function<SimConfig(unsigned, double)> & config)
+{
+  const double from = std::getenv("WAIT_GAP_FROM") ? std::atof(std::getenv("WAIT_GAP_FROM")) : 0.6;
+  const double to = std::getenv("WAIT_GAP_TO") ? std::atof(std::getenv("WAIT_GAP_TO")) : 1.3;
+  for (int g = 0; from + 0.05 * g <= to + 1e-9; ++g) {
+    const double gap = from + 0.05 * g;
+    const auto t = waitRuns(tag + " gap " + num(gap), config, {1u, 2u, 3u},
+        WaitMode::kOncomingRemoved, gap, false, false, false);
+    std::printf("[wait gap] %s %.2f m: straight %d, forward half circle %d, backward half circle "
+      "%d of 12 pass from the wait point\n", tag.c_str(), gap, t[0].ok, t[1].ok, t[2].ok);
+  }
+}
+
+}  // namespace
+
+// B1: both lanes blocked, the oncoming box taken away after 5 s at the wait point: the pass starts
+// from there and completes; with the rule off (borrow_wait_gap_m 0) the stop of before and no
+// pass (the baseline).
+TEST(LaneBorrowWait, PassStartsFromTheWaitPoint)
+{
+  const auto rover = [](unsigned seed, double period) {return measuredPlant(seed, period);};
+  waitRuns("rover", rover, {1u, 2u, 3u}, WaitMode::kOncomingRemoved);
+  waitRuns("rover", rover, {1u, 2u, 3u}, WaitMode::kOncomingRemoved, 0.0);
+}
+
+// B2: nothing taken away: the rover stands at the wait point for 60 s, its body in its lane,
+// without creeping.
+TEST(LaneBorrowWait, BothLanesBlockedStandsAtTheWaitPoint)
+{
+  waitRuns("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    {1u, 2u, 3u}, WaitMode::kNothingRemoved);
+}
+
+// B3: the own box taken away while it waits: it drives on in its lane.
+TEST(LaneBorrowWait, OwnLaneClearsDrivesOn)
+{
+  waitRuns("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    {1u, 2u, 3u}, WaitMode::kOwnRemoved);
+}
+
+// B1 with the camera model feeding the costmap and the view rule on (D17, the default), by hand:
+// the oncoming box's cells leave the costmap when it goes; the pass starts once the space beside
+// the own box has been seen. Not every run passes (design D18: on the forward lane's half circle
+// the view never clears; one run on the backward lane's sees the own box one cell wider and finds
+// no move out free of contact from the wait point).
+TEST(LaneBorrowWait, DISABLED_PassStartsFromTheWaitPointWithTheCamera)
+{
+  waitRuns("rover camera D17", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    {1u, 2u, 3u}, WaitMode::kOncomingRemoved, kNaN, true, true);
+}
+
+namespace
+{
+
+/// B7: a slow box (a 0.30 x 0.20 m car) moves along the own lane of a 12 m straight ahead of the
+/// rover at speed v, its rear starting 2.0 m before the rover's front, with lane borrowing on and
+/// the oncoming lane free: does the rover keep behind it without contact, what gap does it keep
+/// (base_link to the box's rear), does it start a pass, does it take the wait point.
+void followMovingBox(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config, double v,
+  const std::vector<unsigned> & seeds)
+{
+  int touching = 0, passes = 0, waits = 0, runs = 0, finished = 0;
+  double gap_min = 1e9;
+  for (const double period : kPeriods) {
+    for (const unsigned seed : seeds) {
+      Scenario sc = straight(12.0);
+      sc.t_max = 80.0;
+      World w;
+      const double x0 = 0.237 + 2.0 + 0.15;
+      w.boxes = {obstacles::box(x0, 0.0, 0.0, 0.3, 0.2)};
+      w.moving_index = 0;
+      w.moving = [x0, v](double t) {return obstacles::box(x0 + v * t, 0.0, 0.0, 0.3, 0.2);};
+      const Pass p = drive(sc, withBorrow(config(seed, period), {}), w);
+      ++runs;
+      touching += touches(p) ? 1 : 0;
+      passes += p.borrow_starts > 0 ? 1 : 0;
+      waits += p.wait_cycles > 0 ? 1 : 0;
+      finished += p.r.finished ? 1 : 0;
+      gap_min = std::min(gap_min, p.min_follow_gap);
+      std::printf("[%s moving box %.3f m/s] %s %s | borrows %d/%d, given up %d, wait taken %d (%d "
+        "cycles) | smallest gap base_link to the box's rear %.3f m | body %s, footprint %s (%d "
+        "hits) | corners %+.3f .. %+.3f m | end s %.2f\n", tag.c_str(), v,
+        periodLabel(period, seed).c_str(), p.r.finished ? "goal" : "STOP", p.borrow_starts,
+        p.backs, p.given_up, p.wait_taken, p.wait_cycles, p.min_follow_gap,
+        clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_fp_clearance).c_str(),
+        p.fp_hits, p.min_corner, p.max_corner, p.end_s);
+      SCOPED_TRACE(tag + " " + periodLabel(period, seed));
+      EXPECT_FALSE(touches(p));
+      EXPECT_FALSE(offRoad(p));
+      expectSafeCommands(p);
+    }
+  }
+  std::printf("[%s moving box %.3f m/s] %d runs: %d reach the goal, %d start a pass, %d take the "
+    "wait point, %d touching; smallest gap base_link to the box's rear %.3f m\n", tag.c_str(), v,
+    runs, finished, passes, waits, touching, gap_min);
+}
+
+}  // namespace
+
+// B7: a box moving ahead in the lane at 0.055 m/s (the brief's speed) at the rover's settings.
+TEST(LaneBorrowWait, SlowBoxAheadIsFollowedOrPassed)
+{
+  followMovingBox("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    0.055, {1u, 2u, 3u});
+}
+
+// By hand: why a run at the wait point does not pass once the oncoming box has gone (WAIT_CASE,
+// WAIT_PERIOD, WAIT_SEED, WAIT_CAMERA): 3 s after the box went, a plan with the oncoming lane
+// allowed from the rover's state, and its counts.
+TEST(LaneBorrowWait, DISABLED_WhyNoPassFromTheWaitPoint)
+{
+  const auto c = waitCases()[std::getenv("WAIT_CASE") ? std::atoi(std::getenv("WAIT_CASE")) : 2];
+  const double period = std::getenv("WAIT_PERIOD") ? std::atof(std::getenv("WAIT_PERIOD")) : 0.025;
+  const unsigned seed = std::getenv("WAIT_SEED") ? std::atoi(std::getenv("WAIT_SEED")) : 1;
+  const bool camera = std::getenv("WAIT_CAMERA") != nullptr;
+  World w = camera ? cameraWorld({c.own, c.oncoming}, true) : World();
+  if (!camera) {
+    w.boxes = {c.own, c.oncoming};
+  }
+  w.remove_on_wait = {c.oncoming};
+  w.remove_after_wait_s = 5.0;
+  double t_said = -1.0;
+  Scenario sc = c.sc;
+  sc.t_max = c.s_near / 0.30 + 40.0;
+  w.inspect = [&](double t, const Pose2 & p, const FrenetPursuit & ctrl,
+      const camera::CameraModel * cam) {
+      if (!ctrl.hasTrajectory() || t < t_said) {
+        return;
+      }
+      t_said = t + 3.0;
+      const auto & ref = ctrl.reference();
+      const auto pr = ref.project(p.x, p.y, ref.sMin(), ref.sMax());
+      FrenetPlanner planner(ctrl.params().planner);
+      FrenetState st;
+      st.s = pr.s;
+      st.d = pr.d;
+      st.v = 0.0;
+      PlanStats ps;
+      const CollisionFn col = [&](double x, double y, double yaw) {
+          return cam ? cam->costmap().footprintHits(x, y, yaw) : false;
+        };
+      const obstacles::Footprint band = obstacles::footprint(ctrl.params().borrow.pass_clearance_m);
+      const CollisionFn inb = [&](double x, double y, double yaw) {
+          return cam ? cam->costmap().footprintHits(x, y, yaw, band) : false;
+        };
+      const Trajectory tr = planner.plan(ref, st, ctrl.params().planner.speed.v_max, ref.length(),
+          col, &ps, &ctrl.corridor(), true, inb);
+      if (cam && t > 15.0) {
+        std::string cells;
+        for (int i = -40; i <= 40; ++i) {
+          for (int j = -40; j <= 40; ++j) {
+            const double cx = c.own.cx + 0.05 * i, cy = c.own.cy + 0.05 * j;
+            if (cam->costmap().lethal(static_cast<int>(std::floor(cx / 0.05)),
+              static_cast<int>(std::floor(cy / 0.05))))
+            {
+              char b[48];
+              std::snprintf(b, sizeof(b), " (%.3f, %.3f)", cx, cy);
+              cells += b;
+            }
+          }
+        }
+        std::printf("[why] lethal cells near the own box (%.2f, %.2f):%s\n", c.own.cx, c.own.cy,
+          cells.c_str());
+      }
+      std::printf("[why] t %.1f s %.3f d %+.3f: %s d_end %+.2f | %d/%d feasible of %d, corridor %d, "
+        "move-out share %d, move-out band %d, own offsets only %d, blocked %d at %.2f\n", t, pr.s,
+        pr.d, tr.valid ? "plan" : "none", tr.d_end, ps.feasible, ps.evaluated, ps.candidates,
+        ps.corridor_rejections, ps.move_out_rejections, ps.move_out_band_refusals,
+        ps.own_offsets_only, ps.own_lane_blocked, ps.first_contact_s);
+    };
+  const Pass p = drive(sc, withBorrow(measuredPlant(seed, period), c.zones), w, c.s_far);
+  printWaitRun("[why] " + c.name + " " + periodLabel(period, seed), p, c.s_near);
+}
+
+// By hand: the gap (WAIT_GAP_FROM, WAIT_GAP_TO).
+TEST(LaneBorrowWait, DISABLED_WaitGapSweep)
+{
+  waitGapSweep("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);});
+}
+
+#ifdef NAV2_CONFIG_DIR
+TEST_F(LaneBorrowSimSpeed, PassStartsFromTheWaitPoint)
+{
+  waitRuns("sim", simSpeed, {1u, 2u, 3u}, WaitMode::kOncomingRemoved);
+  waitRuns("sim", simSpeed, {1u, 2u, 3u}, WaitMode::kOncomingRemoved, 0.0);
+}
+
+TEST_F(LaneBorrowSimSpeed, BothLanesBlockedStandsAtTheWaitPoint)
+{
+  waitRuns("sim", simSpeed, {1u, 2u, 3u}, WaitMode::kNothingRemoved);
+}
+
+TEST_F(LaneBorrowSimSpeed, OwnLaneClearsDrivesOn)
+{
+  waitRuns("sim", simSpeed, {1u, 2u, 3u}, WaitMode::kOwnRemoved);
+}
+
+TEST_F(LaneBorrowSimSpeed, DISABLED_PassStartsFromTheWaitPointWithTheCamera)
+{
+  waitRuns("sim camera D17", simSpeed, {1u, 2u, 3u}, WaitMode::kOncomingRemoved, kNaN, true, true);
+}
+
+// B7 at the simulator's profile: 0.055 m/s, and follow_slow_box's car speed 0.5 m/s.
+TEST_F(LaneBorrowSimSpeed, SlowBoxAheadIsFollowedOrPassed)
+{
+  followMovingBox("sim", simSpeed, 0.055, {1u, 2u, 3u});
+  followMovingBox("sim", simSpeed, 0.5, {1u, 2u, 3u});
+}
+
+TEST_F(LaneBorrowSimSpeed, DISABLED_WaitGapSweep)
+{
+  waitGapSweep("sim", simSpeed);
+}
+#endif  // NAV2_CONFIG_DIR
 
 #endif  // NAV2_CONFIG_DIR
 

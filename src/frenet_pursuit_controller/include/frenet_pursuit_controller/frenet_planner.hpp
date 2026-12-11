@@ -118,6 +118,9 @@ struct Trajectory
   /// stopped body is still inside the own lane, less the caller's margin) because the space it
   /// moves into has not been seen yet (D17); not an obstacle.
   bool view_stop{false};
+  /// With obstacle_stop: the stop is the wait point before a blockage that no pass can get round
+  /// now (D18), borrow.wait_gap_m before the first contact instead of obstacle_stop_margin_m.
+  bool wait_stop{false};
   QuinticPolynomial lat;
   SpeedProfile profile;
 

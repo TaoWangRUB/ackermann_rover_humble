@@ -87,6 +87,7 @@ std::string FrenetPursuit::setPath(const std::vector<Point2> & points, bool borr
   corridor_.build(ref_, params_.borrow, borrow_on_path_);
   blocked_ = false;  // its station was on the old path
   view_pending_ = false;
+  waiting_ = false;
   held_ = Trajectory{};
   new_path_ = true;
   located_ = false;
@@ -121,6 +122,7 @@ void FrenetPursuit::reset()
   borrowing_ = false;
   blocked_ = false;
   view_pending_ = false;
+  waiting_ = false;
   clock_s_ = 0.0;
   held_ = Trajectory{};
   new_path_ = false;
@@ -139,6 +141,42 @@ double FrenetPursuit::targetSpeed() const
   }
   // The drive cannot go slower than v_min; a lower limit is driven at v_min.
   return std::max(vt, params_.planner.speed.v_min);
+}
+
+double FrenetPursuit::refinedContact(
+  double s_from, double s_hit, const CollisionFn & collides) const
+{
+  double lo = std::max(s_from, s_hit - std::max(0.01, params_.planner.check_step_m));
+  double hi = s_hit;
+  const auto hits = [&](double s) {
+      const CartesianState c = held_.cartesian(ref_, s);
+      return collides(c.x, c.y, c.theta);
+    };
+  if (!collides || lo >= hi || hits(lo)) {
+    return hi;
+  }
+  while (hi - lo > 0.002) {
+    const double mid = 0.5 * (lo + hi);
+    if (hits(mid)) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  return hi;
+}
+
+bool FrenetPursuit::borrowAllowedOver(double s_from, double s_to) const
+{
+  if (!corridor_.active() || !corridor_.borrowOnPath()) {
+    return false;
+  }
+  for (double s = s_from; s < s_to; s += 0.05) {
+    if (!corridor_.borrowAllowed(s)) {
+      return false;
+    }
+  }
+  return corridor_.borrowAllowed(s_to);
 }
 
 FrenetState FrenetPursuit::measuredState(const Pose2 & pose, double v, double yaw_rate, double s) const
@@ -340,8 +378,72 @@ StepResult FrenetPursuit::step(
         }
         r.own_lane_blocked = true;
         r.blocked_for_s = now - blocked_since_s_;
+        // D18: no pass possible now (the confirming plan found none, or before the confirmation
+        // the plan with the oncoming lane allowed finds none): stop at the wait point.
+        const bool pass_now = r.borrow_confirmed && !stats.own_offsets_only;
+        bool wait = false;
+        if (!pass_now && params_.borrow.wait_gap_m > 0.0 && held_.obstacle_stop &&
+          !held_.road_stop)
+        {
+          // Once taken, the wait lasts until a pass starts (the confirming plan finds one) or the
+          // lane is free: no extra plan then, so a pass that looks possible before the
+          // confirmation does not move the rover on towards the blockage.
+          bool pass_possible = false;
+          if (!r.borrow_confirmed && !waiting_) {
+            // From the pass speed: D11 brings the rover down to it while the block is confirmed,
+            // so a pass that needs it is possible (a faster start would refuse every move out).
+            FrenetState from = start;
+            from.v = std::min(start.v, std::min(targetSpeed(), params_.borrow.max_speed_mps));
+            PlanStats probe;
+            planner_.plan(ref_, from, targetSpeed(), ref_.length(), collides, &probe, corridor,
+              true, in_band);
+            pass_possible = !probe.own_offsets_only;
+            stats.collision_checks += probe.collision_checks;
+            stats.band_checks += probe.band_checks;
+            r.wait_probe = true;
+          }
+          if (!pass_possible) {
+            const double s_contact = refinedContact(start.s, held_.s_collision, collides);
+            const double s_wait = s_contact - params_.borrow.wait_gap_m;
+            const auto & sp = params_.planner.speed;
+            // The nearest station the profile can stop at from the start speed within decel_max
+            // (down to v_min, then the stop approach at v_min; at v_min or slower: here).
+            const double s_earliest = start.s + (start.v <= sp.v_min + 1e-6 ? 0.0 :
+              sp.stop_approach_m + (start.v * start.v - sp.v_min * sp.v_min) /
+              (2.0 * std::max(1e-3, sp.decel_max)));
+            const bool allowed = borrowAllowedOver(s_wait,
+                std::min(ref_.length(), s_wait + params_.planner.collision_check_length_m));
+            // Taken only where the rover can still stop at the wait point (else the stop of before,
+            // version 1's, nothing new); once taken it stays until a pass or a free lane.
+            if (allowed && (waiting_ || s_wait >= s_earliest)) {
+              wait = true;
+              r.wait_taken = !waiting_;
+              waiting_ = true;
+              // At the wait point; one that moved back (the obstacle's picture grew) and that the
+              // rover can no longer stop at: as early as it can, never beyond the stop of version 1.
+              const double s_stop = std::min(held_.profile.sStop(), std::max(s_wait, s_earliest));
+              held_.profile.build(ref_, start.s, start.v, targetSpeed(),
+                std::max(start.s, std::min(ref_.length(), s_stop)), sp);
+              held_.profile.capFromStart(std::min(targetSpeed(), params_.borrow.max_speed_mps),
+                sp.decel_max);
+              held_.wait_stop = true;
+              r.wait_point = true;
+              r.s_wait = s_stop;
+              r.wait_contact_s = s_contact;
+            }
+          }
+        }
+        if (!wait && waiting_) {
+          waiting_ = false;
+          r.wait_ended = true;
+          r.wait_ended_by_pass = pass_now;
+        }
       } else {
         blocked_ = false;
+        if (waiting_) {
+          waiting_ = false;
+          r.wait_ended = true;
+        }
       }
     }
     stats.collision_checks += r.plan_stats.collision_checks;
@@ -415,6 +517,11 @@ StepResult FrenetPursuit::step(
   r.borrowing = borrowing_;
   r.d_end = held_.d_end;
   r.view_pending = view_pending_ && held_.view_stop;
+  // D18: every cycle, whether the held plan stops at the wait point (and where).
+  r.wait_point = held_.wait_stop;
+  if (held_.wait_stop && std::isnan(r.s_wait)) {
+    r.s_wait = held_.profile.sStop();
+  }
   if (held_.view_stop) {
     r.s_commit = held_.profile.sStop();
   }
@@ -440,8 +547,11 @@ StepResult FrenetPursuit::step(
   // view (D17, held the same way): the hold ends when the way is free (a plan without such a
   // stop) or the stop point has moved on.
   const bool held_stop_point = held_.obstacle_stop || held_.view_stop;
-  if (obstacle_hold_ && (!held_stop_point ||
-    s_stop > obstacle_hold_s_ + params_.obstacle_restart_distance_m))
+  // D18: a wait point that moves on by a cell of the obstacle's picture is followed.
+  const double restart = held_.wait_stop ?
+    std::min(params_.obstacle_restart_distance_m, params_.borrow.wait_follow_m) :
+    params_.obstacle_restart_distance_m;
+  if (obstacle_hold_ && (!held_stop_point || s_stop > obstacle_hold_s_ + restart))
   {
     obstacle_hold_ = false;
   }

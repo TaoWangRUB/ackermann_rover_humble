@@ -158,6 +158,15 @@ controller_server:
                                     # of the obstacle's near face)
       borrow_view_stop_margin_m: 0.0  # the commit point lies this far before the last station
                                     # with the stopped body inside the own lane
+      borrow_wait_gap_m: 0.85       # with the own lane blocked where borrowing is allowed and
+                                    # no pass possible now (both lanes blocked), the rover stops
+                                    # this far before the blockage instead of
+                                    # obstacle_stop_margin_m and waits there, so that a pass can
+                                    # still start from standstill once the oncoming lane clears:
+                                    # along the path, base_link's station to the station where the
+                                    # costmap footprint first touches the blockage. The room a
+                                    # pass needs from standstill (closed loop) plus a margin (the
+                                    # change's design, D18); 0: off (the stop of version 1)
       no_borrow_zones: ""           # polygons [[[x, y], [x, y], ...], ...] where the oncoming lane
                                     # is never used (junctions; the launch file computes them
                                     # from the lane map)

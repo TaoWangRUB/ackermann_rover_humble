@@ -260,6 +260,16 @@ public:
   }
 
   const obstacles::Grid & costmap() const {return costmap_;}
+  /// A box taken away: its cells leave the costmap (the obstacle layer clears them by ray tracing
+  /// once the camera sees through; here at once).
+  void forget(const obstacles::Rect & b)
+  {
+    costmap_.remove(b);
+    // The newest scan's hits on it are not marked again by the next update either.
+    hits_.erase(std::remove_if(hits_.begin(), hits_.end(), [&b](const auto & h) {
+        return obstacles::overlap(obstacles::Rect{h.x, h.y, 0.0, 1e-4, 1e-4}, b);
+      }), hits_.end());
+  }
   const frenet_pursuit_controller::SeenSpace & seenSpace() const {return seen_;}
 
   /// The view rule's check at time now: every cell under the footprint's area at (x, y, yaw) was
