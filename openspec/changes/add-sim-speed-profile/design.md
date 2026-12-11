@@ -34,7 +34,9 @@ Facts checked for this change:
 - The simulated D435i's depth image has a near clip of 0.30 m
   (`_d435i_sensors.urdf.xacro`); the depth scan reaches 2.5 m (`obstacle_max_range`). The camera
   is 0.187 m ahead of base_link, the footprint a 0.22 m circle around base_link, the chassis
-  front 0.237 m ahead of it.
+  front 0.237 m ahead of it. (Measured with the circle. Since 2026-12-11 the footprint is the
+  body's outline grown by 0.05 m, its front 0.287 m ahead of base_link: add-lane-borrow-pass
+  D6; the circle carried Nav2's default padding of 0.01 m, so it reached 0.23 m.)
 
 ## Goals / Non-Goals
 
@@ -116,7 +118,8 @@ response at speed decides first.
 control period + one costmap update) + stop margin = (4.0 - 0.09) / 6.0 + 0.5 + 2.0 (0.10 + 0.10
 + 0.20) + 0.15 = 2.10 m (speed latency 0.10 s, S11, S13); a lane change past an obstacle (brake to 0.30 m/s on the first blocked
 plan, confirm while braking, move out over about 1.05 m) needs 2.1 to 2.2 m at 2.0 m/s: set
-2.2 m. With the 0.22 m footprint the check reaches 2.42 m ahead of base_link; the depth scan
+2.2 m. With the 0.22 m footprint the check reaches 2.42 m ahead of base_link (with the outline
+footprint of 2026-12-11, front 0.287 m: 2.49 m, 0.21 m to spare); the depth scan
 reaches 2.5 m from the camera, which is 0.198 m ahead of base_link by TF (`d435i_depth_frame` at
 0.198, 0.018, 0.183), so 2.70 m: 0.28 m to spare. Close up the camera sees nothing nearer than
 0.30 m (the simulated sensor's near clip); every beam to an obstacle that close reads -inf

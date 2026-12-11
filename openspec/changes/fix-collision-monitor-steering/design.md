@@ -171,4 +171,8 @@ current speed and yaw rate as a fixed arc for `time_before_collision` 1.2 s: at 
 just outside the lanes (markers 19 and 20 across junction J2, marker 13 outside the west half
 circle): 4 events in lap A, 2 in lap B, each 0.1 to 0.2 s of simulated time, speed reduced by
 8 to 16 %, never a stop. It grows with speed. Open: a shorter `time_before_collision` at the
-simulator's speed, or leave it.
+simulator's speed, or leave it. (Measured with the costmaps' footprint of that day, the 0.22 m
+circle, padded to a 16-gon of 0.23 m. Since 2026-12-11 the published footprint is the body's
+outline grown by 0.05 m (add-lane-borrow-pass D6): 0.287 m ahead, 0.137 m to the sides instead of
+0.23 m, so the projected shape reaches 0.057 m further ahead and 0.093 m less far to the sides;
+the marker events are to be measured again.)

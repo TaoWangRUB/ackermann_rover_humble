@@ -22,11 +22,16 @@ Facts this design rests on (the lead checked them; geometry from
   both straights; the half circles have radius 2.0 m on the centre line
   (forward lane 2.2 m outside, backward lane 1.8 m inside).
 - Rover outline from base_link (the rear axle centre): front 0.237 m, rear
-  0.066 m, half width 0.087 m. The costmaps' footprint is a circle,
-  `robot_radius` 0.22 m around base_link: 0.133 m wider than the body on
-  each side, 0.017 m short of the front; the front corners (0.2525 m from
-  base_link) lie 0.0325 m outside it. `collision_monitor` uses the same
-  circle with `/scan`.
+  0.066 m, half width 0.087 m. Since 2026-12-11 the costmaps' footprint is
+  that outline grown by `footprint_padding` 0.05 m (front 0.287 m, rear
+  0.116 m, half width 0.137 m), and `collision_monitor`, the behaviours and
+  `FollowLane` use it (D6). Before, it was `robot_radius` 0.22 m with Nav2's
+  default padding of 0.01 m: a 16-gon reaching 0.23 m ahead and to the
+  sides, 0.143 m wider than the body on each side, the nose 0.007 m and the
+  front corners 0.022 m outside it (written here as 0.133, 0.017 and
+  0.0325 m against an unpadded 0.22 m circle; Findings 18). Every result in
+  this design before "Test results of the footprint" was measured with the
+  circle.
 - `/scan` comes from the depth camera (0.198 m ahead of base_link): forward
   field of view only, `obstacle_max_range` 2.5 m. The camera's minimum
   range is 0.3 m. A box the rover passes leaves the view and stays marked
@@ -80,9 +85,10 @@ refuse in junction zones and near the goal; stop as before when both lanes
 are blocked; no change at all with borrowing off; with 143 candidates the
 longest control cycle fits its budget (100 ms of wall time).
 
-Non-goals: oncoming or moving traffic, reversing, a rectangle footprint for
-the costmaps and the collision monitor (parking needs it too: a separate
-change), two-lane roads, the real rover.
+Non-goals: oncoming or moving traffic, reversing, two-lane roads, the real
+rover. (A rectangle footprint for the costmaps and the collision monitor was
+a non-goal until 2026-12-11; the simulator's three cases of Findings 18 made
+it part of this change: D6 as built.)
 
 ## Decisions
 
@@ -243,15 +249,63 @@ before a zone) looks passable when the move-out starts; the rover then ends
 beside the box in the oncoming lane, before the zone. Documented by its
 test; nothing beyond the checked length is claimed.
 
-### D6. Collision footprint
+### D6. Collision footprint (as built 2026-12-11: the body's outline with a margin, one shape for the stack)
 
-Contact is checked with the costmap's footprint (Nav2's footprint check on
-the costmap, the 0.22 m circle), so the plan agrees with
-`collision_monitor`. The body outline is used for the corridor only. With
-the circle, a 0.20 m box centred in the lane needs base_link at d >= 0.32 m
-plus up to one cell; with the 0.02 m band (D12) the first band-free grid
-offset is 0.35 m. The re-check of the held trajectory every cycle and the
-obstacle stop use the plain footprint, as in version 1.
+Every collision check of the stack uses one shape: the body's outline from base_link (the rear
+axle's centre; `course_map/geometry.py` from the URDF: front 0.237 m, rear 0.066 m, half width
+0.087 m to the wheels' outer faces) grown by a margin of 0.05 m on every side. Both costmaps set
+it in both parameter files (`nav2_params.yaml`, `nav2_params_rpp.yaml`) as `footprint` (the
+outline) and `footprint_padding` (the margin; Nav2's `padFootprint` moves every vertex away from
+base_link by it along both axes, so the rectangle grows by 0.05 m on every side: front 0.287 m,
+rear 0.116 m, half width 0.137 m); no file sets `robot_radius`. FollowLane takes the local
+costmap's padded footprint for its contact check (Nav2's `footprintCostAtPose`: the cells along
+the edges) and pads it again by `pass_clearance_m` for the band (D12); the collision monitor's
+`FootprintApproach` reads `/local_costmap/published_footprint` (the padded footprint) and the
+behaviours `local_costmap/published_footprint`; the corridor (D2) uses the unpadded outline. So
+the plan, the monitor and the behaviours agree on one shape, the reason this decision gave for the
+circle before. FollowLane warns once at configure when the costmap's unpadded footprint is not the
+outline its corridor uses, or is a circle; a test checks every costmap of both files against the
+outline and the padding the closed-loop model uses (`StackFootprint`).
+
+Before 2026-12-11 the shape was `robot_radius` 0.22 m with Nav2's default `footprint_padding` 0.01
+m: a 16-gon reaching 0.23 m ahead and to the sides (inscribed 0.225 m, circumscribed 0.234 m, in
+the costmaps' own log lines), 0.143 m wider than the body on each side, with the nose 0.007 m and
+the front corners 0.022 m outside it (Findings 18).
+
+**The margin** (lead's rule: as D12 derived the band, each error named and taken from a measurement
+or from code; one number for all sides). "Measured": closed loop or the model of Nav2's check;
+"code": read in the URDF or Nav2 1.3.11's sources.
+
+| error | size | from | front | side | rear |
+|---|---|---|---|---|---|
+| Nav2's check looks at the cells along the footprint's edges only (Bresenham from vertex cell to vertex cell): at headings off the grid it finds a box late | into the true 0.20 m box up to 16 to 23 mm (four runs of 1000 random approaches; 38 to 51 mm into its cells); 0 with box and rover along the grid | measured (`TheCellModelChecksTheFootprintAsNav2`) | yes | yes | yes (the same check; not measured) |
+| tracking: the footprint's vertices where the rover is against where the held trajectory puts them, across its heading (base_link's offset and the heading error together) | rover 7.4 mm, simulator 19.5 mm (passes, four periods; base_link alone 5.4 and 13.7 mm) | measured (`DefaultClearanceCoversTheTrackingError`) | along the track the stop margin covers it | yes | yes |
+| the steered front wheels stand out of the side (the outline's sides are the wheels' outer faces) | 16.6 mm at the curvature limit (inner wheel at 0.447 rad), 11.9 mm (the outer wheel's rear corner); 3 to 4 mm on the hall's half circles; at x 0.14 to 0.21 m | code (URDF: wheel radius 0.0385 m, steering joints at x 0.174, y +-0.087 m; Ackermann angles) | no | yes | no |
+| what the footprint can cut between two check poses 0.05 m apart (its vertices' paths against the footprints at both poses) | 0 on a straight, 5.3 to 6.4 mm on the hall's half circles (curvature 0.45 to 0.56 1/m), 20.0 mm at the curvature limit | measured (`footprintCutAt`) | yes | yes | yes |
+| range noise of the depth camera | simulator: none (the rgbd sensor has no noise element); D435i: the data sheet gives a depth RMS error of up to 2 % of the range (my reading of the data sheet, not re-read here): up to 10 mm at the last marks before a stop (0.3 to 0.5 m) | code / data sheet | yes | no (the scan sees a box's side only at an angle) | no (no rear sensor) |
+| the box's picture in cells | 0 to 50 mm larger than the box | code | safe side | safe side | safe side |
+| odometry drift while a box is held from memory (beside the rover, or nearer than the camera's 0.3 m) | not measured | - | yes | yes | yes |
+
+Sums, for the contact checks without the band (driving in the lane, stops, a box beside the lane):
+side on the half circles 21 + 19.5 + 4 + 6.4 = 50.9 mm, on a straight 21 + 19.5 = 40.5 mm; front
+23 + 10 (rover) + 6.4 = 39.4 mm; rear 21 + 19.5 + 6.4 = 46.9 mm. The side decides: 0.05 m (the
+strict sum on the half circles, 50.9 mm, rounds up to 0.06 m; my reading, not measured: its four
+maxima come from different runs and situations, the tracking maximum from one pass at 0.05 s in
+the simulator's profile; the lead's call). Moves at the curvature limit (moves out, ways back):
+21 + 19.5 + 16.6 + 20 = 77 mm, more than the margin; there the band is a hard rule (R3, D14), so
+the plan keeps margin and band, 0.15 m, from the cells.
+
+What 0.02, 0.03 and 0.05 m change (model, rover settings; Test results of the footprint, table
+"margin"): the smallest side distance of a box beside the lane that is driven by 0.15 / 0.17 /
+0.19 m (the circle: 0.27 m), the first band-free offset beside a 0.20 m box 0.30-0.35 / 0.35 /
+0.35-0.40 m, the nose at a stop 0.07-0.10 / 0.08-0.13 / 0.11-0.15 m before the box, the room a
+pass needs from standstill 1.10 / 1.10-1.15 / 1.15-1.20 m. 0.02 and 0.03 m leave the side short of
+the errors above by 30 and 20 mm.
+
+Inflation: the inscribed radius of the padded footprint is its rear, 0.116 m, above
+`inflation_radius` 0.10 m, so the inflation layer still writes 253 into every inflated cell (two
+cells), as with the circle (inscribed 0.225 m): MPPI (`consider_footprint: false`) and Smac
+Hybrid's centre check see the same costmap as before. Not changed (Findings 18, Limits).
 
 ### D7. Speed and planning time
 
@@ -346,34 +400,48 @@ end, zones in another frame): there the rover approaches at 0.50 m/s and the
 stop is commanded from `min_speed_mps` (0.30 m/s, the simulator file's
 `stop_approach_m` over the last 0.5 m); with borrowing off nothing changes.
 
-### D12. Planning clearance (lead's rule)
+### D12. Planning clearance (lead's rule; as built for the footprint, 2026-12-11)
 
-Every candidate pose is checked with two footprints: the costmap's
-footprint (contact) and the same footprint grown by `pass_clearance_m` (the
-band): for a circle the radius plus the clearance, for a polygon Nav2's
-`padFootprint`. The choice is D4's. The band also holds inside the own
-lane, and it does not change "blocked" (D9). With `lane_borrow` false there
-is no band. A negative clearance is refused at configure.
+Every candidate pose is checked with two footprints: the costmap's footprint (contact) and the
+same footprint grown by `pass_clearance_m` (the band): for a polygon (the stack's since
+2026-12-11) Nav2's `padFootprint`, for a circle the radius plus the clearance. The choice is D4's.
+The band also holds inside the own lane, and it does not change "blocked" (D9). With
+`lane_borrow` false there is no band. A negative clearance is refused at configure.
 
-Default 0.02 m, by the lead's rule: the largest lateral tracking error of
-base_link from the held trajectory during a pass in the closed loop, plus
-the 1.4 mm the circle can cut between two check poses 0.05 m apart, rounded
-up to a full centimetre, at least 0.02 m. Measured
-(`DefaultClearanceCoversTheTrackingError`, measured plant):
+Default 0.10 m, by the lead's rule for the footprint: a held pass must survive the obstacle's
+picture growing by one costmap cell, so the band is one cell (0.05 m) + the largest tracking error
+during a pass in the closed loop + what the band can cut between two check poses, rounded up to a
+full centimetre. With a polygon the tracking error that matters is the footprint's: its vertices
+where the rover is against where the held trajectory puts them at the same station, across the
+trajectory's heading (base_link's offset and the heading error together). The cut is the largest
+distance of a vertex's path between two check poses 0.05 m apart from the footprints at both poses:
+0 on a straight, growing with the curvature; the planner's limit (1/0.45 m) is taken, since ways
+back are not held to the move-out share. Measured (`DefaultClearanceCoversTheTrackingError`,
+measured plant, every pass test of the suite, band 0.10 m):
 
 | settings | 0.025 s | 0.037 s | 0.05 s | 0.1 s |
 |---|---|---|---|---|
-| rover (0.30 m/s), passes T3 to T5b | 5.1 mm | 4.8 mm | 4.7 mm | 5.7 mm |
-| simulator (2.0 m/s, T13), pass at 0.30 m/s (before 2026-12-10) | 10.9 mm | 11.3 mm | 12.1 mm | 11.7 mm |
-| simulator (2.0 m/s, T13), pass at 0.50 m/s (2026-12-10) | 9.8 mm | 9.1 mm | 9.7 mm | 8.2 mm |
+| rover (0.30 m/s): footprint vertices / base_link | 6.6 / 5.2 mm | 5.4 / 4.6 mm | 5.9 / 4.5 mm | 7.4 / 5.4 mm |
+| simulator (2.0 m/s, pass at 0.50 m/s): footprint vertices / base_link | 19.5 / 13.7 mm | 9.0 / 7.9 mm | 10.5 / 9.1 mm | 9.3 / 7.9 mm |
 
-12.1 + 1.4 = 13.6 mm, rounded up 0.02 m. Re-derived at the pass speed 0.50
-m/s (2026-12-10, the same test, both settings, all four periods): the
-largest is 9.8 mm (simulator, 0.025 s), 9.8 + 1.4 = 11.2 mm, rounded up
-0.02 m: the default stays 0.02 m. The rover's row is unchanged (it cruises at
-0.30 m/s, below the cap). A first run with 0.03 m gave
-tracking errors 0.6 to 1.1 mm larger (6.2 / 5.5 / 5.3 / 6.4 mm, rover
-settings).
+| curvature 1/m | 0 | 0.45 (r 2.2 m) | 0.56 (r 1.8 m) | 1.0 | 1.78 (80 %) | 2.22 (limit) |
+|---|---|---|---|---|---|---|
+| cut of the footprint / of the band | 0 / 0 mm | 5.3 / 7.2 mm | 6.4 / 8.5 mm | 10.7 / 14.0 mm | 16.9 / 21.9 mm | 20.0 / 26.1 mm |
+
+50 + 19.5 + 26.1 = 95.7 mm, rounded up 0.10 m. The rule was applied twice: with 0.09 m the
+tracking error came out 20.5 mm (simulator, 0.05 s) and the sum 96 mm (the first round, 0.07 m:
+89.6 mm with the footprint's cut).
+
+Room on the road (D13): with the box's cells at its faces (a 0.20 m box on the lane centre) the
+first band-free grid offset beside it is 0.10 + 0.137 + 0.10 = 0.337 -> 0.35 m, 0.40 m when its
+cells are one cell wider; the body's outer corners then lie at 0.44 to 0.49 m on a straight,
+inside the corridor's 0.57 m; in the closed loop the corners stayed within 0.571 m of the lane
+centre (0.59 m face) in every pass and late pass (Test results of the footprint).
+
+History: 0.02 m (2026-12-09 to 2026-12-11), the circle's rule (base_link's tracking error + the
+1.4 mm the circle cuts between check poses, at least 0.02 m): 5.7 mm (rover) and 9.8 to 12.1 mm
+(simulator) + 1.4 mm. With that band the costmap's picture of the box growing by one cell reached
+the held pass in the simulator (tasks 5.9).
 
 ### D13. A borrow never leaves the road (lead's rule, Findings 6)
 
@@ -691,6 +759,12 @@ already 0.02 m inside it (the corridor's `line_margin_m`), and the stop overshoo
 at most. Default 0.0 m, the smallest; a larger margin also stops the rover earlier, with less
 heading towards the oncoming lane, which is what lets the camera see it (Findings 16).
 
+**With the footprint (2026-12-11)**: `borrow_view_beyond_contact_m` 0.22 -> 0.29 m (the footprint's
+front, 0.287 m: base_link abreast of the obstacle's near face); the view circle is the footprint's
+circumscribed circle, 0.318 m (0.234 m before). With it the stretch is never seen in the closed
+loop, in no case (Findings 19); the view over the footprint rectangle's own cells would pass every
+case. Not built; D17 stays off.
+
 **Default: off** (`borrow_view_scan_topic` empty, the brief's rule: on only if the acceptance is
 met). It is not met on the forward lane's half circles: one box there passes in 10 of 12 runs at
 the rover's settings and 4 of 12 at the simulator's profile; the other runs wait at the commit
@@ -725,7 +799,7 @@ against lane borrowing:
   practice the two do not meet: the hold starts at the stop point,
   `obstacle_stop_margin_m` before the circle's contact (0.32 m from base_link
   to the box's face at the rover's settings, 0.37 m with the simulator's
-  file), and from there no move-out fits within the share of the curvature
+  file; with the footprint 0.39 and 0.44 m: its front 0.287 m + the margin), and from there no move-out fits within the share of the curvature
   limit (`MoveOutNeedsRoomBeforeTheBox`, rover settings: from standstill a
   move-out needs base_link 0.85 m before the box's face at 80 % of the
   limit (the move-out taken uses 76 %), 0.75 m at 100 %). The confirmation (1.0 s at 0.30 m/s
@@ -772,7 +846,12 @@ against lane borrowing:
   (confirmed block, move-out within the margin, corridor and zones); with a
   0.30 m back-up it cannot happen, and making it happen would need a longer
   back-up or a confirmation that does not restart on a new path, both
-  outside this change.
+  outside this change. (These numbers are the circle's. With the footprint
+  of 2026-12-11 the rover stops with base_link 0.35 to 0.39 m (rover) and
+  0.39 to 0.43 m (simulator file) before the box's face, and from standstill
+  a pass needs base_link 1.15 to 1.20 m (rover) and 1.25 to 1.35 m
+  (simulator file) before it in the closed loop; Test results of the
+  footprint.)
 
 ## The cost estimate and its test
 
@@ -1065,6 +1144,104 @@ the seed 8 run keeps its held way back once and passes.
 | Room for a move out from standstill (`MoveOutNeedsRoomBeforeTheBox`) | 0.95 m before the face at 80 % (was 0.85 m), 0.80 m at 100 % (was 0.75 m); at the obstacle stop and after one or two back-ups of 0.30 m none (two used to fit), after three (1.22 m) one | PASS (none at the stop) |
 | Oncoming box appearing 0 to 0.6 s after the move out started (`DISABLED_OncomingBoxDuringTheMoveOut`, by hand) | unchanged by the fix (same output before and after): all 84 runs per setting given up; corners at the end at most 0.088 m (rover, every delay), at the simulator's profile 0.088 to 0.133 m up to 0.4 s, 0.228 m at 0.5 s and 0.291 m at 0.6 s (Limits); nothing touched. With R2 (measured, not built): simulator 0.5 s 1 run and 0.6 s 12 runs stopped on the held pass instead, corners at the end 0.440 and 0.447 m | documents D16 and R2 |
 
+### Test results of the footprint (2026-12-11)
+
+Worktree `wip/footprint` (base da9e2a3), container `jazzy_slam_x86_64`, `colcon build
+--packages-select frenet_pursuit_controller ackermann_nav2_bringup --symlink-install` (niced,
+worktree overlay), tests on ROS domain 72 with localhost discovery (sweeps by hand on 73). "Before"
+is da9e2a3's own `test_lane_borrow` binary (the circle) run beside it. Footprint 0.05 m, band 0.10
+m. In the model the costmap's check is Nav2's (the cells along the footprint's edges); "touching"
+is the body or the footprint (body + margin) overlapping a box itself; the footprint's overlap
+with the box's cells and Nav2's own contact at the true pose are printed beside it.
+
+| gate | result | status |
+|---|---|---|
+| G1 free lanes and the lap (both settings, four periods) | every free-lane, lap and junction run prints the same as before (75 `[free]` lines identical, `test_closed_loop` identical apart from times): no new stop, same tracking | PASS |
+| G2 late boxes (tables below; give-up sweeps 756 runs per setting, three seeds; the regular late-box tests 0.5 to 2.0 / 2.5 m, two seeds) | none given up, none touching, none off the road, every run passes or stops in its lane; at the rover's settings passes from 1.25 m on the straight as before, the half circles 0.05 m later or earlier at single gaps; at the simulator's profile from 1.75 m (before 1.80 m) on the straight | PASS |
+| G3 a parked 0.30 x 0.20 m box, side 0.26 m from the lane centre, five alignments (1 cm steps over a cell), four periods, three seeds, borrowing off and on | rover 120 of 120 and simulator profile 120 of 120 drive by without planning a stop, no borrow; footprint 0.080 m and body 0.170 m from the box at the closest. Smallest side distance driven by in every run: 0.18 m (rover and simulator profile); the 0.22 m circle in the same model 0.27 m (at 0.26 m 8 of 60 runs plan a stop: the simulator's case 1) | PASS |
+| G4 the box's picture grows by one cell on every side 0 to 2.0 s after the borrow start, straight and forward half circle, both settings, four periods, three seeds | 144 of 144 pass, none given up; the footprint at least 0.062 m from the grown picture. With the circle and its 0.02 m band in the same model (one seed): 46 of 48 pass, at the simulator's profile 2 of 4 runs with the growth at 2.0 s put the circle into the grown cells (-0.009 m); the model does not reproduce the simulator's give-up of tasks 5.9 itself | PASS |
+| G5 both lanes blocked (straight; east half circle with the nominal and the late-seeing camera) | unchanged: no move out with the nominal camera, D16 ends the late-seeing camera's moves (rover 12 of 12, simulator 12 of 12; before 10 + 2), corners at most 0.096 m (nominal) and 0.151 m (late camera) against the 0.19 m face; body at least 0.108 m from the boxes (before 0.022 m) | PASS |
+| G6 D17 with the camera model | see Findings 19 (c): as built (the footprint's circumscribed circle, 0.318 m) 0 of 12 pass in every case at both settings, the rover waits at the commit point (1.08 to 1.44 m before the face, corner at most 0.174 m); with the footprint rectangle's own cells 12 of 12 in every case at both settings; with the old 0.234 m circle rover 11 of 12, simulator 0 of 12 on the forward half circle | D17 stays off; the lead's choice |
+| G7 planning time (CPU, this laptop) | library: confirming re-plan with both lanes blocked max 1.35 ms, full band count max 4.4 ms; plugin with the real costmap: both lanes blocked max 1.6 to 1.8 ms, band count max 1.4 to 1.5 ms; worst cycle about 6 % of the 100 ms budget (before 1.4 / 4.8 / 1.8 / 1.6 ms) | PASS |
+| G8 every test | frenet_pursuit_controller 146 results, 0 failures, 20 skipped (by hand); ackermann_nav2_bringup 104, 0 failures; the re-derived expectations below; `openspec validate add-lane-borrow-pass --strict` valid | PASS |
+
+Late-box give-up sweeps, rover settings (rows with a difference; every other gap 1.20 to 2.20 m
+the same; "P" pass, "S" stop in the own lane):
+
+| gap m | straight before | after | forward half circle before | after | backward half circle before | after |
+|---|---|---|---|---|---|---|
+| 1.20 | 12 S | same | 12 S | same | 2 P 10 S | 4 P 8 S |
+| 1.35 | 12 P | same | 9 P 3 S | 12 S | 12 P | same |
+| 1.40 | 12 P | same | 12 P | 11 P 1 S | 12 P | same |
+
+Simulator profile (rows with a difference; 1.20 to 1.45 m 12 S and 1.85 to 2.20 m 12 P in every
+case, before and after):
+
+| gap m | straight before | after | forward half circle before | after | backward half circle before | after |
+|---|---|---|---|---|---|---|
+| 1.50 | 12 S | same | 12 S | same | 3 P 9 S | 7 P 5 S |
+| 1.55 | 12 S | same | 12 S | same | 8 P 4 S | 11 P 1 S |
+| 1.60 | 12 S | same | 12 S | same | 10 P 2 S | 12 P |
+| 1.70 | 12 S | same | 3 P 9 S | 12 S | 12 P | same |
+| 1.75 | 12 S | 3 P 9 S | 10 P 2 S | 9 P 3 S | 12 P | same |
+| 1.80 | 4 P 8 S | 7 P 5 S | 12 P | 11 P 1 S | 12 P | same |
+
+The numbers for the lead (model):
+
+| | rover settings | simulator profile | with the circle |
+|---|---|---|---|
+| band (`pass_clearance_m`) | 0.10 m | 0.10 m | 0.02 m |
+| nose at a stop before a box (closed loop, both lanes blocked on the straight) | 0.11 to 0.15 m before the face (base_link 0.35 to 0.39 m) | 0.15 to 0.19 m (0.39 to 0.43 m) | 0.03 to 0.08 / 0.09 to 0.13 m |
+| room a pass needs from standstill, closed loop, per period 0.025 / 0.037 / 0.05 / 0.1 s | 1.20 / 1.20 / 1.20 / 1.20 m | 1.35 / 1.40 / 1.35 / 1.30 m | bench 0.95 m |
+| room on the bench (one plan, 80 % / 100 % of the curvature limit) | 0.95 / 0.80 m | - | 0.95 / 0.80 m |
+| BackUp needed from the stop (room - stop) | 0.81 to 0.85 m | 0.91 to 1.01 m | - |
+| smallest side distance of a box beside the lane driven by | 0.18 m | 0.18 m | 0.27 m |
+| first band-free offset beside a 0.20 m box (straight / half circle) | 0.35 / 0.40 m | | 0.35 / 0.35 m |
+
+Proposed BackUp (lead's decision): 1.0 m, the simulator profile's largest need; the lane trees'
+BackUp is 0.30 m today (0.36 m driven in the simulator), so no pass follows a back-up.
+
+The margin's variants (model, rover settings, the band then 0.09 m; `FOOTPRINT_PADDING`):
+
+| margin | smallest side distance driven by | first band-free offset straight / half circle | nose at a stop | room from standstill (bench / closed loop) | Nav2's check late into the true box (front / side) |
+|---|---|---|---|---|---|
+| 0.02 m | 0.15 m | 0.30 / 0.35 m | 0.07 to 0.10 m | 0.80 / 1.10 m | 23 / 10 mm |
+| 0.03 m | 0.17 m | 0.35 / 0.35 m | 0.08 to 0.13 m | 0.85 / 1.10 to 1.15 m | 21 / 10 mm |
+| 0.05 m | 0.19 m | 0.35 / 0.40 m | 0.11 to 0.15 m | 0.90 / 1.15 to 1.20 m | 16 / 21 mm |
+
+Re-derived expectations (the expectation came from the circle; old -> new, why):
+
+| test | old | new | why |
+|---|---|---|---|
+| `LaneCorridor.ChoosesTheSmallestFreeOffsetAwayFromTheOncomingLane` | d_end 0.35 m | the first grid offset >= 0.10 + the footprint's half width (0.25 m) | the circle needed 0.32 m beside the box's cells |
+| `LaneBorrow.PassesABoxBesideTheLaneWithinTheLane` | cells 0.21 m right, first free 0.05 m | cells 0.21 m right, first free 0.00 m, first band-free 0.05 m | the footprint clears the cells from the centre; the case (contact on the centre, band free 0.05 m away) cannot exist with a 0.10 m band |
+| `LaneBorrow.BorrowsWhenTheLaneLeavesNoRoomBesideABox` | cells 0.16 m right | cells 0.06 m right | every in-lane offset must touch the footprint (side 0.137 m) |
+| `LaneBorrow.PassesInItsLaneInsideTheBandWhenTheLaneIsNotBlocked` | cells 0.15 m right, lane centre y 0.03 | cells 0.11 m right, lane centre y 0.01 | the same case for the footprint |
+| `LaneBorrow.BandRanksTheCandidatesFreeOfContact` | lane centre y 0.03 | -0.20 + half width + clearance - 0.025 | the same case for the footprint and its band |
+| `LaneBorrow.FootprintAlreadyInContactStaysStopped` | cell y -0.20..-0.15 | cell y -0.15..-0.10 | a cell inside the footprint and clear of the body |
+| `LaneBorrow.MoveOutKeepsTheBandFree` | without the band d_end >= 0.30 m | 0.25 m | the footprint's first free offset |
+| `LaneBorrow.MoveOutNeedsRoomBeforeTheBox` | stop gap 0.22 + margin | the footprint's front 0.287 + margin | where the stop is |
+| `LaneBorrow.BoxAheadInTheOncomingLaneDuringABorrow` | gaps 0.3 and 0.8 m, a held stop at 0.8 m | gaps 0.2 and 0.8 m, a held stop only at 0.2 m | a way back fits between the boxes from 0.3 m on and needs no stop at 0.8 m (`DISABLED_BoxAheadGapSweep`: 0.0 to 0.2 m stand, 0.3 and 0.4 m stop on the held trajectory then pass, at 0.3 m 2 of 8 with the footprint into the box, body 0.043 m) |
+| `LaneBorrow.PlanningTimeWorstCase` | wall up to 2.15 m, band wall 2.23 m, beside cell with d 0.03 | from the footprint's front and the band | the circle's reach |
+| `LaneBorrowClearance.DefaultClearanceCoversTheTrackingError` | base_link's error + 1.4 mm, at least 0.02 | one cell + the footprint's vertex error + the band's cut (D12) | the lead's rule for the footprint |
+| the D17 camera tests (`SingleBoxPassesWithTheCamera`, `ViewComesLateStandsThenPasses`, both settings) | the straight and the backward half circle pass | they pass only where the view is checked on a circle of at most 0.25 m or on the footprint's cells; with the plugin's circumscribed circle (0.318 m) the rover waits at the commit point, its body in the lane | Findings 19 (c) |
+| `PluginTest.StopsForAnObstacleInTheCostmap` | stop clear of x 2.0 - 0.22 | clear of x 2.0 - the footprint's front | the costmap's footprint |
+| the plugin tests' costmap (`PluginTest` fixtures) | 12 x 12 m, `robot_radius` 0.22 | 16 x 16 m, the stack's footprint from `nav2_params.yaml` | Nav2 counts a vertex outside the costmap as lethal; the band's reach (0.387 m ahead) put the 8 m path's last checked poses beyond a 12 m costmap and the pass was given up there |
+
+New tests: `LaneBorrowFootprint.TheCellModelChecksTheFootprintAsNav2`,
+`ParkedCarBesideTheLaneIsDrivenBy` and `PassSurvivesTheBoxGrowingByACell` (both settings),
+`StackFootprint.EveryCostmapHasTheOutlineGrownByThePadding`; by hand `DISABLED_ParkedCarSmallestSide`,
+`DISABLED_RoomFromStandstill` (both settings), `DISABLED_BoxAheadGapSweep`, `DISABLED_LateBoxDiag`,
+`DISABLED_ViewWithTheFootprint`.
+
+Commands (container, from `/workspace/.worktrees/footprint`): `source /opt/ros/jazzy/setup.bash;
+source /workspace/install/setup.bash; nice -n 19 colcon build --packages-select
+frenet_pursuit_controller ackermann_nav2_bringup --symlink-install --build-base build
+--install-base install`; `ROS_DOMAIN_ID=72 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_STATIC_PEERS=
+colcon test ...`; by hand `build/frenet_pursuit_controller/test_lane_borrow
+--gtest_also_run_disabled_tests --gtest_filter=<test>` (`FOOTPRINT_PADDING`, `PARKED_FROM`,
+`PARKED_TO`, `GIVEUP_*`, `DIAG_*` in the environment).
+
 ### Planning time against the cycle budget
 
 The controller server calls the plugin every 100 ms of wall time, in the
@@ -1331,6 +1508,95 @@ optimisation.
     1.25 m, 0.05 s, seed 8: corner 0.569 m, 131 held stops). The held check on the plan's poses
     settles it: the run keeps its held way back once and passes.
 
+18. **The circle stopped the rover beside a parked box, blocked a pass by one cell and left no way
+    on from a stop (simulator, 2026-12-11); the footprint becomes the body's outline with a margin
+    (D6 as built)**. The simulator's three cases (lead, `step9/accept4`): (1) a box parked in bay P1
+    with its side 0.26 m from the lane centre: its face cells (centre 0.255 m from the lane centre)
+    were touched by the costmap's footprint and the rover stood about 24 s beside it until Nav2's
+    BackUps shifted it 1 to 2 cm (`follow_slow_box` 3 of 3, `crossing_box_behind_parked` 2 of 2);
+    (2) a pass that kept only the 0.02 m band to the box was blocked when the costmap's picture of
+    the box grew by one cell and was given up (`pass_box_on_straight` 1 of 4, tasks 5.9); (3) from
+    the stop before a box no move out fits (0.95 m needed, BackUp 0.36 m).
+
+    What the shape was (read in Nav2 1.3.11's code, and the simulator's log): `robot_radius` 0.22 m
+    with Nav2's default `footprint_padding` 0.01 m (`costmap_2d_ros.cpp`), which pads the radius's
+    16-gon too: a 16-gon reaching 0.23 m ahead and to the sides, inscribed 0.225 m and
+    circumscribed 0.234 m (the costmaps' own ERROR lines in the simulator's log). Against the
+    lead's numbers: the side reach was 0.143 m beyond the body (not 0.133 m), the nose 0.007 m
+    (not 0.017 m) and the front corners 0.022 m (not 0.032 m) outside it; the cell in case (1) lay
+    0.23 m from the lane centre, exactly at the 16-gon's side vertex (0.23 m), not 1 mm inside a
+    0.22 m circle.
+
+    The body (read in the URDF, `ackermann_rover.urdf`, and `course_map/geometry.py`): the base's
+    collision box (0.30 x 0.09 m centred at wheel_base / 2) gives the front 0.237 m; the base's
+    visual mesh the rear 0.066 m (computed: -0.0656 m) and the sides 0.085 m; the wheels' outer
+    faces lie at +-0.087 m (radius 0.0385 m, 0.03 m wide, inward of the steering joints at x 0.174
+    m). `lane_corridor.hpp` (0.237 / 0.066 / 0.087 m) matches. Steered, a front wheel's corner stands
+    out of the side by 0.0385 m x sin(angle): at the planner's curvature limit (r 0.45 m) the inner
+    wheel turns 0.447 rad (16.6 mm out, at x 0.209 m) and the outer 0.314 rad (its rear corner
+    11.9 mm out, at x 0.138 m); at the simulated drive's steering_limit (0.4 rad, r 0.41 m) 18.2
+    mm; on the hall's half circles 3 to 4 mm. The URDF's joint limit is 0.6 rad (21.7 mm). The real
+    rover's outline was not measured.
+
+    Readers of the footprint or `robot_radius` as launched (Nav2 1.3.11 sources read; "both files"
+    = `nav2_params.yaml` (MPPI) and `nav2_params_rpp.yaml` (RPP); the simulator overlay
+    `nav2_params_sim_speed.yaml` sets no footprint):
+
+    | reader | what it does with the shape | with the polygon (as built) |
+    |---|---|---|
+    | local and global costmap (both files) | `footprint` string, else the radius's 16-gon; `footprint_padding` (default 0.01) pads either; publishes the padded footprint on `published_footprint` | the outline padded by 0.05 m: front 0.287, rear 0.116, sides 0.137 m |
+    | inflation layer (both costmaps) | inscribed radius = the padded footprint's smallest distance to an edge; cells within it (in whole cells, up to `inflation_radius` 0.10 m = 2 cells) get 253, beyond it decaying; ERROR when inflation < inscribed | inscribed 0.116 m (rear) > 0.10 m: every inflated cell is still 253, as with the circle (0.225 m); the ERROR line stays (it was there with the circle) |
+    | Smac Hybrid (planner, both files) | circle: centre cost >= 253 only, so it kept base_link 0.10 m (the inflated cells) from obstacles and never checked 0.22 m; polygon: centre >= 253 is a collision, else the full footprint (edges) when the centre cost is at least the cost at the circumscribed radius, which is 0 when inflation < circumscribed (ERROR line, as before), so at every expansion | now checks the real footprint at every expansion (slower; not measured) |
+    | MPPI `CostCritic` (`consider_footprint: false`) | collision = centre cost >= 253 (the inflated 0.10 m), the footprint is not looked at; a WARN at configure when `getUseRadius() == consider_footprint` | unchanged behaviour (the inflated cells are the same); a new WARN "Inconsistent configuration" at configure. To check the polygon MPPI needs `consider_footprint: true` and `inflation_radius` >= the circumscribed radius (0.318 m), else a centre in free space is never checked (proposal, not built: changes free-space driving) |
+    | RPP (`nav2_params_rpp.yaml`, `use_collision_detection`) | `footprintCostAtPose` with the costmap's footprint (edges) >= 253 | the polygon |
+    | FollowLane | `getRobotFootprint()` (padded) with `footprintCostAtPose` (edges) >= 254; the band: circle radius + clearance, polygon `padFootprint`; the view rule's circle: the footprint's circumscribed radius | the polygon; band = polygon padded by 0.10 m; view radius 0.318 m (0.234 m) |
+    | behaviours (BackUp, DriveOnHeading, AssistedTeleop) | `CostmapTopicCollisionChecker` on `local_costmap/published_footprint` and `costmap_raw`: `footprintCost` (edges) at the current pose and the poses ahead (`simulate_ahead_time` 2.0 s, 10 Hz) | the polygon; a BackUp checks the poses behind (its rear 0.116 m from base_link) |
+    | collision monitor `FootprintApproach` | the footprint from `/local_costmap/published_footprint` into base_link; the scan's points inside the shape (ray crossing, the whole area) projected over 1.2 s, at least 6 points | the polygon |
+    | goal and progress checkers, route server, velocity smoother | do not use the footprint | - |
+    | docking server | `footprint_topic` | not launched |
+    | scenario runner's verdicts (`min_clearance_m`, `corner_offset`) | the outline rectangle from base_link (`judges.py`), not the costmap's footprint | unchanged |
+    | Control Center ego view | the URDF's outline (`rover_monitor` ego geometry), not the costmap's footprint | unchanged |
+
+    In the closed-loop model the costmap's check stood for an exact circle against the cells' squares
+    (the area), which agrees with Nav2's 16-gon to within a cell. For a polygon that is not faithful:
+    Nav2 looks at the cells along the edges only (Bresenham from vertex cell to vertex cell, the
+    closing edge from the first vertex to the last), not inside, and at headings off the grid the
+    rasterised edge passes beside the true one. The model now does exactly that
+    (`obstacles::Grid::footprintHits`, 0 of 20 000 poses differ from `FootprintCollisionChecker`);
+    the true overlap is kept apart for the checks.
+
+19. **What the polygon changes beyond the three cases (closed loop, 2026-12-11)**.
+    (a) **Nav2's check is late at headings off the grid.** Measured on the model of the check (exact
+    to Nav2's `FootprintCollisionChecker`, 0 of 20 000 poses differ): with box and rover along the
+    costmap's grid the check finds a 0.20 m box exactly when the footprint reaches its cells; at
+    other headings up to 38 to 44 mm after the true footprint overlaps the cells and up to 16 to 23
+    mm into the true box (four runs of 1000 random approaches each, front and side). The 16-gon had
+    the same property (not measured). It is one of the margin's terms (D6).
+    (b) **A move out can turn past the box's corner.** The rectangle is narrow at base_link and
+    long; a move out at 80 % of the curvature limit turns the rover by up to about 30 degrees and
+    swings its front corner past the box's near corner, which the circle's width never allowed. At
+    the simulator's profile late boxes are now passed from 1.20 m before their face in some runs
+    (before: from 1.80 m; regular late-box test), and with the 0.07 m band of the first round the
+    true footprint overlapped the cells in such passes (body 0.046 m and more from the box). With
+    the band of the rule (0.10 m) R3 refuses those moves out: late boxes at the simulator's profile
+    are passed from 1.75 m (before 1.80 m), with the body at least 0.142 m from the box.
+    (d) **Nav2 counts a footprint vertex outside the costmap as lethal.** A check pose whose
+    footprint reaches past the costmap's edge is "in contact"; with the band's reach (0.387 m ahead)
+    the plugin test's 12 m costmap gave a pass up at its edge. In the stack the rolling 8 m window
+    leaves 4 m ahead, more than the checked 2.2 m + 0.39 m.
+    (c) **The view rule (D17) with the footprint's circumscribed circle never sees the stretch.** The
+    circle of a polygon footprint is 0.318 m (0.234 m before); in the closed loop with the camera
+    model no case passes any more (0 of 12 on the straight and both half circles, both settings;
+    the rover waits at the commit point 1.08 to 1.44 m before the face, body corner at most 0.174
+    m). Variants by hand (`DISABLED_ViewWithTheFootprint`): with the cells of the footprint
+    rectangle itself at the pose's heading every case passes, 12 of 12 at both settings,
+    including the forward lane's half circle (the stretch seen at base_link d +0.003 to +0.009 m,
+    never a stand); with the old 0.234 m circle rover 11 of 12 and simulator 0 of 12 there. My
+    reading: the circumscribed circle adds cells beside and behind the rover's poses that the
+    forward camera never sees; the rectangle's own cells lie where the camera looks. Not built
+    (D17 stays off); the change would be the plugin's view check over the footprint's cells
+    (`SeenSpace` with a rotated rectangle instead of `circleSeen`), the lead's choice.
+
 ## Limits
 
 - Static obstacles only; there is no model of oncoming traffic. With D17
@@ -1421,6 +1687,38 @@ optimisation.
   version 1's stop (every candidate is in contact at its first pose); Nav2's
   progress checker then ends the attempt and the recovery (wait, or back up)
   takes over. No special rule (lead's decision); documented by its test.
+- The footprint (D6, 2026-12-11) is untested on the rover and in the
+  simulator. The rover runs the same parameter files, so on the rover too
+  both costmaps, the collision monitor's approach, the behaviours (BackUp,
+  DriveOnHeading) and FollowLane change from the padded 0.22 m circle to the
+  outline grown by 0.05 m: the rover stops with its nose further from an
+  obstacle (0.11 to 0.15 m instead of 0.03 to 0.08 m in the model at the
+  rover's settings), drives by obstacles beside the lane down to 0.19 m from
+  the lane centre instead of 0.27 m, and a BackUp checks 0.116 m behind
+  base_link instead of 0.23 m. The real rover's outline was not measured
+  (the numbers are the URDF's); its tracking error, its steering at lock and
+  its depth camera's range noise are not the model's. The margin rests on
+  the simulated drive and the D435i's data sheet.
+- Nav2's footprint check looks at the cells along the footprint's edges only:
+  at headings off the costmap's grid it finds a box up to 17 mm (front) and
+  18 mm (side) after the true footprint has reached it (measured on the
+  model of the check); a cell wholly inside the footprint is never seen. The
+  margin covers the first; the second needs an obstacle to appear inside the
+  footprint (a box put down beside a standing rover).
+- With the polygon, MPPI (`consider_footprint: false`) and Smac Hybrid's
+  centre check still keep base_link only the inflated 0.10 m from obstacles,
+  as they did with the circle (they never used its 0.22 m); Smac Hybrid now
+  also checks the polygon at every expansion. MPPI checks the polygon only
+  with `consider_footprint: true` and an `inflation_radius` of at least the
+  circumscribed radius (0.318 m); not changed here (it changes free-space
+  driving, which this change does not test). At configure MPPI now logs a
+  WARN ("Inconsistent configuration"); the inflation layer's and Smac's
+  ERROR lines (inflation radius smaller than the inscribed / circumscribed
+  radius) were there with the circle too.
+- The polygon lets a move out turn past a box's corner (heading up to about
+  30 degrees at 80 % of the curvature limit), which the circle's width did
+  not; such late passes rely on the band and the margin for the swing of the
+  footprint's corners (Findings 19).
 - The closed-loop plant was measured at 0.30 m/s; the numbers at 2.0 m/s
   are provisional.
 - The simulator has not been run with D17, nor with the pass speed 0.50 m/s
@@ -1485,6 +1783,54 @@ Left out, not needed for a first check at the rover's speed:
 Not needed any more: a speed limit action (the speed profile is a session key),
 and "the stop against version 1's stop point" (`clearance_at` and
 `forward_after_stop` hold the stop as `stop_for_box` does).
+
+### Simulator checks after the footprint: what to run and watch (written, not run)
+
+The footprint (D6) and the band 0.10 m (D12), D17 off (the default), the simulator's profile.
+Before judging: the costmaps' configure lines must show no "using radius" and the local costmap's
+`published_footprint` must be the rectangle 0.287 / 0.116 / 0.137 m (in odom, about base_link);
+FollowLane's configure must not warn that the costmap's footprint is not the corridor's outline.
+Expected new log lines at configure: MPPI's WARN "Inconsistent configuration in collision
+checking"; the inflation layer's and Smac's ERROR lines about the inflation radius were there with
+the circle too.
+
+1. `follow_slow_box` and `crossing_box_behind_parked` (case 1): the rover drives past the box parked
+   in bay P1 (side 0.26 m from the lane centre) without stopping (model: every alignment drives by
+   down to 0.19 m); watch for any "obstacle on the trajectory" line beside the bay and for BackUps.
+2. `pass_box_on_straight`, at least four runs (case 2): the pass completes; no "pass given up" line
+   (model: a pass survives the box's picture growing by a cell, G4). Watch the clearance verdict
+   (min_clearance_m): the band keeps the footprint 0.10 m from the cells, so the body about
+   0.15 m from the box where the cells hug the box (model: body 0.146 m and more in the passes);
+   the largest corner offset left (model: up to 0.57 m against the 0.59 m face on late passes).
+3. `stop_for_box`, `box_ahead_brakes`, `both_lanes_blocked`: the stop before a box. The nose now
+   stops 0.15 to 0.19 m before the box's face at the simulator's profile (model; with the circle
+   0.09 to 0.13 m): `clearance_at`/`stop_error` limits that were set from the circle's stop move
+   by about 0.06 m (proposed limits below). The camera's near clip (0.30 m) is not reached by the
+   stop any more (camera 0.198 m ahead of base_link: camera to face 0.35 to 0.39 m).
+4. Room from standstill (case 3): after a stop before a box, a pass needs base_link 1.25 to 1.35 m
+   before the face (model, the simulator's profile); with the current BackUp (0.30 m, measured
+   0.36 m) none fits. Only if the lead sets the BackUp from the proposal (1.0 m): run
+   `stop_for_box` with lane borrowing on and watch whether the rover backs up once and then passes.
+5. `pass_box_on_arc`, `pass_box_on_right_curve`, `pass_box_at_lane_edge`: still pass, at the band's
+   offsets (base_link 0.35 to 0.40 m beside a 0.20 m box); corner offsets within the proposed
+   limits.
+6. The collision monitor: laps at 2 m/s (`lane_keep_lap`): the approach events at markers 13, 19
+   and 20 (fix-collision-monitor-steering) change with the narrower, longer shape; count them.
+7. BackUp in the reversible tree: it checks 0.116 m behind base_link now (0.23 m before).
+
+Proposed scenario limits with the footprint (not changed in the files; derived from the model and
+the stack's numbers, each with the grid's worst case of one cell):
+
+| scenario | verdict | in the file (from the circle) | proposed | why |
+|---|---|---|---|---|
+| `stop_for_box` (rover profile) | `clearance_at.max_m` | 0.15 | 0.20 | designed nose gap: `obstacle_stop_margin_m` 0.10 + the margin 0.05 = 0.15 m, plus one cell; model 0.113 to 0.153 m |
+| `stop_for_box` | `min_clearance_m` | 0.05 | 0.05 | the lead's floor; the designed gap is now 0.15 m (was 0.083) |
+| `both_lanes_blocked` (simulator profile) | `clearance_at.max_m` | 0.185 | 0.25 | designed 0.15 + 0.05 = 0.20 m plus one cell; model 0.153 to 0.193 m |
+| `box_ahead_brakes`, `crossing_box_*`, `follow_slow_box`, every pass | `min_clearance_m` | 0.05 | 0.05 | the lead's floor; the comments' "0.133 m designed, the circle 0.017 m short of the front" become "0.20 m designed (0.15 + the margin 0.05; 0.15 m at the rover's 0.10)" |
+| `pass_box_on_arc` | `corner_offset` left over the route | 0.54 | 0.54 | first band-free offset 0.10 + 0.137 + 0.10 = 0.337 -> 0.35, one cell more 0.40, one step more 0.45: the same as with the circle (0.10 + 0.22 + 0.02 = 0.34 -> 0.35) |
+| `pass_box_at_lane_edge` | `corner_offset` left | 0.39 | 0.39 | inner face -0.05 + 0.137 + 0.10 = 0.187 -> 0.20, one cell 0.25, one step 0.30 m: the same 0.30 m as with the circle (-0.05 + 0.22 + 0.02 = 0.19 -> 0.20), corner 0.387 m |
+| `pass_box_on_straight`, `pass_box_on_right_curve` | `corner_offset` left over the route | 0.59 | 0.59 | the road's face; model passes up to 0.571 m |
+| the passes' comments | - | "the body's front corners reach 0.0325 m outside the costmap circle" | delete | the corners are inside the footprint now |
 
 ### Simulator checks after the give-up fix: what to run and watch (written, not run)
 

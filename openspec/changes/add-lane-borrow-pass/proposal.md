@@ -116,8 +116,14 @@ car, and it spends the least time in the oncoming lane."
   length speed, measured control period); the interactions are in design.md.
   Its test helpers that read the parameter files through the plugin moved
   to a shared test header (`test/sim_speed_params.hpp`), unchanged.
-- Not part of this change: oncoming or moving traffic, reversing, a
-  rectangle footprint for the costmaps and the collision monitor, two-lane
+- **One collision shape (2026-12-11, design D6)**: both costmaps of
+  `nav2_params.yaml` and `nav2_params_rpp.yaml` use the body's outline as
+  `footprint` grown by `footprint_padding` 0.05 m instead of `robot_radius`
+  0.22 m; FollowLane, the collision monitor and the behaviours take it from
+  the local costmap. `pass_clearance_m` 0.02 -> 0.10 m and
+  `borrow_view_beyond_contact_m` 0.22 -> 0.29 m by the rules of D12 and D17.
+  The real rover runs the same files (untested there, Limits).
+- Not part of this change: oncoming or moving traffic, reversing, two-lane
   roads, the simulator runs (the four scenario files and the runner's
   additions for them are written, in `add-driving-scenarios` D10; they run
   after the merge).
