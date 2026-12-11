@@ -19,14 +19,16 @@ The real rover keeps its values (0.30 m/s and its ESC mapping) until the user ca
   a collision check long enough to stop from 2.0 m/s; the velocity smoother lets 2.0 m/s and the
   profile's steps through.
 - **Drive calibration of the simulated rover**, `px4_bringup/config/sim_drive_calibration.yaml`:
-  RoverManual's full-throttle speed 2.31 m/s and its throttle limits, so the commanded speed is
-  the driven one from 0.30 to 2.31 m/s.
+  RoverManual's full-throttle speed and its throttle limits, so the commanded speed is the one
+  the drive settles at (2.31 m/s at full throttle when this change was made; 3.85 m/s since the
+  simulated drive became a motor with limited torque, `add-sim-speed-rate-drive` D8).
 - **Launch arguments, empty by default** (nothing changes without them): `speed_params`
   (ackermann_nav2_bringup, loaded last for the controller server and the velocity smoother),
   `nav2_speed_params` (robot_bringup, passed on), `drive_calibration` (px4_bringup, loaded after
   px4_bridge.yaml for rover_manual_mode).
 - **Scripts**: `start_px4_sitl.sh --fast-wheels` (custom model: wheel range 60 rad/s instead of
-  30, 2.31 m/s at full throttle); `start_sim_session.sh` drives the simulator profile by default
+  30, 2.31 m/s at full throttle; 100 rad/s and 3.85 m/s since `add-sim-speed-rate-drive` D8);
+  `start_sim_session.sh` drives the simulator profile by default
   and `--rover-speed` keeps the rover's values (session.env records which);
   `run_scenario.sh` starts the profile a scenario names.
 - **Control period of the lane controller** measured from the calls on the node clock (sim time

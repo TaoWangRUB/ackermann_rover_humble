@@ -9,11 +9,13 @@
 - [x] 2.2 `drive_mode` launch argument: robot_bringup -> ackermann_nav2_bringup (FollowLane angular_output, monitor without the adapter; `monitor_speed_only` auto) and rover_monitor (verdict's mode name, ego view).
 - [x] 2.3 Scenario runner and report: `drive_mode` / `drive_mode_name` in every result, the mode's parameters, the drive watch's dead band only for RoverManual; run_scenario.sh prints the mode.
 - [x] 2.4 Simulated steering: 5 rad/s, force PID P 30 / I 200 (0.25 N m) / D 0.02 (design D7).
+- [x] 2.5 Simulated drive: a motor line per wheel (JointController force mode, `p_gain` 0.0028, cap 0.28 N m), full throttle 100 rad/s = 3.85 m/s (`start_px4_sitl.sh --fast-wheels`, `RO_MAX_THR_SPEED`, `sim_drive_calibration.yaml` and its tests, session label) (design D8).
 
 ## 3. Tests
 - [x] 3.1 ackermann_nav2_bringup `test_drive_mode_launch` (24), `test_monitor_steering_launch` default auto; robot_bringup `test_nav2_speed_params` (+3, 6); rover_monitor `test_ego_command_params` (+5, 13); driving_scenarios `test_drive_mode.py` (11).
 - [x] 3.2 colcon test of the four packages: ackermann_nav2_bringup 167, robot_bringup 7, rover_monitor 273, driving_scenarios 369; 0 failures. description_robot has no tests.
 - [x] 3.3 The rover's launch without `drive_mode`: parameters identical to HEAD 94b690c (design D6; `param_compare.py`).
+- [x] 3.4 px4_bringup tests with the new simulator calibration: `test_sim_drive_calibration` 6, `test_launch_drive_calibration` 4, `test_rover_manual_mapping` 8 pass (the package's flake8 and pep257 findings are in files not touched here).
 
 ## 4. Proof in the simulator (2026-12-11)
 - [x] 4.1 Session with the new default: processes, logs, Control Center, readiness "Rover Speed Rate (active)", z 0.0385 m; PX4 velocity + rates enabled; parameters in force saved.
@@ -21,9 +23,11 @@
 - [x] 4.3 Steering servo check (four sessions, design D7).
 - [x] 4.4 Baseline of PX4's speed and yaw-rate loops, three repeats (design, Baseline): under-steer 77-88 % at 1 m/s, a ~20 Hz limit cycle of the rate loop at 2 m/s, speed loop t90 0.16-0.17 s.
 - [x] 4.5 Two laps of `lane_keep_lap` at the 2 m/s profile (design, Baseline): PASS twice, lane deviation max 0.047 / 0.041 m.
+- [x] 4.6 Drive before / after (design D8): throttle steps 0 -> 0.3 -> 1 -> 0 and 0 -> 1 -> 2 -> 0 (heading change per step 0.0-0.05 deg, was 0.3-11.5), steady turns at 1 and 2 m/s (93-99 % of the curvature, was 60-86 %), throttle scale (settled speed 0.999-1.001 x throttle x 3.85 m/s), standing and a held stop; feedback off, three repeats after, two before.
+- [x] 4.7 With PX4's values as they are: limit-cycle runs at 2 m/s (quiet unless kicked; kicked, 13.5 Hz, larger than before), two laps (FAIL on the stop position 0.12-0.15 m and once on lane deviation 0.103 m), RoverManual sanity (drives; stops 0.26-0.28 m long).
 
 ## 5. Left for the next phases
-- [ ] 5.1 Tuning (PX4 side first): `RO_YAW_RATE_CORR` or the feed-forward against the measured under-steer, the rate PID and its 2 m/s limit cycle, `RO_YAW_RATE_TH` (slow drift is invisible below 3 deg/s), the speed loop, PX4's speed estimate against the truth.
+- [ ] 5.1 Tuning (PX4 side first) on the corrected drive (D8): the speed loop (plant tau 0.485 s, 3.85 m/s per unit throttle), the rate PID and its 2 m/s limit cycle (plant gain about 0.97 v / L), `RO_YAW_RATE_CORR` (about 1 now), `RO_YAW_RATE_TH` (slow drift is invisible below 3 deg/s), PX4's speed estimate against the truth; the earlier sweeps' candidate values were found on the old drive.
 - [ ] 5.2 Planning side after PX4 (FollowLane latencies and look-ahead were set for RoverManual's plant).
 - [ ] 5.3 Scenario validation in the speed and rate mode (the suite's verdicts so far are RoverManual's).
 - [ ] 5.4 Rover: measure the steering servo (wheel angle against time) before its rate loop is tuned; switching the rover to Rover Speed Rate is the user's decision and needs hardware.

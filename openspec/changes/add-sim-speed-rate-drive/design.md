@@ -134,7 +134,166 @@ most 0.25 / 30 = 0.008 rad, gone in about 0.2 s; 0.005 rad measured 0.3 s after 
 The joints exceed 5 rad/s briefly a few times (7-13 rad/s for one or two samples; the velocity
 limit is a soft constraint).
 
+### D8. The simulated drive: a motor with limited torque, the wheels free to differ
+
+The lead's brief of 2026-12-11 (20:16), after the PX4 tuning runs: correct the drive model before
+PX4 is tuned on it. Evidence `log/scenario_checks/drive/` (notes `NOTES.md`), and
+`log/scenario_checks/px4tune/NOTES.md` ("FINDING right pull", "Lead's addition").
+
+**What was wrong (code + measured).** The four wheel `JointController`s ran in velocity mode (no
+`use_force_commands`; `p_gain` 10 was unused): Gazebo imposed the commanded speed on all four
+wheels within one 10 ms sample, one command for all four (actuator 0). (1) A throttle step took
+all four wheels from 26 to 52 rad/s or from 52 rad/s to 0 at once; all four tyres slid and the
+body yawed clockwise every time: 0.3-3 deg per speed step, 8-26 deg at a stop from 2 m/s (21 of
+21 stops right), 7.4-13.4 m/s^2 peaks. (2) No differential: in a turn the inner wheels ran 1-10 %
+too fast and the outer ones too slow for the path; with the rolling friction (`mu2` 1.0) twice
+the lateral one (`mu` 0.5) that scrub turned the body against the turn: 60-86 % of the commanded
+curvature with PX4's feed-forward only, less the tighter the turn, the right turns 8-14 points
+more than the left. PX4's yaw feed-forward correction, rate and speed gains would have been
+values for these defects.
+
+**The installed systems (code).** gz-sim 8.11 `JointController` (gz-sim8
+`src/systems/joint_controller/JointController.cc`): with `use_force_commands` it reads `p_gain`,
+`i_gain`, `d_gain`, `i_max`, `i_min`, `cmd_max`, `cmd_min`, `cmd_offset`, forms the error joint
+speed minus target and writes the PID's output, clamped to `cmd_min`..`cmd_max`, as the joint's
+force command. With the target = throttle x the wheel range and `p_gain` = stall torque / no-load
+speed this is the motor line torque = stall torque x (throttle - wheel speed / no-load speed),
+and `cmd_max` caps it at the stall torque (reached only when reversing at speed). One plugin per
+wheel gives each wheel its own line, so no new plugin is needed. PX4's gz_bridge
+(`GZMixingInterfaceWheel.cpp`) sends output - 100 as the wheel speed (integer outputs, 1 rad/s
+steps), `SIM_GZ_WH_MIN/MAX` range 0..200, and a reversible motor's throttle 0 is the middle of
+MIN..MAX: a symmetric reversible range is at most +-100 rad/s.
+
+**The drive now (model).** Each wheel: `use_force_commands`, `p_gain` 0.0028 N m s/rad, `i_gain`
+and `d_gain` 0, `cmd_max` / `cmd_min` +-0.28 N m. The full-throttle range is 100 rad/s
+(`start_px4_sitl.sh --fast-wheels`: `SIM_GZ_WH_MIN1/MAX1` 0/200 reversible, 100/200 forward only;
+`RO_MAX_THR_SPEED` 3.85), so the stall torque at full throttle is 0.28 N m per wheel (1.12 N m in
+all) and the no-load speed 3.85 m/s. On this 3.7 kg model the speed follows the throttle with a
+time constant tau = (m + 4 I / r^2) r^2 / (4 p_gain) = 0.50 s (estimate; measured 0.485 s), so the
+time constant does not depend on the wheel range (with `--rover-speed`, 30 rad/s, the same 0.5 s
+with 0.084 N m at full throttle).
+
+**The numbers are estimates (nothing of the rover's drive is measured: motor, gearing,
+differentials, top speed, axle loads).** The scale, from a table of the acceleration available
+against speed (`log/scenario_checks/drive/table_motor.md`, `dr_motor_table.py`; mass 3.696 kg,
+CG 0.092 m ahead of the rear axle and about 0.125 m high from the model's links, `mu2` 1.0):
+
+| drive | tau s | a at 0 / 1 / 2 m/s, full throttle (m/s^2) | motor braking at throttle 0 from 2 m/s | throttle for 2.0 m/s while accelerating 3 m/s^2 | yaw moment per rad/s of yaw rate (share of front grip x L) |
+|---|---|---|---|---|---|
+| 2.31 m/s kept, 3 m/s^2 at 2 m/s | 0.10 | 22 / 13 / 3.0 | 19 m/s^2 | 1.00 | 0.28 N m (17 %) |
+| 2.31 m/s kept, tau 0.5 s | 0.50 | 4.6 / 2.6 / 0.6 | 4.0 m/s^2 | 1.52 | 0.06 N m (3 %) |
+| **3.85 m/s, 0.28 N m per wheel (taken)** | 0.50 | 7.8 / 5.7 / 3.7 | 4.0 m/s^2 | 0.91 | 0.06 N m (3 %) |
+
+Keeping 2.31 m/s either brakes every stop at 19 m/s^2 with 0.8 N m per wheel, 2.3 times what a
+wheel's grip carries (every stop slides as before), or leaves 0.6 m/s^2 at 2 m/s. The scale
+therefore rises to the most the SITL wheel output gives, and the 2 m/s profile runs at about half
+throttle ("a motor that cruises at 2 m/s on part throttle"). Grip estimate: the rear wheels would
+slide under motor braking above about 3.8 m/s^2 (the CG is high for a 0.174 m wheel base); the
+2 -> 0 throttle cut brakes at 4.0 m/s^2 and the runs show no slide (wheel rim speed within 0.02 m/s
+of the body's).
+
+Sources for judging the size (the rover's own drive is not known): Mabuchi motor catalogue rows
+(manufacturer data): RS-380PH-4045 at 10.5 V 21900 rpm, stall 94.1 mN m; RS-540SH-5045 at 12 V
+17500 rpm, stall 230 mN m; RS-550VC-7527 at 14.4 V 19800 rpm, stall 588 mN m. Traxxas 1/16 Slash
+4X4 (traxxas.com product page 70054-8, retailer page TRA70054, owner's manual 70054-1): Titan 12T
+550 brushed motor on 7.2 V NiMH, internal ratio 5.04:1, overall 7.32:1, 1 kg, wheelbase 206 mm,
+"30+ mph", "shaft-driven 4WD, full-time, adjustable slipper clutch", front and rear differentials
+(the manual's maintenance list), no centre differential. Scaled to 7.2 V with an assumed
+efficiency of 0.8, on this 3.7 kg rover: an RS-540SH geared 11:1 gives 3.85 m/s and 1.21 N m at
+the wheels (tau 0.46 s), the taken drive's size; an RS-380 at the Slash's 7.32:1 would give
+8.3 m/s but only 2.6 m/s^2 from standstill (tau 3.2 s), an RS-550 at 7.32:1 5.5 m/s with tau
+0.46 s. A real truck of this class tops 10+ m/s at full throttle; the simulator's 3.85 m/s is
+PX4's SITL limit, not a claim about the rover.
+
+**Wheels free to differ (estimate + measured).** Four independent motor lines behave nearly like
+open differentials across each axle and between the axles: a wheel speed difference dw changes
+the two torques by `p_gain` x dw, 0.0028 N m per rad/s. In a turn at yaw rate w the inner and
+outer wheels of an axle differ by w t / r = 4.5 w rad/s, which yaws the body against the turn
+with (`p_gain` t^2 / r^2) w = 0.057 N m per rad/s of yaw rate (both axles), about 3 % of the yaw
+moment the front tyres hold (0.5 x 19.2 N x 0.174 m = 1.67 N m). The real truck's solid centre
+shaft would force the front axle to the rear's mean speed (in a 1.1 m radius turn the front
+wheels need 1.2 % more); the model lets the axles differ, which is the smaller error here.
+
+**Steering scrub left (estimate).** Both front wheels still get one angle (parallel steering). In
+a 1.1 m radius turn (0.9 1/m) the kinematic angle is 0.157 rad, Ackermann would set the inner
+wheel 0.170 and the outer 0.146 rad: the inner wheel runs 0.013 rad (0.8 deg) short, the outer
+0.011 rad (0.7 deg) beyond, a toe fight of 1.4 deg whose lateral forces mostly cancel.
+
+**Tyres.** `mu` 0.5 lateral and `mu2` 1.0 rolling stay: with the drive corrected the curvature
+reached is 93-99 % of the command, left and right within 3 points on average (below), so the
+difference no longer shows; no equal-friction variant was run.
+
+**Measured before / after (2026-12-11, open loop).** Same runs on both drives, commands on
+`/cmd_vel`, PX4's speed and yaw-rate PIDs at 0 during each run (feed-forward only), restored after;
+before two repeats, after three; mean (min..max); truth from Gazebo's pose; tables and tools in
+`log/scenario_checks/drive/` (`table_summary.md`, `dr_steps.py`, `dr_turns.py`, `dr_stand.py`).
+
+| throttle step (m/s), zero yaw-rate command | heading change in 0.5 s, before / after (deg) | true yaw-rate peak (rad/s) | t90 (s) | peak acceleration (m/s^2) | wheel rim minus body speed, max (m/s) |
+|---|---|---|---|---|---|
+| 0 -> 0.3 | -0.29 / 0.00 | -0.23 / 0.000 | 0.06 / 1.05 | 6.4 / 0.9 | 0.26 / 0.01 |
+| 0.3 -> 1.0 | -1.38 (-1.53..-1.23) / 0.00 | -0.51 / 0.000 | 0.10 / 1.13 | 8.1 / 1.9 | 0.67 / 0.02 |
+| 1.0 -> 0 | -2.32 (-2.51..-2.13) / 0.00 | -0.87 / 0.000 | 0.14 / 1.12 | -10.7 / -2.7 | 0.99 / 0.03 |
+| 0 -> 1.0 | -2.53 (-3.02..-2.04) / 0.00 | -0.91 / 0.000 | 0.14 / 1.14 | 7.8 / 2.2 | 0.97 / 0.03 |
+| 1.0 -> 2.0 | -1.50 (-1.94..-1.07) / +0.02 (0.00..0.05) | -0.75 / 0.002 | 0.15 / 1.17 | 8.2 / 2.6 | 0.97 / 0.05 |
+| 2.0 -> 0 | -9.91 (-11.49..-8.33) / +0.01 | -1.83 / 0.002 | 0.27 / 1.11 | -8.3 / -4.3 (-4.8..-4.0) | 1.97 / 0.11 |
+
+| turn (v m/s, yaw rate rad/s) | curvature reached, before / after (%) | lateral acceleration after (m/s^2) | wheel speeds FL FR RL RR after (rad/s; before all four equal) |
+|---|---|---|---|
+| 1.0, +0.3 / -0.3 | 67.6 / 97.5 (97.3..97.7); 76.4 / 98.3 (98.2..98.4) | 0.27-0.28 | 24.5 25.4 24.5 25.3 |
+| 1.0, +0.6 / -0.6 | 62.1 / 96.3 (96.2..96.4); 75.5 / 98.0 (97.6..98.4) | 0.53 | 24.1 26.0 24.0 25.7 |
+| 1.0, +0.9 / -0.9 | 60.1 / 98.8 (98.6..99.1); 74.0 / 96.7 (96.2..97.1) | 0.73 | 22.6 25.5 22.5 24.9 |
+| 2.0, +0.3 / -0.3 | 75.0 / 96.0 (93.9..97.3); 83.0 / 94.1 (93.4..94.9) | 0.54-0.55 | 50.0 50.8 50.0 50.8 |
+| 2.0, +0.6 / -0.6 | 69.6 / 95.7 (95.3..96.2); 79.1 / 95.2 (94.9..95.4) | 1.07-1.09 | 49.3 51.1 49.3 50.9 |
+
+The tyres' share (truth curvature over the kinematic curvature of the mean steering joint) is
+0.95-0.99 after (0.60-0.79 before). Left against right: means within 2.3 points, single pairs up
+to 3.2 points (one 2 m/s, 0.3 pair: 97.3 / 94.1, holds of 0.45 s). The speeds in the turns are
+3-9 % below the command because the holds are shorter than the drive needs to settle (the
+curvature does not depend on it).
+
+Throttle scale (R3): exponential fits over each hold give a time constant of 0.485 s in every
+hold and a settled speed of 0.9991-1.0005 x throttle x 3.85 m/s at 0.30, 1.00 and 2.00 m/s
+(throttle 0.08, 0.26, 0.52: whole wheel steps of 8, 26, 52 rad/s). Standing armed at throttle 0
+the body moved at most 0.0004 m/s and the wheels 0.001 rad/s; after every run the rover stood
+still disarmed (speed 0.0000 m/s); the wheels' rim speed stayed within 0.006 m/s (sd) of the
+body's on the straights (no oscillation); upright in every run (roll and pitch below 0.01 deg).
+A stop held armed for 4 s decays with the time constant (0.0007 m/s left after 3.5 s): the
+motor's braking is proportional to speed, so there is no static brake (on a slope the rover
+would roll, as a motor without an ESC brake does).
+
+**With PX4's values as they are (untuned, measured).** Speed loop (`RO_SPEED_P` 0.1, I 0.01):
+1 -> 2 m/s t90 0.79-0.81 s (feed-forward alone 1.16-1.19 s; 0.15 s on the old drive). Yaw-rate
+loop at 2 m/s: on a quiet straight it stays quiet (no jolt kicks it; with `RO_YAW_RATE_TH` 3 deg/s
+the measured yaw rate even reads 0 there, and with 0 it stays quiet too); after a 0.3 s pulse of
++0.3 rad/s it cycles at 13.5 Hz until the stop (true yaw-rate sd 0.41-0.43 rad/s, servo sd
+0.068 rad); on the old drive the wheel jolts kicked it into an 18-21 Hz cycle (sd 0.11-0.27 rad/s,
+servo 0.030-0.044 rad). Two laps of `lane_keep_lap` at the 2 m/s profile: FAIL both on the stop
+position (0.12-0.15 m long, at both goals), the second also on lane deviation (max 0.103 m on a
+straight, limit 0.089); p95 0.030 / 0.049 m; yaw-rate error mean -0.015 / -0.021 rad/s (-0.084 /
+-0.065 before: the under-steer is gone), speed error p95 0.58-0.60 m/s with the speed 0.28 s
+behind the command (0.16-0.20 and 0.04 s before); the rate loop's cycle shows on the 2 m/s
+straights (true yaw-rate sd 0.38-0.41 rad/s at 14-17 Hz; 0.21-0.34 before). RoverManual
+(`--drive-mode manual`) still drives (two lane goals, up to 1.99 m/s, the half loop, upright) but
+its open loop now lags 0.44 s and both goals ended 0.26-0.28 m past the place (tolerance 0.2 m).
+All of this is the tuning's work (PX4 first, then the planning side), not the model's.
+
+**For PX4's tuning (measured unless said).** The speed plant is first order: settled speed =
+throttle x 3.85 m/s, time constant 0.485 s, dead time about 0.05 s from the command; the
+closed-loop time constant with a proportional speed gain P is about 0.485 / (1 + 3.85 P)
+(estimate; 0.35 s with 0.1). `RO_MAX_THR_SPEED` 3.85. The motor brakes at about v / 0.485 s
+(4 m/s^2 from 2 m/s) at throttle 0 and more with a negative throttle; braking or accelerating
+beyond about 4 m/s^2 may make one axle's wheels slip (estimate; measured: braking peaks of
+4.8-5.8 m/s^2 with the wheel rims 0.06-0.11 m/s off the body and heading changes of 0.01-0.14 deg). PX4's rate controller takes its speed from the throttle (throttle x
+`RO_MAX_THR_SPEED`), which now leads the true speed by up to 0.5 s after a speed change: the
+feed-forward wheel angle is too small while the rover is still slower than commanded. The yaw
+plant gain is about 0.97 x v / L (0.95-0.99 of the kinematic one) instead of 0.60-0.79 x v / L:
+the rate loop's gain at a given `RO_YAW_RATE_P` is 1.2-1.6 times what the earlier sweeps saw, so
+their candidate values (`RO_YAW_RATE_CORR` 1.35 in particular) no longer apply.
+
 ## Baseline of PX4's loops and the laps (measured 2026-12-11, before any tuning)
+
+Measured with the velocity-mode drive of before D8 (2.31 m/s at full throttle): its under-steer,
+heading jolts and speed loop numbers describe that drive, not the present one (D8's tables).
 
 Session with the new default, the servo steering of D7, PX4 parameters as the session sets them
 (`RO_SPEED_P` 0.1, `RO_SPEED_I` 0.01, `RO_YAW_RATE_P` 0.25, `RO_YAW_RATE_I` 0.01,

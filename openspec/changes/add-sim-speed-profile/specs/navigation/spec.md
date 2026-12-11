@@ -20,15 +20,15 @@ SHALL keep the rover's values with `--rover-speed`.
 - **THEN** no simulator-only file or option SHALL be given to Nav2, PX4 SITL or px4_bringup
 
 ### Requirement: Simulated drive calibration
-With the simulator's speed profile, the simulated drive SHALL reach 2.31 m/s at full throttle
+With the simulator's speed profile, the simulated drive SHALL settle at 3.85 m/s at full throttle
 (`start_px4_sitl.sh --fast-wheels`, custom model only), and RoverManual SHALL be given that
 full-throttle speed and matching throttle limits from a calibration file, so that the commanded
-speed is the driven one from 0.30 to 2.31 m/s, slower commands above the dead band drive
+speed is the one the drive settles at from 0.30 to 3.85 m/s, slower commands above the dead band drive
 0.30 m/s, and reversing stays at 0.30 m/s. SITL wheel parameters SHALL be set on every start.
 
 #### Scenario: Commanded speed is driven
 - **WHEN** RoverManual gets 2.0 m/s with the simulator's calibration
-- **THEN** the throttle SHALL be 2.0 / 2.31 and the simulated wheels SHALL turn for 2.0 m/s
+- **THEN** the throttle SHALL be 2.0 / 3.85 and the simulated wheels SHALL settle at 2.0 m/s
 
 #### Scenario: Start without the option
 - **WHEN** PX4 SITL starts without `--fast-wheels` after a start with it

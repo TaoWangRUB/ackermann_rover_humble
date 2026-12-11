@@ -77,6 +77,14 @@ reverse limit), dead band 0.05 m/s as on the rover. A table instead of one scale
 the throttle steps show the drive is not linear. The file's header says how the user fills the
 same values on the rover later.
 
+Since `add-sim-speed-rate-drive` D8 (2026-12-11) the simulated wheels are motors with limited
+torque and the numbers above changed: `--fast-wheels` sets `SIM_GZ_WH_MIN1/MAX1` to 0/200
+(reversible) or 100/200, +-100 rad/s, 3.85 m/s at full throttle (`RO_MAX_THR_SPEED` 3.85), and
+`sim_drive_calibration.yaml` holds `max_speed` 3.85 with `min_throttle` and the reverse cap
+0.0779 (0.30 m/s). The commanded speed is then the speed the drive settles at (time constant
+about 0.5 s), no longer the speed it has within one sample. The measurements of this change were
+taken on the drive of before.
+
 ### S3. Speed profile
 
 FollowLane 2.0 / 0.30 m/s, 3.0 / 3.0 m/s^2, 1.0 m/s^2 across. The velocity smoother gets
@@ -155,7 +163,8 @@ lane frame rate and acceptance, collision monitor state. See tasks.md.
   simulator's file it comes last, wins, and no other node changes.
 - `px4_bringup/test/test_launch_drive_calibration.py` and `test_sim_drive_calibration.cpp`:
   rover_manual_mode keeps 2.0 / 0.25 / 0.4 / 0.3 / 0.05 without the file; with it 2.31 / 0.13 /
-  1.0 / 0.13 / 0.05, and the commanded speed is the driven one from 0.30 to 2.31 m/s.
+  1.0 / 0.13 / 0.05, and the commanded speed is the driven one from 0.30 to 2.31 m/s (3.85 /
+  0.0779 / 1.0 / 0.0779 / 0.05 and 0.30 to 3.85 m/s since `add-sim-speed-rate-drive` D8).
 - `robot_bringup/test/test_nav2_speed_params.py`: Nav2 gets an empty `speed_params` by default,
   the given file otherwise, and no boot unit under `scripts/systemd` passes a simulator-only
   argument.
