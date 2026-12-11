@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "closed_loop.hpp"
+#include "delay_chain.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sim_speed_params.hpp"
 
@@ -530,5 +531,411 @@ TEST_F(SimSpeed, DISABLED_Trace)
       cy.replan == ReplanReason::kNone ? "" : toString(cy.replan),
       cy.replan != ReplanReason::kNone && !cy.from_held ? " (measured)" : "",
       cy.obstacle_stop ? " obstacle" : "");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The simulator's lane_keep_lap with the command chain measured in the simulator (step 12,
+// 2026-12-11): odometry at 25 Hz, the velocity smoother's and the collision monitor's
+// sample-and-hold, the chain's dead time and the drive from /cmd_vel (delay_chain.hpp,
+// simDriveFromCmdVel).
+
+namespace
+{
+
+// The lap as the simulator's scenario drives it (lane_keep_lap_sim: two lane goals; the pieces
+// and the stop points read from the lap's samples): from the start (-2.38, -2.20) on loop/F0
+// through J1/through_left, cross/F0 and J2/side_left to goal_bays (-1.17, 2.20) on loop/F4
+// (9.41 m); then on round loop/F4's half circle back to the start (8.36 m). Every junction turn
+// is a left turn (r 1.10 m), the half circle too (r 2.2 m).
+std::vector<std::vector<hall::Piece>> simLapLegs()
+{
+  const double pi = 3.141593;
+  std::vector<hall::Piece> leg1 = {hall::straight(-2.38, -2.2, 0.0, 2.48)};
+  for (const char * id : {"J1/through_left", "cross/F0", "J2/side_left"}) {
+    leg1.push_back(hall::pieces().at(id));
+  }
+  leg1.push_back(hall::straight(0.1, 2.2, pi, 1.27));
+  std::vector<hall::Piece> leg2 = {hall::straight(-1.17, 2.2, pi, 1.33),
+    hall::Piece{"loop/F4 arc", false, {{true, -2.5, 2.2, pi, 6.9115, 0.454545}}},
+    hall::straight(-2.5, -2.2, 0.0, 0.12)};
+  return {leg1, leg2};
+}
+
+// The simulator's timings (sim time): controller and smoother period, the monitor's pace (0:
+// passes every command), the chain controller -> /cmd_vel as measured (median over the
+// commands that reach /cmd_vel), and the simulator's lap 95 % (cm) at latency_s 0.01 ... 0.13.
+struct TimingRow
+{
+  const char * label;
+  double ctrl_s;
+  double smoother_s;
+  double monitor_s;
+  double chain_s;
+  const char * sim;
+};
+
+const std::vector<TimingRow> kTimingRows = {
+  // cap 0.12: 12 / 6 ms, chain 39-44 ms, 603 of 2860 smoother messages out of the monitor in
+  // ~15 s (40 per s).
+  {"12/6 cap0.12", 0.012, 0.006, 0.025, 0.042,
+    "0.01: 3.0,3.2 | 0.04: 3.8,3.3 | 0.07: 5.0,5.3 | 0.10: 6.3,6.8,5.8 | 0.13: 7.9,8.1"},
+  // cap 0.20: 20 / 10 ms, chain 35-46 ms, 625 of 1722 out in ~15 s.
+  {"20/10 cap0.20", 0.020, 0.010, 0.025, 0.043,
+    "0.01: 3.5,3.4 | 0.04: 3.9,3.5 | 0.07: 5.0,4.5 | 0.10: 6.1,5.3,6.2 | 0.13: 7.8,6.6"},
+  // Free at a real-time factor of about 0.5 (2026-12-10, V0): 50 / 25 ms, chain 58-61 ms,
+  // /cmd_vel every 38 ms.
+  {"50/25 free0.5", 0.050, 0.025, 0.038, 0.060, "0.10: 4.7-5.1"},
+  // V2 (2026-12-10): 50 / 50 ms, chain 43 ms (lap 1), every command passes.
+  {"50/50 V2", 0.050, 0.050, 0.0, 0.043, "0.10: 3.8,4.8"},
+  // V1 (2026-12-10, the rover's timing): 100 / 50 ms, chain 58 ms, every command passes.
+  {"100/50 V1", 0.100, 0.050, 0.0, 0.058, "0.10: 2.8,3.5"},
+};
+
+struct ModelVariant
+{
+  const char * name;
+  const char * what;
+};
+
+const std::vector<ModelVariant> kModelVariants = {
+  {"today", "today's model: simPlant() (dead 0.08 + lag 0.14 from the controller), no chain"},
+  {"chain", "as measured: odometry 25 Hz, smoother + monitor holds, chain dead time to the "
+    "measured median, drive from /cmd_vel dead 0.005 + lag 0.145, 0.41 rad per unit, heading "
+    "0.022 s behind the course"},
+  {"no_chain_delay", "chain without its dead time (holds, odometry, drive kept)"},
+  {"holds_as_dead", "no smoother / monitor hold: the measured chain median as a pure dead time"},
+  {"no_chain_no_holds", "neither the chain's dead time nor the smoother / monitor holds"},
+  {"pose_fresh", "pose, speed, yaw rate read at the cycle (no 25 Hz odometry)"},
+  {"gain_036", "no gain mismatch: the drive gives the controller's 0.36 rad per unit"},
+  {"no_sideslip", "heading = course (no 0.022 s heading lag)"},
+  {"split", "drive lag split, kinematic: joint dead 0.015 + lag 0.035, yaw response lag 0.110"},
+  {"lead_lag", "drive fitted to the simulator's probes with a fast share: joint dead 0.02 + lag "
+    "0.03, then 62 % at once and 38 % through a 0.30 s lag"},
+  {"lag_130", "drive lag 0.130 (low end of the fits)"},
+  {"lag_170", "drive lag 0.170 (high end of the fits)"},
+  {"fast_060", "counterfactual: curvature follows /cmd_vel with dead 0.015 + lag 0.060"},
+  {"fast_040", "counterfactual: curvature follows /cmd_vel like the steering joint, dead 0.015 + "
+    "lag 0.040"},
+};
+
+struct VariantSetup
+{
+  VehicleModelParams plant;
+  ChainSettings chain;
+  bool calibrate{false};   // set chain_delay_s so the modelled chain median is the measured one
+};
+
+VariantSetup setupFor(const std::string & variant, const TimingRow & row)
+{
+  VariantSetup s;
+  if (variant == "today") {
+    s.plant = simPlant();
+    return s;
+  }
+  s.plant = simDriveFromCmdVel();
+  ChainSettings & c = s.chain;
+  // 25 Hz of sim time; 0.1 ms longer, so the phase against the controller's grid slips over the
+  // lap as it does between a wall-paced loop and the sim clock (pose age 0-40 ms, not two values).
+  c.odom_period_s = 0.0401;
+  c.odom_phase_s = 0.0103;
+  c.heading_lag_s = 0.022;
+  c.smoother_period_s = row.smoother_s;
+  c.smoother_phase_s = 0.4 * row.smoother_s;
+  // velocity_smoother: angular accel 3.2 /s, linear 6.0 m/s^2, at its nominal 20 Hz (V0..cap
+  // runs; V1 / V2 ran it at 9.8 Hz: 0.33 / 0.61 per tick); angular at most 2.0.
+  const double nominal_dt = row.smoother_s >= 0.05 ? 1.0 / 9.8 : 0.05;
+  c.smoother_max_du = 3.2 * nominal_dt;
+  c.smoother_max_dv = 6.0 * nominal_dt;
+  c.smoother_max_u = 2.0;
+  c.monitor_period_s = row.monitor_s;
+  c.monitor_phase_s = 0.0071;
+  s.calibrate = true;
+  if (variant == "no_chain_delay") {
+    s.calibrate = false;
+    c.chain_delay_s = 0.0;
+  } else if (variant == "holds_as_dead") {
+    s.calibrate = false;
+    c.smoother_period_s = 0.0;
+    c.monitor_period_s = 0.0;
+    c.chain_delay_s = row.chain_s;
+  } else if (variant == "no_chain_no_holds") {
+    s.calibrate = false;
+    c.smoother_period_s = 0.0;
+    c.monitor_period_s = 0.0;
+    c.chain_delay_s = 0.0;
+  } else if (variant == "pose_fresh") {
+    c.odom_period_s = 0.0;
+  } else if (variant == "gain_036") {
+    s.plant.steer_per_yaw_rate = 0.36;
+    s.plant.steer_per_yaw_rate_right = 0.36;
+  } else if (variant == "no_sideslip") {
+    c.heading_lag_s = 0.0;
+  } else if (variant == "split") {
+    s.plant.steer_delay_s = 0.015;
+    s.plant.steer_lag_s = 0.035;
+    c.yaw_lag_s = 0.110;
+  } else if (variant == "lead_lag") {
+    s.plant.steer_delay_s = 0.02;
+    s.plant.steer_lag_s = 0.03;
+    c.yaw_lag_s = 0.30;
+    c.yaw_fast_fraction = 0.62;
+  } else if (variant == "fast_060") {
+    s.plant.steer_delay_s = 0.015;
+    s.plant.steer_lag_s = 0.060;
+  } else if (variant == "fast_040") {
+    s.plant.steer_delay_s = 0.015;
+    s.plant.steer_lag_s = 0.040;
+  } else if (variant == "lag_130") {
+    s.plant.steer_lag_s = 0.130;
+  } else if (variant == "lag_170") {
+    s.plant.steer_lag_s = 0.170;
+  }
+  return s;
+}
+
+// The measurement noise times f; DELAY_POSE_NOISE, DELAY_YAW_NOISE, DELAY_SPEED_NOISE,
+// DELAY_YAWRATE_NOISE set one of them (before the factor).
+SimConfig scaledNoise(SimConfig c, double f)
+{
+  const auto set = [](const char * key, double & value) {
+      if (const char * e = std::getenv(key)) {
+        if (*e != '\0') {
+          value = std::atof(e);
+        }
+      }
+    };
+  set("DELAY_POSE_NOISE", c.pose_noise_m);
+  set("DELAY_YAW_NOISE", c.yaw_noise_rad);
+  set("DELAY_SPEED_NOISE", c.speed_noise_mps);
+  set("DELAY_YAWRATE_NOISE", c.yaw_rate_noise_radps);
+  c.pose_noise_m *= f;
+  c.yaw_noise_rad *= f;
+  c.speed_noise_mps *= f;
+  c.yaw_rate_noise_radps *= f;
+  return c;
+}
+
+std::vector<std::string> splitList(const char * env, const std::vector<std::string> & def)
+{
+  if (env == nullptr || *env == '\0') {
+    return def;
+  }
+  std::vector<std::string> out;
+  std::string s(env);
+  std::size_t pos = 0;
+  while (pos <= s.size()) {
+    const std::size_t comma = s.find(',', pos);
+    out.push_back(s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+    if (comma == std::string::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  return out;
+}
+
+}  // namespace
+
+// With every setting at its default the lap runner is closed_loop::run (same noise, same plant
+// steps): the chain's settings leave the existing tests' model as it was.
+TEST_F(SimSpeed, DelayChainDefaultsAreTheClosedLoopModel)
+{
+  const FrenetPursuitParams sim = pluginParams(kSimFiles, "chain_defaults");
+  for (const auto & sc : {junctionsA(), junctionsB()}) {
+    for (double period : {0.025, 0.05}) {
+      const SimConfig cfg = simConfig(sim, period, 3);
+      const Result a = run(sc, cfg);
+      const LapResult b = runLap({sc.route}, cfg);
+      SCOPED_TRACE(sc.name + " " + std::to_string(period));
+      EXPECT_EQ(a.finished, b.finished);
+      EXPECT_DOUBLE_EQ(a.all.p95, b.all.p95);
+      EXPECT_DOUBLE_EQ(a.all.max, b.all.max);
+      EXPECT_DOUBLE_EQ(a.junction.p95, b.junction.p95);
+      EXPECT_DOUBLE_EQ(a.curve.p95, b.curve.p95);
+      EXPECT_DOUBLE_EQ(a.straight.p95, b.straight.p95);
+      EXPECT_EQ(a.cmd_count, b.cycles);
+    }
+  }
+}
+
+// The chain's pieces do what they say: odometry at 25 Hz gives a pose age of 0-40 ms, the
+// smoother and monitor holds drop commands, and the chain's dead time adds to the delivered
+// commands' delay.
+TEST_F(SimSpeed, DelayChainTimings)
+{
+  const FrenetPursuitParams sim = pluginParams(kSimFiles, "chain_timings");
+  SimConfig cfg = simConfig(sim, 0.012, 1);
+  cfg.vehicle = simDriveFromCmdVel();
+  ChainSettings c;
+  c.odom_period_s = 0.04;
+  c.odom_phase_s = 0.0103;
+  c.smoother_period_s = 0.006;
+  c.smoother_phase_s = 0.0024;
+  c.monitor_period_s = 0.025;
+  c.monitor_phase_s = 0.0071;
+  const LapResult a = runLap(simLapLegs(), cfg, c);
+  c.chain_delay_s = 0.03;
+  const LapResult b = runLap(simLapLegs(), cfg, c);
+  EXPECT_TRUE(a.finished);
+  EXPECT_TRUE(b.finished);
+  EXPECT_NEAR(a.pose_age_s.mean, 0.02, 0.004);
+  EXPECT_LE(a.pose_age_s.max, 0.04 + 1e-9);
+  // 12 ms cycles, a command out every 25 ms: about half never reaches /cmd_vel.
+  EXPECT_GT(a.chain_lost, a.cycles / 3);
+  EXPECT_NEAR(b.chain_s.mean - a.chain_s.mean, 0.03, 0.006);
+}
+
+// Not run by default: the lap of the simulator's lane_keep_lap scenario in the model, with the
+// simulator's timings (kTimingRows) and the chain as measured, across latency_s. Per cell the
+// mean over the seeds of the lap's 95 % and largest deviation, per section, the junction
+// turns' signed mean offset (left = inside positive), steering reversals per metre (the
+// controller's angular output), the chain's modelled delay and the pose's age.
+// Environment (all optional): DELAY_VARIANTS (kModelVariants names, comma separated; default
+// all), DELAY_ROWS (indices into kTimingRows), DELAY_LATS (latency_s values), DELAY_SEEDS (count,
+// default 3), DELAY_NOISE (factor on the measurement noise), DELAY_POSE_NOISE / DELAY_YAW_NOISE /
+// DELAY_SPEED_NOISE / DELAY_YAWRATE_NOISE (one noise), DELAY_STEER_DEAD / DELAY_STEER_LAG /
+// DELAY_YAW_LAG / DELAY_YAW_FAST / DELAY_GAIN / DELAY_SPEED_DEAD / DELAY_SPEED_LAG /
+// DELAY_HEADING_LAG (the drive and the sideslip over the variant's), DELAY_DUMP (path prefix:
+// /cmd_vel and the drive's response of seed 1 per cell, as CSV).
+// The step-12 runs (2026-12-11) used the simulator-like noise DELAY_POSE_NOISE=0 DELAY_YAW_NOISE=0
+// DELAY_SPEED_NOISE=0.005 DELAY_YAWRATE_NOISE=0.011 (the odometry's yaw rate against Gazebo's: rms
+// error 0.011 rad/s; the pose's error drifts slowly, not per sample).
+TEST_F(SimSpeed, DISABLED_DelayChainSimLap)
+{
+  const FrenetPursuitParams base = pluginParams(kSimFiles, "delay_lap");
+  std::vector<std::string> all_variants;
+  for (const auto & v : kModelVariants) {
+    all_variants.push_back(v.name);
+  }
+  const auto variants = splitList(std::getenv("DELAY_VARIANTS"), all_variants);
+  const auto rows = splitList(std::getenv("DELAY_ROWS"), {"0", "1", "2", "3", "4"});
+  const auto lats = splitList(std::getenv("DELAY_LATS"),
+      {"0.01", "0.04", "0.07", "0.10", "0.13", "0.16"});
+  const char * seeds_env = std::getenv("DELAY_SEEDS");
+  const int n_seeds = seeds_env ? std::max(1, std::atoi(seeds_env)) : 3;
+  const char * noise_env = std::getenv("DELAY_NOISE");
+  const double noise = noise_env ? std::atof(noise_env) : 1.0;
+  const auto legs = simLapLegs();
+  std::printf("[delay] measurement noise x %.2f (pose 2 mm, yaw 3 mrad, speed 0.01 m/s, yaw rate "
+    "0.02 rad/s per cycle at x 1)\n", noise);
+  std::printf("[delay] controller: latency_s swept, speed_latency_s %.2f, lookahead %.2f s cap "
+    "%.2f m, steering %.3f rad per unit\n", base.pursuit.speed_latency_s,
+    base.pursuit.lookahead_time_s, base.pursuit.lookahead_max_m,
+    base.steering_per_angular_command);
+  for (const auto & variant : variants) {
+    for (const auto & mv : kModelVariants) {
+      if (variant == mv.name) {
+        std::printf("[delay] variant %s: %s\n", mv.name, mv.what);
+      }
+    }
+    for (const auto & row_s : rows) {
+      const TimingRow & row = kTimingRows.at(std::stoul(row_s));
+      VariantSetup su = setupFor(variant, row);
+      // Overrides on top of the variant (exploration): DELAY_STEER_DEAD, DELAY_STEER_LAG,
+      // DELAY_YAW_LAG, DELAY_GAIN (left and right), DELAY_SPEED_DEAD, DELAY_SPEED_LAG.
+      const auto over = [](const char * key, double & value) {
+          if (const char * e = std::getenv(key)) {
+            if (*e != '\0') {
+              value = std::atof(e);
+            }
+          }
+        };
+      over("DELAY_STEER_DEAD", su.plant.steer_delay_s);
+      over("DELAY_STEER_LAG", su.plant.steer_lag_s);
+      over("DELAY_YAW_LAG", su.chain.yaw_lag_s);
+      over("DELAY_YAW_FAST", su.chain.yaw_fast_fraction);
+      if (variant != "today" && variant != "no_sideslip") {
+        over("DELAY_HEADING_LAG", su.chain.heading_lag_s);
+      }
+      over("DELAY_GAIN", su.plant.steer_per_yaw_rate);
+      over("DELAY_GAIN", su.plant.steer_per_yaw_rate_right);
+      over("DELAY_SPEED_DEAD", su.plant.speed_delay_s);
+      over("DELAY_SPEED_LAG", su.plant.speed_lag_s);
+      // Chain delay so that the modelled chain (controller -> /cmd_vel, delivered commands,
+      // median) is the measured one; at latency_s 0.10, seed 1.
+      if (su.calibrate) {
+        su.chain.chain_delay_s = 0.0;
+        for (int it = 0; it < 4; ++it) {
+          FrenetPursuitParams p = base;
+          p.pursuit.latency_s = 0.10;
+          SimConfig cfg = scaledNoise(simConfig(p, row.ctrl_s, 1), noise);
+          cfg.vehicle = su.plant;
+          const LapResult r = runLap(legs, cfg, su.chain);
+          su.chain.chain_delay_s = std::max(0.0,
+              su.chain.chain_delay_s + row.chain_s - r.chain_s.p50);
+        }
+      }
+      std::printf("[delay] row %s (ctrl %.0f ms, smoother %.0f ms, monitor %.0f ms, chain dead "
+        "time set %.1f ms; drive: steer dead %.3f lag %.3f yaw lag %.3f gain %.3f/%.3f, speed "
+        "dead %.3f lag %.3f); simulator 95 %% (cm): %s\n", row.label, 1e3 * row.ctrl_s,
+        1e3 * su.chain.smoother_period_s, 1e3 * su.chain.monitor_period_s,
+        1e3 * su.chain.chain_delay_s, su.plant.steer_delay_s, su.plant.steer_lag_s,
+        su.chain.yaw_lag_s, su.plant.steer_per_yaw_rate, su.plant.steer_per_yaw_rate_right,
+        su.plant.speed_delay_s, su.plant.speed_lag_s, row.sim);
+      for (const auto & lat_s : lats) {
+        const double lat = std::stod(lat_s);
+        FrenetPursuitParams p = base;
+        p.pursuit.latency_s = lat;
+        double p95 = 0, mx = 0, st = 0, cu = 0, ju = 0, jm = 0, cm = 0, rev = 0, ch = 0, lost = 0;
+        double age50 = 0, age95 = 0, jv = 0, jvmin = 1e9;
+        std::string each;
+        bool fin = true;
+        for (int seed = 1; seed <= n_seeds; ++seed) {
+          SimConfig cfg = scaledNoise(simConfig(p, row.ctrl_s, static_cast<unsigned>(seed)),
+              noise);
+          cfg.vehicle = su.plant;
+          const char * dump = std::getenv("DELAY_DUMP");
+          cfg.record = dump != nullptr && seed == 1;
+          const LapResult r = runLap(legs, cfg, su.chain);
+          if (cfg.record) {
+            // /cmd_vel and the drive's response, for fitting the drive as the simulator's
+            // analysis does (dead time + lag of the curvature against /cmd_vel).
+            char name[256];
+            std::snprintf(name, sizeof(name), "%s_%s_r%s_l%.2f.csv", dump, variant.c_str(),
+              row_s.c_str(), lat);
+            if (FILE * f = std::fopen(name, "w")) {
+              for (const auto & c : r.cmd_vel_log) {
+                std::fprintf(f, "c,%.4f,%.4f,%.5f\n", c[0], c[1], c[2]);
+              }
+              for (const auto & d : r.drive_log) {
+                std::fprintf(f, "d,%.4f,%.4f,%.5f,%.5f\n", d[0], d[1], d[2], d[3]);
+              }
+              for (const auto & sm : r.samples) {
+                std::fprintf(f, "s,%.4f,%.4f,%.5f,%d\n", sm.t, sm.s, sm.e, sm.section);
+              }
+              std::fclose(f);
+            }
+          }
+          fin = fin && r.finished;
+          p95 += r.all.p95;
+          mx += r.all.max;
+          st += r.straight.p95;
+          cu += r.curve.p95;
+          ju += r.junction.p95;
+          jm += r.junction_mean_signed;
+          cm += r.curve_mean_signed;
+          rev += r.reversals_per_m;
+          ch += r.chain_s.n > 0 ? r.chain_s.p50 : 0.0;
+          lost += r.cycles > 0 ? static_cast<double>(r.chain_lost) / r.cycles : 0.0;
+          age50 += r.pose_age_s.p50;
+          age95 += r.pose_age_s.p95;
+          jv += r.junction_speed_mean;
+          jvmin = std::min(jvmin, r.junction_speed_min);
+          char b[16];
+          std::snprintf(b, sizeof(b), "%s%.1f", each.empty() ? "" : ",", 100 * r.all.p95);
+          each += b;
+        }
+        const double n = n_seeds;
+        std::printf("[cell] %s | %s | lat %.2f | 95%% %.2f (%s) | max %.2f | straight %.2f "
+          "curve %.2f junction %.2f | junction mean %+.2f curve mean %+.2f | rev/m %.2f | chain "
+          "med %.1f ms lost %.0f%% | pose age med %.0f p95 %.0f ms | junction v mean %.2f min "
+          "%.2f | %s\n",
+          variant.c_str(), row.label, lat, 100 * p95 / n, each.c_str(), 100 * mx / n,
+          100 * st / n, 100 * cu / n, 100 * ju / n, 100 * jm / n, 100 * cm / n, rev / n,
+          1e3 * ch / n, 100 * lost / n, 1e3 * age50 / n, 1e3 * age95 / n, jv / n, jvmin,
+          fin ? "ok" : "NOT FINISHED");
+      }
+    }
   }
 }

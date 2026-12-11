@@ -77,6 +77,7 @@ struct Stats
   double mean{0.0};
   double p95{0.0};
   double max{0.0};
+  double p50{0.0};
 };
 
 inline Stats summarise(std::vector<double> v)
@@ -94,6 +95,7 @@ inline Stats summarise(std::vector<double> v)
   s.mean = sum / v.size();
   s.p95 = v[std::min(v.size() - 1, static_cast<std::size_t>(std::ceil(0.95 * v.size())) - 1)];
   s.max = v.back();
+  s.p50 = v[(v.size() - 1) / 2];
   return s;
 }
 

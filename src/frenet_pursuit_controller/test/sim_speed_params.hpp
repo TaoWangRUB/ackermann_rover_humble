@@ -120,6 +120,28 @@ inline VehicleModelParams roverManualSimPlant()
   return v;
 }
 
+// The simulator's drive from /cmd_vel on (not from the controller's output), as measured on
+// 2026-12-11 (step 12, lane_keep_lap at 2.0 m/s, real-time factors 0.12 and 0.20, 22 laps):
+// /cmd_vel -> true curvature dead time 0-10 ms + lag 130-170 ms (fit, median about 145 ms),
+// 2.35-2.41 1/m per unit to the left, i.e. 0.41 rad of steering per unit for small angles
+// (2.38 x wheel base 0.174 m; the same fit on this model's own lap gives 2.28 1/m at 0.395 rad;
+// the controller assumes 0.36); right turns too few for a gain (2.2-3.0 1/m, scattered): the
+// left value is used. /cmd_vel -> steering joint dead time 0-20 ms + lag 20-50 ms. For the chain in
+// front of it (odometry, smoother, chain, monitor) see delay_chain.hpp. Speed: not measured from
+// /cmd_vel; the 0.05 s dead time measured from the controller's output less the chain's ~0.04 s
+// (an estimate), lag 0.05 s.
+inline VehicleModelParams simDriveFromCmdVel()
+{
+  VehicleModelParams v = simPlant();
+  v.steer_per_yaw_rate = 0.41;
+  v.steer_per_yaw_rate_right = 0.41;
+  v.steer_delay_s = 0.005;
+  v.steer_lag_s = 0.145;
+  v.speed_delay_s = 0.01;
+  v.speed_lag_s = 0.05;
+  return v;
+}
+
 // The controller as a simulator session runs it: the files' values with the yaw-rate output that
 // nav2_bringup.launch.py sets for drive_mode speed_rate.
 inline FrenetPursuitParams simController(FrenetPursuitParams p)
