@@ -32,6 +32,9 @@ controller_server:
       # RoverManual turns the angular command into a steering angle per unit whatever the
       # speed (measured: curvature for +0.3 rad/s 0.550 1/m at 0.31 m/s, 0.557 at 0.46 m/s);
       # steering per unit 0.32 rad to the left, 0.36-0.45 to the right, mean 0.36.
+      # nav2_bringup.launch.py drive_mode:=speed_rate (PX4 Rover Speed Rate, the simulator
+      # session's default) rewrites this to "yaw_rate" (v x curvature, Nav2's convention); the
+      # rover (drive_mode manual, the default) keeps "steering".
       angular_output: "steering"
       wheel_base_m: 0.174
       steering_per_angular_command: 0.36

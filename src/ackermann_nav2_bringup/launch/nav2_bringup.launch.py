@@ -49,6 +49,36 @@ from launch_ros.descriptions import ComposableNode, ParameterFile
 from nav2_common.launch import RewrittenYaml
 
 
+# The drive modes (px4_bringup mode_type) and what /cmd_vel's angular.z means to each:
+# manual = RoverManual, a steering command (the rover boots it); speed_rate = PX4's Rover Speed
+# Rate, a yaw rate PX4 closes (the simulator session's default since 2026-12-11).
+DRIVE_MODES = ('manual', 'speed_rate')
+
+
+def resolve_monitor_speed_only(value, drive_mode):
+    """monitor_speed_only for a drive mode: auto = the adapter with manual only.
+
+    The adapter reads angular.z as a steering command and puts it back unchanged after the
+    monitor: with yaw-rate commands it would keep the yaw rate while the monitor lowers the speed,
+    a tighter curve than commanded. The monitor itself scales speed and yaw rate by the same
+    ratio (nav2_collision_monitor Velocity::operator*), which keeps the curvature of a yaw-rate
+    command, and its approach projection reads angular.z as the yaw rate it is.
+    """
+    value = str(value).strip().lower()
+    if drive_mode not in DRIVE_MODES:
+        raise RuntimeError(f"drive_mode:='{drive_mode}' is not one of {', '.join(DRIVE_MODES)}")
+    if value == 'auto':
+        return drive_mode == 'manual'
+    if value not in ('true', 'false'):
+        raise RuntimeError(f"monitor_speed_only:='{value}' is not auto, true or false")
+    if value == 'true' and drive_mode != 'manual':
+        raise RuntimeError(
+            f'monitor_speed_only:=true needs drive_mode:=manual: with drive_mode:={drive_mode} '
+            "angular.z is a yaw rate, and the steering adapter would keep it while the monitor "
+            'lowers the speed (a tighter curve than commanded)')
+    return value == 'true'
+
+
 ARGUMENTS = [
     DeclareLaunchArgument(
         'use_sim_time',
@@ -178,16 +208,31 @@ ARGUMENTS = [
         ),
     ),
     DeclareLaunchArgument(
-        'monitor_speed_only',
-        default_value='true',
-        choices=['true', 'false'],
+        'drive_mode',
+        default_value='manual',
+        choices=list(DRIVE_MODES),
         description=(
-            'true (default): the collision monitor limits the speed only. The steering adapter '
+            "What the drive does with /cmd_vel's angular.z (px4_bringup mode_type). manual "
+            "(default, the rover's RoverManual): a steering command, a wheel angle per unit "
+            'whatever the speed; FollowLane sends steering commands (nav2_params_follow_lane.yaml) '
+            'and the collision monitor runs behind the steering adapter. speed_rate (PX4 Rover '
+            'Speed Rate, the simulator session): a yaw rate, closed by PX4; FollowLane sends a '
+            'yaw rate (angular_output yaw_rate) and the monitor, which scales speed and yaw '
+            'rate by the same ratio, keeps the commanded curvature without the adapter'
+        ),
+    ),
+    DeclareLaunchArgument(
+        'monitor_speed_only',
+        default_value='auto',
+        choices=['auto', 'true', 'false'],
+        description=(
+            'auto (default): true with drive_mode manual, false with drive_mode speed_rate. '
+            'true: the collision monitor limits the speed only. The steering adapter '
             '(monitor_steering_adapter) gives it the true yaw rate of the steering command '
             '(cmd_vel_smoothed -> cmd_vel_monitor_in) and passes the steering command on '
-            "unchanged with the monitor's speed (cmd_vel_monitor_out -> cmd_vel). false: the "
-            'monitor reads cmd_vel_smoothed and writes cmd_vel itself, scaling the steering '
-            'command with the speed'
+            "unchanged with the monitor's speed (cmd_vel_monitor_out -> cmd_vel); only for "
+            'drive_mode manual. false: the monitor reads cmd_vel_smoothed and writes cmd_vel '
+            'itself, scaling the angular command with the speed'
         ),
     ),
 ]
@@ -641,21 +686,32 @@ def launch_setup(context, *args, **kwargs):
             if key in smoother_profile:
                 min_velocity_override[key] = list(smoother_profile[key])
 
+    # The drive mode: what angular.z means downstream (see DRIVE_MODES).
+    drive_mode = LaunchConfiguration('drive_mode').perform(context).strip().lower()
+    monitor_speed_only = resolve_monitor_speed_only(
+        LaunchConfiguration('monitor_speed_only').perform(context), drive_mode)
+
     controller_params = [configured_params]
     if follow_lane:
         borrow_on = LaunchConfiguration('lane_borrow').perform(context) == 'true'
+        # lane_borrow and angular_output are set in the overlay itself. The dictionary below
+        # reaches the controller as a parameter file keyed '/**' (its Node action has no name),
+        # and the node's own entry in a parameter file wins over that: with the dictionary alone
+        # the overlay's false stayed (seen in the simulator on 2026-12-10). The dictionary
+        # carries only parameters no file sets. With drive_mode speed_rate FollowLane sends a
+        # yaw rate (v x curvature) instead of RoverManual's steering command.
+        overlay_rewrites = {}
+        if borrow_on:
+            overlay_rewrites['lane_borrow'] = 'true'
+        if drive_mode == 'speed_rate':
+            overlay_rewrites['angular_output'] = 'yaw_rate'
         controller_params.append(ParameterFile(
             RewrittenYaml(
                 source_file=os.path.join(
                     get_package_share_directory('ackermann_nav2_bringup'),
                     'config', 'nav2_params_follow_lane.yaml'),
                 root_key=namespace,
-                # lane_borrow is turned on in the overlay itself. The dictionary below reaches
-                # the controller as a parameter file keyed '/**' (its Node action has no name),
-                # and the node's own entry in a parameter file wins over that: with the
-                # dictionary alone the overlay's false stayed (seen in the simulator on
-                # 2026-12-10). The dictionary carries only parameters no file sets.
-                param_rewrites={'lane_borrow': 'true'} if borrow_on else {},
+                param_rewrites=overlay_rewrites,
                 convert_types=True,
             ),
             allow_substs=True,
@@ -674,9 +730,8 @@ def launch_setup(context, *args, **kwargs):
 
     controller_params += speed_params
 
-    # The collision monitor limits the speed only (monitor_speed_only): the adapter around it.
-    monitor_speed_only = \
-        LaunchConfiguration('monitor_speed_only').perform(context).lower() == 'true'
+    # The collision monitor limits the speed only (monitor_speed_only, resolved above for the
+    # drive mode): the adapter around it.
     monitor_params = [configured_params]
     adapter_params = []
     if monitor_speed_only:
@@ -937,8 +992,12 @@ def launch_setup(context, *args, **kwargs):
         f'reversible: {-reverse_speed_limit} to {forward_speed_limit} m/s'
         if is_reversible else 'forward only'
     )
+    mode_note = ('drive mode speed_rate: angular.z is a yaw rate (PX4 Rover Speed Rate)'
+                 + ('; FollowLane angular_output yaw_rate' if follow_lane else '')
+                 if drive_mode == 'speed_rate' else
+                 'drive mode manual: angular.z is a steering command (RoverManual)')
     log_drive = LogInfo(msg=(
-        f'Nav2 drive: {drive_note}; trees {bt_xml}, {navigate_through_poses_bt}'
+        f'Nav2 drive: {drive_note}; {mode_note}; trees {bt_xml}, {navigate_through_poses_bt}'
         + (f'; route server on {route_graph}' if on_lanes else '')
         + (f'; speed profile {speed_params_file}' if speed_params_file else '')
         + ('; collision monitor limits the speed only (monitor_steering_adapter)'

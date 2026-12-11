@@ -198,7 +198,7 @@ def test_launch_hands_the_mirror_to_ego_probe(reversible):
         'use_sim_time': 'false', 'enable_telemetry': 'true', 'publisher_config_file': '',
         'broker_host': '', 'depth_camera': 'd435i', 'tracking_camera': 't265',
         'tracking_expect_stream': 'false', 'use_gazebo': 'false', 'bench_mode': 'false',
-        'reversible_drive': reversible,
+        'reversible_drive': reversible, 'drive_mode': 'manual',
     }
     for name, value in arguments.items():
         context.launch_configurations[name] = value
@@ -214,3 +214,81 @@ def test_launch_hands_the_mirror_to_ego_probe(reversible):
             for key, value in entry.items():
                 given[perform_substitutions(context, list(key))] = value
     assert given['ego.cmd_mirror_when_reversing'] is (reversible == 'true')
+
+
+# -- the drive mode (drive_mode: manual = RoverManual, speed_rate = PX4 Rover Speed Rate) ------
+
+def _mode_name_of(main_cpp):
+    match = re.search(r'kModeName\[\]\s*=\s*"([^"]+)"', _text(os.path.join(PX4_BRINGUP, 'src', main_cpp)))
+    assert match, main_cpp
+    return match.group(1)
+
+
+def test_drive_modes_are_px4_bringups():
+    module = _launch_module()
+    # The names the mode nodes register with PX4 and report on /px4_modes/drive_mode_status.
+    assert module.DRIVE_MODES['manual']['name'] == _mode_name_of('rover_manual_main.cpp')
+    assert module.DRIVE_MODES['speed_rate']['name'] == _mode_name_of('rover_speed_rate_main.cpp')
+    assert module.drive_mode_overrides('manual') == (
+        {'readiness.drive_mode_name': 'RoverManual'}, {'ego.cmd_angular_is_steering': True})
+    assert module.drive_mode_overrides(' Speed_Rate ') == (
+        {'readiness.drive_mode_name': 'Rover Speed Rate'}, {'ego.cmd_angular_is_steering': False})
+    with pytest.raises(RuntimeError):
+        module.drive_mode_overrides('speed_steering')
+
+
+def test_the_files_values_are_the_default_modes():
+    # rover_monitor.yaml holds the rover's mode (manual); the launch default is the same.
+    module = _launch_module()
+    assert module.DRIVE_MODE_DEFAULT == 'manual'
+    params = _yaml(os.path.join(PKG, 'config', 'rover_monitor.yaml'))['/**']['ros__parameters']
+    readiness, ego = module.drive_mode_overrides(module.DRIVE_MODE_DEFAULT)
+    assert params['readiness']['drive_mode_name'] == readiness['readiness.drive_mode_name']
+    assert _ego()['cmd_angular_is_steering'] is ego['ego.cmd_angular_is_steering']
+
+
+def test_sim_session_gives_the_monitor_px4_bringups_mode():
+    # The simulator session starts the monitor and px4_bringup with the same drive mode variable.
+    sim = _text(SIM_SESSION)
+    assert re.findall(r'^PX4B_CMD\+?=.*mode_type:=\$\{DRIVE_MODE\}', sim, re.M)
+    assert re.findall(r'^MON_CMD\+?=.*drive_mode:=\$\{DRIVE_MODE\}', sim, re.M)
+
+
+@pytest.mark.parametrize('mode', ['manual', 'speed_rate'])
+def test_launch_hands_the_mode_to_the_verdict_and_ego_probe(mode):
+    from launch import LaunchContext
+    from launch.utilities import perform_substitutions
+    from launch_ros.descriptions import ComposableNode
+
+    module = _launch_module()
+    context = LaunchContext()
+    arguments = {
+        'use_sim_time': 'false', 'enable_telemetry': 'true', 'publisher_config_file': '',
+        'broker_host': '', 'depth_camera': 'd435i', 'tracking_camera': 't265',
+        'tracking_expect_stream': 'false', 'use_gazebo': 'false', 'bench_mode': 'false',
+        'reversible_drive': 'true', 'drive_mode': mode,
+    }
+    for name, value in arguments.items():
+        context.launch_configurations[name] = value
+    container = module._build_container(context)[-1]
+    nodes = container._ComposableNodeContainer__composable_node_descriptions
+
+    def given(node_name):
+        found = [n for n in nodes if isinstance(n, ComposableNode) and n.node_name and
+                 ''.join(getattr(s, 'text', '') for s in n.node_name) == node_name]
+        assert len(found) == 1, node_name
+        out = {}
+        for entry in found[0].parameters:
+            if isinstance(entry, dict):
+                for key, value in entry.items():
+                    out[perform_substitutions(context, list(key))] = value
+        return out
+
+    # A string value comes back as substitutions of its YAML text, a bool as it is.
+    value = given('monitor_aggregator')['readiness.drive_mode_name']
+    if not isinstance(value, str):
+        value = perform_substitutions(context, list(value))
+    assert yaml.safe_load(value) == module.DRIVE_MODES[mode]['name']
+    ego = given('ego_probe')
+    assert ego['ego.cmd_angular_is_steering'] is (mode == 'manual')
+    assert ego['ego.cmd_mirror_when_reversing'] is True

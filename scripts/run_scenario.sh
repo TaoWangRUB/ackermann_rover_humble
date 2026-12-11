@@ -41,6 +41,9 @@
 #      partition. Ctrl-C or SIGTERM goes on to the runner: it cancels the
 #      goal, disarms, waits for PX4 to report disarmed and writes its
 #      result. No further scenario starts after that.
+#      The session's PX4 drive mode (DRIVE_MODE in session.env; start_sim_session.sh
+#      --drive-mode, default speed_rate) is not a fit criterion: the run takes the
+#      session's, and its result names it (result.json drive_mode).
 #   4. The result (result.json, samples.csv) is copied from the container's
 #      /tmp/driving_scenarios/ to
 #      ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/scenarios/ (kept when a
@@ -504,7 +507,9 @@ for target in "${TARGETS[@]}"; do
         name="${SCENARIO_NAME}"
         if ensure_session; then
             echo ""
-            log "running ${SCENARIO_NAME} in session ${NAME}"
+            # The PX4 drive mode the session runs (start_sim_session.sh --drive-mode); a
+            # session.env without DRIVE_MODE (written before the option existed) ran RoverManual.
+            log "running ${SCENARIO_NAME} in session ${NAME} (drive mode ${SESS_DRIVE_MODE:-manual})"
             code=0
             run_runner || code=$?
             if copy_result; then

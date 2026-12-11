@@ -1,5 +1,6 @@
 """robot_bringup.launch.py hands nav2_speed_params to Nav2 as speed_params, empty unless given,
-and the rover's boot units do not give it. Nothing is started."""
+and the rover's boot units do not give it; the same for
+drive_mode (manual unless given; Nav2 and the monitor get it). Nothing is started."""
 
 import glob
 import importlib.util
@@ -79,3 +80,58 @@ def test_the_rover_boot_units_do_not_give_a_speed_profile():
             text = f.read()
         for name in SIM_ONLY_ARGUMENTS:
             assert name not in text, f'{unit} gives {name}'
+
+
+# -- the drive mode (drive_mode: manual = RoverManual, speed_rate = PX4 Rover Speed Rate) ------
+
+def monitor_argument(arguments, wanted):
+    """The value robot_bringup gives the rover_monitor include for its argument `wanted`."""
+    description = describe()
+    context = LaunchContext()
+    for action in walk(description.entities):
+        if isinstance(action, DeclareLaunchArgument):
+            context.launch_configurations[action.name] = perform_substitutions(
+                context, action.default_value)
+    context.launch_configurations.update(arguments)
+    for action in walk(description.entities):
+        if not isinstance(action, IncludeLaunchDescription):
+            continue
+        location = perform_substitutions(
+            context, action.launch_description_source._LaunchDescriptionSource__location)
+        if os.path.basename(location) == 'monitor.launch.py':
+            for name, value in action.launch_arguments:
+                if perform_substitutions(context, normalize_to_list_of_substitutions(name)) == wanted:
+                    return perform_substitutions(
+                        context, normalize_to_list_of_substitutions(value))
+            raise AssertionError(f'the rover_monitor include has no argument {wanted}')
+    raise AssertionError('no rover_monitor include')
+
+
+def test_drive_mode_is_manual_by_default():
+    argument = next(a for a in walk(describe().entities)
+                    if isinstance(a, DeclareLaunchArgument) and a.name == 'drive_mode')
+    assert perform_substitutions(LaunchContext(), argument.default_value) == 'manual'
+    assert list(argument.choices) == ['manual', 'speed_rate']
+    assert nav2_argument({}, 'drive_mode') == 'manual'
+    assert monitor_argument({}, 'drive_mode') == 'manual'
+
+
+def test_nav2_and_the_monitor_get_the_drive_mode_when_given():
+    assert nav2_argument({'drive_mode': 'speed_rate'}, 'drive_mode') == 'speed_rate'
+    assert monitor_argument({'drive_mode': 'speed_rate'}, 'drive_mode') == 'speed_rate'
+
+
+def test_the_rover_boot_units_keep_rover_manual():
+    units = glob.glob(os.path.join(UNIT_DIR, '**', '*'), recursive=True)
+    units = [u for u in units if os.path.isfile(u)]
+    if not units:
+        return   # built outside the repository: nothing to check
+    for unit in units:
+        with open(unit, errors='replace') as f:
+            text = f.read()
+        assert 'drive_mode' not in text, f'{unit} gives a drive mode'
+        assert 'speed_rate' not in text, unit
+    px4 = [u for u in units if os.path.basename(u) == 'rover-px4-bringup.service.in']
+    assert px4
+    with open(px4[0]) as f:
+        assert 'mode_type:=manual' in f.read()

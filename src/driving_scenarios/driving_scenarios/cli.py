@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from . import evidence as px4_evidence
 from . import report
-from .runner import VERDICT_CODES, Runner, session_misfits
+from .runner import DRIVE_MODES, VERDICT_CODES, Runner, drive_mode_of, session_misfits
 from .scenario import Scenario, ScenarioError, load_scenario, resolve_scenario, scenario_names
 
 RESULT_BASE = '/tmp/driving_scenarios'
@@ -188,6 +188,9 @@ def main(argv=None) -> int:
         return _not_run(sc.name, f'no session.env at {env_path}: start the session with scripts/start_sim_session.sh '
                                  '(or run scripts/run_scenario.sh, which starts one)', result_dir, meta)
     session = read_session_env(env_path)
+    # Every result names the session's PX4 drive mode, also one that is not run.
+    mode = drive_mode_of(session)
+    meta.update(drive_mode=mode, drive_mode_name=DRIVE_MODES.get(mode, {}).get('name', mode))
     gone = session_gone(session)
     if gone:
         return _not_run(sc.name, f'no running session: {env_path} is stale ({gone})', result_dir, meta)

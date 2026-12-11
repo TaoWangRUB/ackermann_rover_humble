@@ -97,8 +97,11 @@ def chain(edges, start='cmd_vel_nav'):
 
 
 def test_on_by_default():
+    # auto: the adapter runs with the default drive mode (manual, RoverManual), as before.
     arg = next(a for a in launch_module.ARGUMENTS if a.name == 'monitor_speed_only')
-    assert perform_substitutions(helpers._context({}), arg.default_value) == 'true'
+    assert perform_substitutions(helpers._context({}), arg.default_value) == 'auto'
+    assert launch_module.resolve_monitor_speed_only('auto', 'manual') is True
+    assert ADAPTER in helpers.nodes({'reversible_drive': 'true'})
 
 
 @pytest.mark.parametrize('arguments', VARIANTS, ids=IDS)

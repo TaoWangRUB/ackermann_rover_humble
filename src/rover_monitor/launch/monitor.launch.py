@@ -26,6 +26,30 @@ def ego_command_overrides(reversible_drive):
     return {'ego.cmd_mirror_when_reversing': text == 'true'}
 
 
+# The drive modes (px4_bringup mode_type) the monitor knows: the PX4 mode name whose
+# /px4_modes/drive_mode_status the readiness verdict follows, and whether /cmd_vel's angular.z
+# is a steering command (RoverManual) or a yaw rate (PX4's Rover Speed Rate). manual is what the
+# rover boots; the simulator session runs speed_rate.
+DRIVE_MODES = {
+    'manual': {'name': 'RoverManual', 'angular_is_steering': True},
+    'speed_rate': {'name': 'Rover Speed Rate', 'angular_is_steering': False},
+}
+DRIVE_MODE_DEFAULT = 'manual'
+
+
+def drive_mode_overrides(drive_mode):
+    """Readiness and ego_probe parameters for the drive mode px4_bringup runs. Anything but a
+    known mode is refused: a wrong name would leave the verdict without a drive mode."""
+    text = str(drive_mode).strip().lower()
+    if text not in DRIVE_MODES:
+        raise RuntimeError(
+            "monitor.launch: drive_mode:='{}' is not one of {}".format(
+                drive_mode, ', '.join(DRIVE_MODES)))
+    mode = DRIVE_MODES[text]
+    return ({'readiness.drive_mode_name': mode['name']},
+            {'ego.cmd_angular_is_steering': mode['angular_is_steering']})
+
+
 def _build_container(context):
     """Build the composable container with resolved depth_camera prefix."""
     pkg_dir = get_package_share_directory('rover_monitor')
@@ -61,11 +85,16 @@ def _build_container(context):
             msg='[monitor.launch] BENCH MODE: a missing drive battery and a dark '
                 'room do not block arming'))
 
+    # The drive mode: which mode's status the verdict follows, what angular.z means.
+    mode_readiness, mode_ego = drive_mode_overrides(
+        LaunchConfiguration('drive_mode').perform(context))
+
     # The readiness verdict has to know which camera is which.
     readiness_overrides = {
         'readiness.bench_mode': bench_mode,
         'readiness.depth_camera_id': depth_camera,
         'readiness.tracking_camera_id': tracking_camera,
+        **mode_readiness,
     }
 
     if use_gazebo:
@@ -94,8 +123,8 @@ def _build_container(context):
         'probes.cam.stream_required': tracking_expect_stream.lower() == 'true',
     }
 
-    ego_overrides = ego_command_overrides(
-        LaunchConfiguration('reversible_drive').perform(context))
+    ego_overrides = dict(ego_command_overrides(
+        LaunchConfiguration('reversible_drive').perform(context)), **mode_ego)
 
     telemetry_overrides = [{'use_sim_time': use_sim_time}]
     if broker_host:
@@ -266,5 +295,14 @@ def generate_launch_description():
             description='The drive is reversible (px4_bringup reversible_drive): the ego '
                         "view mirrors the command's steering while reversing, as "
                         'RoverManual does. Give the same value as to px4_bringup.'),
+        DeclareLaunchArgument(
+            'drive_mode',
+            default_value=DRIVE_MODE_DEFAULT,
+            choices=list(DRIVE_MODES),
+            description='The drive mode px4_bringup runs (its mode_type): manual (default, '
+                        "RoverManual, the rover's) or speed_rate (PX4 Rover Speed Rate, the "
+                        'simulator session). The readiness verdict follows that mode\'s status; '
+                        "the ego view reads /cmd_vel's angular.z as a steering command (manual) "
+                        'or a yaw rate (speed_rate).'),
         OpaqueFunction(function=_build_container),
     ])

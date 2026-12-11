@@ -83,9 +83,9 @@ PARAM_WAIT_WALL_S = 5.0       # for the stack's parameter services
 ARMED = 2                     # vehicle_status ARMING_STATE_ARMED
 
 # The drive response watch (px4_watch.DriveWatch): told to drive, the rover must move.
-DRIVE_MIN_CMD_MPS = 0.1       # |/cmd_vel| that counts as told to drive; the drive mode turns the
+DRIVE_MIN_CMD_MPS = 0.1       # |/cmd_vel| that counts as told to drive; RoverManual turns the
 #                               motor from its speed dead band (0.05 m/s) on; a larger dead band
-#                               read from the stack raises it
+#                               read from the stack raises it (RoverManual only)
 DRIVE_STILL_MPS = 0.02        # true speed below this is standing (twice the stand-still speed)
 DRIVE_STILL_S = 2.0           # sim s told to drive and still; the simulator's drive answers a
 #                               command in about 0.25 s (dead time 0.175 s and lag 0.04 s measured in
@@ -116,11 +116,34 @@ STACK_PARAMETERS = (
     'velocity_smoother/min_velocity',
     'velocity_smoother/max_accel',
     'velocity_smoother/max_decel',
-    'rover_manual_mode/max_speed',
-    'rover_manual_mode/bidirectional_esc',
-    'rover_manual_mode/reversible_esc.min_throttle',
-    'rover_manual_mode/reversible_esc.speed_deadband',
 )
+# The PX4 drive mode of the session (session.env DRIVE_MODE, start_sim_session.sh --drive-mode):
+# the px4_bringup node that runs and its parameters every result records as well. A session.env
+# without DRIVE_MODE was written before the option existed, when every session ran RoverManual.
+DRIVE_MODE_DEFAULT = 'manual'
+DRIVE_MODES = {
+    'manual': {'name': 'RoverManual', 'parameters': (
+        'rover_manual_mode/max_speed',
+        'rover_manual_mode/bidirectional_esc',
+        'rover_manual_mode/reversible_esc.min_throttle',
+        'rover_manual_mode/reversible_esc.speed_deadband',
+    )},
+    'speed_rate': {'name': 'Rover Speed Rate', 'parameters': (
+        'rover_speed_rate_mode/max_yaw_rate',
+        'rover_speed_rate_mode/cmd_vel_timeout',
+    )},
+}
+
+
+def drive_mode_of(session: Dict[str, str]) -> str:
+    """The session's drive mode (manual for a session.env written before DRIVE_MODE existed)."""
+    return session.get('DRIVE_MODE') or DRIVE_MODE_DEFAULT
+
+
+def stack_parameters(drive_mode: str) -> Tuple[str, ...]:
+    """The stack parameters a result records: Nav2's and those of the drive mode that runs (an
+    unknown mode adds none; the run still records its name)."""
+    return STACK_PARAMETERS + DRIVE_MODES.get(drive_mode, {}).get('parameters', ())
 
 
 class NotRun(Exception):
@@ -220,6 +243,7 @@ class Runner:
         self._locate_cache: Optional[Tuple[float, float, float, Any]] = None
         self.added: Dict[str, Entity] = {}   # boxes this run asked Gazebo for (removed at the end)
         self.params: Dict[str, Any] = {}     # stack parameters, 'node/name' -> value (None: not read)
+        self.drive_mode = drive_mode_of(session)
 
     # -- logging and stops -------------------------------------------------
 
@@ -414,13 +438,16 @@ class Runner:
         self.result = {
             'scenario': sc.name, 'file': sc.path, 'description': sc.description, 'course': sc.course,
             'verdict': None, 'reason': '', 'started': datetime.now().astimezone().isoformat(timespec='seconds'),
+            'drive_mode': self.drive_mode,
+            'drive_mode_name': DRIVE_MODES.get(self.drive_mode, {}).get('name', self.drive_mode),
             **self.meta, 'session': dict(self.session), 'acts': [], 'story': {}, 'end': {},
         }
         old = {}
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM):
                 old[sig] = signal.signal(sig, self._on_signal)
-        self._print(f'START scenario {sc.name} {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
+        self._print(f'START scenario {sc.name} {datetime.now().strftime("%Y-%m-%d %H:%M:%S")} '
+                    f'(drive mode {self.result["drive_mode_name"]}, {self.drive_mode})')
         verdict, reason = 'NOT RUN', ''
         try:
             self._connect()
@@ -488,7 +515,7 @@ class Runner:
     def _read_parameters(self):
         """Read and record the stack's parameters; the ones the scenario's limits use must be there."""
         need = self.sc.parameters
-        keys = list(dict.fromkeys(list(STACK_PARAMETERS) + [p.key for p in need]))
+        keys = list(dict.fromkeys(list(stack_parameters(self.drive_mode)) + [p.key for p in need]))
         values = self.rover.parameters(keys, PARAM_WAIT_WALL_S)
         self.params = {k: values.get(k) for k in keys}
         nested: Dict[str, Dict[str, Any]] = {}
@@ -496,15 +523,18 @@ class Runner:
             node, name = k.rsplit('/', 1)
             nested.setdefault(node, {})[name] = v
         self.result['stack_parameters'] = nested
-        deadband = self.params.get('rover_manual_mode/reversible_esc.speed_deadband')
-        if self.params.get('rover_manual_mode/bidirectional_esc') and isinstance(deadband, (int, float)):
-            self._drive.min_cmd_mps = max(DRIVE_MIN_CMD_MPS, float(deadband))
+        # RoverManual stops every command below its speed dead band: a smaller command is no
+        # command to drive. Rover Speed Rate has no dead band (PX4's speed loop drives any speed).
+        if self.drive_mode == 'manual':
+            deadband = self.params.get('rover_manual_mode/reversible_esc.speed_deadband')
+            if self.params.get('rover_manual_mode/bidirectional_esc') and isinstance(deadband, (int, float)):
+                self._drive.min_cmd_mps = max(DRIVE_MIN_CMD_MPS, float(deadband))
         self.result['drive_watch'] = {'min_cmd_mps': self._drive.min_cmd_mps, 'still_mps': self._drive.still_mps,
                                       'still_s': self._drive.still_s, 'fresh_wall_s': self._drive.fresh_wall_s}
         missing = [p.text() for p in need if judges.resolve_limit(p, self.params)[0] is None]
         if missing:
             raise NotRun("the scenario's limits need stack parameters that could not be read: " + ', '.join(missing))
-        self.log(f'stack: {stack_text(self.params)}')
+        self.log(f'stack: {stack_text(self.params, self.drive_mode)}')
 
     def _preconditions(self):
         self._act_label = 'preconditions'

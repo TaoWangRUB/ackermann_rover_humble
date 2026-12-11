@@ -10,6 +10,7 @@
 #   ./scripts/start_sim_session.sh --lane-markings false # course position from markers only
 #   ./scripts/start_sim_session.sh --gui                 # with the Gazebo window
 #   ./scripts/start_sim_session.sh --rover-speed         # the real rover's speeds
+#   ./scripts/start_sim_session.sh --drive-mode manual   # RoverManual, the rover's open-loop mode
 #   ./scripts/start_sim_session.sh --lane-borrow         # pass a blocked lane through the oncoming one
 #   ./scripts/start_sim_session.sh --domain 79           # another ROS domain
 #   ./scripts/stop_sim_session.sh [--domain N]           # stops it again
@@ -77,6 +78,12 @@
 #                       Control Center is the view).
 #   --rover-speed       the real rover's speeds instead of the simulator's
 #                       speed profile (see Speed below).
+#   --drive-mode speed_rate|manual
+#                       PX4 drive mode (px4_bringup mode_type; see Drive mode
+#                       below). speed_rate (default): PX4's Rover Speed Rate,
+#                       the stack sends a body speed and a yaw rate and PX4
+#                       closes both loops. manual: RoverManual, the rover's
+#                       boot mode, open loop (throttle and a steering angle).
 #   --domain N          ROS domain of the session (default 78).
 #   --timeout S         longest wait per stage in seconds (default 300).
 #
@@ -92,9 +99,9 @@
 #   4. PX4 SITL (scripts/start_px4_sitl.sh --reversible-drive, and
 #      --fast-wheels unless --rover-speed), attached to
 #      the running Gazebo. Ready when PX4's vehicle status reaches ROS.
-#   5. px4_bringup: RoverManual drive mode + VO bridge, as the rover boots it.
-#      Ready when the mode is announced, odometry reaches PX4 and the
-#      Control Center shows PX4 connected.
+#   5. px4_bringup: the drive mode (--drive-mode) + VO bridge. Ready when the
+#      mode is announced, odometry reaches PX4 and the Control Center shows
+#      PX4 connected.
 #   6. Nav2 active (bt_navigator), RTAB-Map publishing.
 #   7. The nodes a drive needs are in the ROS graph. A node whose process
 #      runs but which is not in the graph is named with its pid; the start
@@ -103,24 +110,40 @@
 # The ROS waits of a stage run as one call of scripts/lib/session_wait.py in
 # the container: one ROS node for all of them, not a ros2 command line call
 # per check. Once ready, the start writes the options it was started with
-# (SPEED_PROFILE=sim or rover and LANE_BORROW=true or false among them) to
+# (SPEED_PROFILE=sim or rover, LANE_BORROW=true or false and DRIVE_MODE=speed_rate
+# or manual among them) to
 # ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/session.env on the host and
 # /tmp/sim_session_<domain>/session.env in the container (run_scenario.sh and
 # the scenario runner read it; stop_sim_session.sh removes the host's).
 #
-# Drive configuration = what the rover boots into (scripts/systemd/units):
-# RoverManual (px4_bringup mode_type:=manual), reversible ESC
-# (reversible_drive:=true: Nav2 may reverse, prefers forward), the drive mode
-# selects itself while disarmed in Hold (auto_activate:=true), never arms.
+# Drive mode (--drive-mode; user's rule of 2026-12-11: tuning and scenario
+# validation run in PX4's speed and rate mode):
+#   speed_rate (default): px4_bringup mode_type:=speed_rate, PX4's Rover Speed
+#     Rate. /cmd_vel linear.x is the body speed and angular.z the yaw rate; PX4
+#     closes the speed loop (feed-forward through RO_MAX_THR_SPEED + PID on its
+#     own speed estimate) and the yaw-rate loop (feed-forward
+#     atan(yaw rate x wheel base / speed) x RO_YAW_RATE_CORR + PID). Nav2 gets
+#     drive_mode:=speed_rate (robot_bringup -> ackermann_nav2_bringup): FollowLane
+#     sends a yaw rate and the collision monitor, without the steering adapter,
+#     keeps the commanded curvature when it slows; rover_monitor follows the
+#     mode "Rover Speed Rate" and reads angular.z as a yaw rate.
+#   manual: px4_bringup mode_type:=manual, RoverManual, what the rover boots
+#     into (scripts/systemd/units): open loop, throttle = speed / full-throttle
+#     speed and a steering angle per unit of angular.z whatever the speed; Nav2,
+#     the monitor and the steering adapter as on the rover.
+# Both: reversible ESC (reversible_drive:=true: Nav2 may reverse, prefers
+# forward), the drive mode selects itself while disarmed in Hold
+# (auto_activate:=true), never arms.
 #
 # Speed: the simulator drives the lanes at up to 2.0 m/s (0.30 m/s at least
 # while moving, 3.0 m/s^2 speeding up and braking, 1.0 m/s^2 across):
 # robot_bringup nav2_speed_params:=ackermann_nav2_bringup
 # config/nav2_params_sim_speed.yaml, start_px4_sitl.sh --fast-wheels (2.31 m/s
-# at full throttle) and px4_bringup
-# drive_calibration:=config/sim_drive_calibration.yaml. --rover-speed leaves
-# all three out: the real rover's values (lanes at 0.30 m/s, 1.155 m/s at
-# full throttle), as before. Free-space goals (MPPI) keep 0.5 m/s either way.
+# at full throttle, which PX4's RO_MAX_THR_SPEED follows) and, in manual
+# mode only, px4_bringup drive_calibration:=config/sim_drive_calibration.yaml
+# (RoverManual's own full-throttle speed). --rover-speed leaves them out: the
+# real rover's values (lanes at 0.30 m/s, 1.155 m/s at full throttle), as
+# before. Free-space goals (MPPI) keep 0.5 m/s either way.
 #
 # Isolation: every process runs with ROS_DOMAIN_ID=<domain>,
 # ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST and no ROS_STATIC_PEERS (the laptop
@@ -154,6 +177,9 @@ SPEED_PROFILE="sim"
 # Lane borrowing of the frenet lane controller (--lane-borrow): "false" (default) or "true".
 # Written to session.env so that a scenario can say whether it needs it.
 LANE_BORROW="false"
+# PX4 drive mode (--drive-mode, see Drive mode in the header): "speed_rate" (default) or "manual".
+# Written to session.env so that every scenario result names it.
+DRIVE_MODE="speed_rate"
 MARKERS_FIRST_ONLY="false"
 COURSE_START=""
 COURSE_MARKERS="on"
@@ -193,6 +219,8 @@ while [[ $# -gt 0 ]]; do
         --gui)       GUI="true"; shift ;;
         --rover-speed) SPEED_PROFILE="rover"; shift ;;
         --lane-borrow) LANE_BORROW="true"; shift ;;
+        --drive-mode)   need_value "$@"; DRIVE_MODE="$2"; shift 2 ;;
+        --drive-mode=*) DRIVE_MODE="${1#--drive-mode=}"; shift ;;
         --domain)    need_value "$@"; DOMAIN="$2"; shift 2 ;;
         --domain=*)  DOMAIN="${1#--domain=}"; shift ;;
         --timeout)   need_value "$@"; STAGE_TIMEOUT="$2"; shift 2 ;;
@@ -217,6 +245,8 @@ NUM='-?[0-9]*\.?[0-9]+'
     || { echo "ERROR: --course-start must be markers, place:NAME, pose:X,Y,YAW_DEG, remembered or auto" >&2; exit 2; }
 [[ "${COURSE_MARKERS}" == "on" || "${COURSE_MARKERS}" == "off" ]] \
     || { echo "ERROR: --course-markers must be on or off" >&2; exit 2; }
+[[ "${DRIVE_MODE}" == "speed_rate" || "${DRIVE_MODE}" == "manual" ]] \
+    || { echo "ERROR: --drive-mode must be speed_rate or manual" >&2; exit 2; }
 if [[ "${LANE_BORROW}" == "true" ]]; then
     [[ "${COURSE}" != "none" && -n "${COURSE}" ]] \
         || { echo "ERROR: --lane-borrow needs a course with lanes; not with --course none" >&2; exit 2; }
@@ -498,6 +528,17 @@ if [[ "${SPEED_PROFILE}" == "sim" ]]; then
 else
     SPEED_LABEL="rover profile (--rover-speed): lanes 0.30 m/s, 1.155 m/s at full throttle"
 fi
+# Drive mode (see the header): the px4_bringup node that runs, the name it registers with PX4
+# (and reports on /px4_modes/drive_mode_status, which rover_monitor's verdict follows).
+if [[ "${DRIVE_MODE}" == "speed_rate" ]]; then
+    MODE_NODE="/rover_speed_rate_mode"
+    MODE_NAME="Rover Speed Rate"
+    DRIVE_LABEL="Rover Speed Rate (--drive-mode speed_rate): speed and yaw rate, closed by PX4"
+else
+    MODE_NODE="/rover_manual_mode"
+    MODE_NAME="RoverManual"
+    DRIVE_LABEL="RoverManual (--drive-mode manual): open-loop throttle and steering, as the rover boots"
+fi
 if [[ "${GUI}" == "true" ]]; then
     GAZEBO_ARGS="-r ${GZ_WORLD_FILE}"
 else
@@ -559,11 +600,17 @@ if [[ "${LANE_BORROW}" == "true" ]] && (( COURSE_ROADS == 0 )); then
     exit 2
 fi
 # The speed profile's files come from the install space: a build that
-# predates them fails here instead of in a launch pane.
+# predates them fails here instead of in a launch pane. The drive calibration
+# is RoverManual's (manual mode only).
 if [[ "${SPEED_PROFILE}" == "sim" ]]; then
-    in_ct "test -f '${NAV2_SPEED_FILE}' && test -f '${DRIVE_CALIBRATION_FILE}'" \
+    NEEDED_FILES="test -f '${NAV2_SPEED_FILE}'"
+    [[ "${DRIVE_MODE}" != "manual" ]] || NEEDED_FILES+=" && test -f '${DRIVE_CALIBRATION_FILE}'"
+    in_ct "${NEEDED_FILES}" \
         || { echo "ERROR: ${NAV2_SPEED_FILE} or ${DRIVE_CALIBRATION_FILE} is not installed (build ackermann_nav2_bringup and px4_bringup, or use --rover-speed)" >&2; exit 2; }
 fi
+# A build that predates the drive_mode launch argument would refuse it in a launch pane.
+in_ct "grep -q \"'drive_mode'\" /workspace/install/ackermann_nav2_bringup/share/ackermann_nav2_bringup/launch/nav2_bringup.launch.py && grep -q \"'drive_mode'\" /workspace/install/rover_monitor/share/rover_monitor/launch/monitor.launch.py && grep -q \"'drive_mode'\" /workspace/install/robot_bringup/share/robot_bringup/launch/robot_bringup.launch.py" \
+    || { echo "ERROR: the installed robot_bringup, ackermann_nav2_bringup or rover_monitor has no drive_mode launch argument (build them)" >&2; exit 2; }
 : > "${STATE_DIR}/stages.txt"
 
 echo "Simulator session ${NAME}"
@@ -571,7 +618,8 @@ echo "  Course:        ${COURSE_LABEL}"
 echo "  Gazebo:        $([[ "${GUI}" == "true" ]] && echo "with window (DISPLAY ${DISPLAY:-:0})" || echo headless)"
 echo "  ROS domain:    ${DOMAIN} (localhost discovery, no static peers)"
 echo "  gz partition:  ${NAME} (GZ_IP=127.0.0.1)"
-echo "  Drive:         RoverManual, reversible ESC, mode selects itself while disarmed"
+echo "  Drive mode:    ${DRIVE_LABEL}"
+echo "  Drive:         reversible ESC, mode selects itself while disarmed"
 echo "  Speed:         ${SPEED_LABEL}"
 if [[ -n "${COURSE_ARGS}" ]]; then
     echo "  Sim odometry:  starts at zero where the rover is placed; PX4 gets it through the VO bridge only"
@@ -648,7 +696,7 @@ SIM_CMD+=" nav2:=true nav2_controller:=mppi reversible_drive:=true rviz:=false"
 # boot. PX4 gets it only through the VO bridge (the rover model keeps
 # Gazebo's own odometry away from PX4's gz_bridge), as on the rover.
 SIM_CMD+=" ${COURSE_ARGS}"
-SIM_CMD+=" lane_controller:=${LANE_CONTROLLER}"
+SIM_CMD+=" lane_controller:=${LANE_CONTROLLER} drive_mode:=${DRIVE_MODE}"
 [[ "${LANE_BORROW}" != "true" ]] || SIM_CMD+=" lane_borrow:=true"
 [[ "${SPEED_PROFILE}" != "sim" ]] || SIM_CMD+=" nav2_speed_params:=${NAV2_SPEED_FILE}"
 [[ -z "${ODOM_DRIFT}" ]] || SIM_CMD+=" sim_odom_drift:=${ODOM_DRIFT}"
@@ -670,6 +718,7 @@ log "Stage 3: rover_monitor with telemetry to the local MQTT broker"
 MON_CMD="ros2 launch rover_monitor monitor.launch.py use_sim_time:=true use_gazebo:=true"
 MON_CMD+=" depth_camera:=d435i tracking_expect_stream:=false enable_telemetry:=true bench_mode:=false"
 MON_CMD+=" publisher_config_file:=/workspace/src/rover_monitor/config/publisher.localhost.yaml"
+MON_CMD+=" drive_mode:=${DRIVE_MODE}"
 new_window monitor --ct "${MON_CMD}"
 ros_wait "${STAGE_TIMEOUT}" \
     'topic:^/monitor/health$' "rover health (/monitor/health)" "no /monitor/health (log ${STATE_DIR}/monitor.log)"
@@ -680,7 +729,7 @@ else
 fi
 
 # ── 4. PX4 SITL ────────────────────────────────────────────────────────
-log "Stage 4: PX4 SITL (reversible ESC, as the rover)"
+log "Stage 4: PX4 SITL (reversible ESC, as the rover; 0 = stop, as PX4's speed modes assume)"
 new_window px4 --script ./scripts/start_px4_sitl.sh --reversible-drive "${PX4_SITL_SPEED_ARGS[@]+"${PX4_SITL_SPEED_ARGS[@]}"}"
 ros_wait "${STAGE_TIMEOUT}" \
     'topic:^/fmu/out/vehicle_status(_v[0-9]+)?$' "PX4 vehicle status on ROS" \
@@ -689,18 +738,21 @@ grep -aq "gz_bridge.*world: ${WORLD}" "${STATE_DIR}/px4.log" \
     || log "WARNING: PX4's log does not show its Gazebo bridge on world ${WORLD} yet"
 stage_done "4 PX4 SITL"
 
-# ── 5. px4_bringup: RoverManual + VO bridge ────────────────────────────
-log "Stage 5: px4_bringup (RoverManual + VO bridge)"
-PX4B_CMD="ros2 launch px4_bringup px4_bringup.launch.py enable_mode_node:=true mode_type:=manual"
+# ── 5. px4_bringup: the drive mode + VO bridge ─────────────────────────
+log "Stage 5: px4_bringup (${MODE_NAME} + VO bridge)"
+PX4B_CMD="ros2 launch px4_bringup px4_bringup.launch.py enable_mode_node:=true mode_type:=${DRIVE_MODE}"
 PX4B_CMD+=" enable_vo_bridge:=true odom_topic:=/t265/odom_base enable_vehicle_odometry:=true"
 PX4B_CMD+=" reversible_drive:=true auto_activate:=true use_sim_time:=true"
-[[ "${SPEED_PROFILE}" != "sim" ]] || PX4B_CMD+=" drive_calibration:=${DRIVE_CALIBRATION_FILE}"
+# RoverManual's own full-throttle speed; Rover Speed Rate takes PX4's RO_MAX_THR_SPEED.
+if [[ "${SPEED_PROFILE}" == "sim" && "${DRIVE_MODE}" == "manual" ]]; then
+    PX4B_CMD+=" drive_calibration:=${DRIVE_CALIBRATION_FILE}"
+fi
 new_window px4_bringup --ct "${PX4B_CMD}"
 # The announcement is latched (transient local): session_wait.py takes the
 # QoS from its publisher.
 ros_wait "${STAGE_TIMEOUT}" \
     'topic:^/px4_modes/announce$' "the drive mode's announcement (/px4_modes/announce)" \
-    "RoverManual did not announce itself (log ${STATE_DIR}/px4_bringup.log)" \
+    "${MODE_NAME} did not announce itself (log ${STATE_DIR}/px4_bringup.log)" \
     'topic:^/fmu/in/vehicle_visual_odometry$' "odometry to PX4 (/fmu/in/vehicle_visual_odometry)" \
     "no odometry reaches PX4 (log ${STATE_DIR}/px4_bringup.log)"
 wait_cc px4 "PX4 connected" || true
@@ -724,7 +776,7 @@ log "Stage 7: the nodes a drive needs in the ROS graph"
 DRIVE_NODES="/robot_state_publisher,/ros_gz_bridge,/sim_t265_odom_relay,/rgbd_sync,/rtabmap,/rgbd_to_scan"
 DRIVE_NODES+=",/controller_server,/planner_server,/behavior_server,/bt_navigator,/velocity_smoother"
 DRIVE_NODES+=",/collision_monitor,/lifecycle_manager_navigation,/local_costmap/local_costmap"
-DRIVE_NODES+=",/global_costmap/global_costmap,/rover_manual_mode,/px4_vision_odom,/px4_vehicle_odometry"
+DRIVE_NODES+=",/global_costmap/global_costmap,${MODE_NODE},/px4_vision_odom,/px4_vehicle_odometry"
 DRIVE_NODES+=",/telemetry_publisher"
 if [[ -n "${COURSE_ARGS}" ]]; then
     DRIVE_NODES+=",/course_localizer"
@@ -789,7 +841,8 @@ if [[ "${COURSE}" != "none" && -n "${COURSE}" ]]; then
     fi
 fi
 # The rover's own arming verdict as the page shows it (PX4 needs some
-# seconds after the VO bridge starts before its position checks pass).
+# seconds after the VO bridge starts before its position checks pass). The
+# verdict follows the drive mode rover_monitor was started for (drive_mode).
 curl -sf -m 3 "${CC_URL}/api/status" | python3 -c '
 import json, sys
 h = (json.load(sys.stdin).get("health") or {}).get("data") or {}
@@ -798,7 +851,9 @@ print("[readiness] %s, ready to arm: %s, drive mode %s (%s)" % (r.get("state"), 
       r.get("driveMode"), r.get("driveModeState")))
 for i in r.get("items", []):
     print("    %s %s: %s" % (i.get("severity"), i.get("part"), i.get("message")))
-' 2>/dev/null || log "Control Center not reachable for the readiness verdict"
+if r.get("driveMode") != sys.argv[1]:
+    print("    WARNING: the verdict names drive mode %r, the session runs %r" % (r.get("driveMode"), sys.argv[1]))
+' "${MODE_NAME}" 2>/dev/null || log "Control Center not reachable for the readiness verdict"
 
 # The options the session runs with, for run_scenario.sh (host) and the
 # scenario runner (container). LAUNCH_PID tells a running session from an
@@ -834,6 +889,7 @@ SESSION_ENV_TEXT="$(
         "LANE_CONTROLLER=${LANE_CONTROLLER}" \
         "SPEED_PROFILE=${SPEED_PROFILE}" \
         "LANE_BORROW=${LANE_BORROW}" \
+        "DRIVE_MODE=${DRIVE_MODE}" \
         "LANE_MARKINGS=${LANE_MARKINGS}" \
         "COURSE_MARKERS=${COURSE_MARKERS}" \
         "COURSE_START=${EFFECTIVE_COURSE_START}" \
@@ -857,7 +913,7 @@ printf '  %s\n' "${STAGE_LINES[@]}"
 echo "  total                              $(( $(date +%s) - T0 ))s"
 echo ""
 echo "Session ${NAME} is up. Control Center: ${CC_URL}"
-echo "  Drive mode RoverManual selects itself while disarmed; arm, then drive or send a goal."
+echo "  Drive mode ${MODE_NAME} (${DRIVE_MODE}) selects itself while disarmed; arm, then drive or send a goal."
 echo "  Panes: tmux attach -t ${NAME}    Logs: ${STATE_DIR}"
 echo "  Options: ${STATE_DIR}/session.env (container: ${CT_DIR}/session.env)"
 echo "  Driving scenarios: ./scripts/run_scenario.sh NAME --domain ${DOMAIN}"

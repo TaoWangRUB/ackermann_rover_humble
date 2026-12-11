@@ -22,8 +22,12 @@ STACK_SUMMARY = (
     ('| velocity_smoother max_velocity', 'velocity_smoother/max_velocity'),
     ('max_accel', 'velocity_smoother/max_accel'),
     ('max_decel', 'velocity_smoother/max_decel'),
-    ('| RoverManual max_speed', 'rover_manual_mode/max_speed'),
 )
+# The drive mode's own part of the summary (runner.DRIVE_MODES; the session's DRIVE_MODE).
+DRIVE_SUMMARY = {
+    'manual': ('| RoverManual max_speed', 'rover_manual_mode/max_speed'),
+    'speed_rate': ('| Rover Speed Rate max_yaw_rate', 'rover_speed_rate_mode/max_yaw_rate'),
+}
 
 
 def _short(v) -> str:
@@ -36,9 +40,14 @@ def _short(v) -> str:
     return str(v)
 
 
-def stack_text(params: Dict[str, Any]) -> str:
-    """One line with the stack's speed and acceleration limits ('node/name' -> value)."""
-    return ', '.join(f'{label} {_short(params.get(key))}' for label, key in STACK_SUMMARY).replace(', |', ' |')
+def stack_text(params: Dict[str, Any], drive_mode: Optional[str] = 'manual') -> str:
+    """One line with the stack's speed and acceleration limits ('node/name' -> value) and the drive
+    mode's own (manual, the default, as before drive modes were recorded)."""
+    summary = STACK_SUMMARY + ((DRIVE_SUMMARY[drive_mode],) if drive_mode in DRIVE_SUMMARY else ())
+    text = ', '.join(f'{label} {_short(params.get(key))}' for label, key in summary).replace(', |', ' |')
+    if drive_mode and drive_mode not in DRIVE_SUMMARY:
+        text += f' | drive mode {drive_mode}'
+    return text
 
 
 def flat_params(nested: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -124,8 +133,11 @@ def table(result: Dict[str, Any]) -> str:
         out.append('  '.join(c.ljust(w) for c, w in zip(cells, widths)).rstrip())
         if note:
             out.append(' ' * (sum(widths[:4]) + 8) + f'({note})')
+    if result.get('drive_mode'):
+        out.append(f'drive mode: {result.get("drive_mode_name") or result["drive_mode"]} ({result["drive_mode"]})')
     if result.get('stack_parameters'):
-        out.append(f'stack: {stack_text(flat_params(result["stack_parameters"]))}')
+        # A result written before drive modes were recorded ran RoverManual.
+        out.append(f'stack: {stack_text(flat_params(result["stack_parameters"]), result.get("drive_mode") or "manual")}')
     for m in result.get('moves', []):
         if m.get('halts'):
             first = m['halts'][0]

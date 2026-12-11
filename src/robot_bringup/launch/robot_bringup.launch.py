@@ -228,6 +228,17 @@ ARGUMENTS = [
         description='PX4 bridge mode: trajectory, speed_steering, speed_attitude, or manual.'
     ),
     DeclareLaunchArgument(
+        'drive_mode',
+        default_value='manual',
+        choices=['manual', 'speed_rate'],
+        description=(
+            'The PX4 drive mode px4_bringup runs (its mode_type), for Nav2 (ackermann_nav2_bringup '
+            'drive_mode) and the monitor: manual (default, RoverManual, the rover) = angular.z '
+            'is a steering command; speed_rate (PX4 Rover Speed Rate, the simulator session) = '
+            'a yaw rate. px4_bringup itself is started separately.'
+        ),
+    ),
+    DeclareLaunchArgument(
         'reversible_drive',
         default_value='false',
         choices=['true', 'false'],
@@ -1004,6 +1015,7 @@ def generate_launch_description() -> LaunchDescription:
             'lane_controller': LaunchConfiguration('lane_controller'),
             'speed_params': LaunchConfiguration('nav2_speed_params'),
             'lane_borrow': LaunchConfiguration('lane_borrow'),
+            'drive_mode': LaunchConfiguration('drive_mode'),
         }.items()
     )
 
@@ -1066,7 +1078,8 @@ def generate_launch_description() -> LaunchDescription:
             )
         ),
         launch_arguments={'use_sim_time': use_sim_time,
-                          'reversible_drive': reversible_drive}.items(),
+                          'reversible_drive': reversible_drive,
+                          'drive_mode': LaunchConfiguration('drive_mode')}.items(),
         condition=IfCondition(LaunchConfiguration('rover_monitor')),
     )
 
