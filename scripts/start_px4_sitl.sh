@@ -135,6 +135,43 @@ fi
 # RO_SPEED_TH 0.1 set the steering to zero below 0.1 m/s, where Nav2 drives
 # its tightest arcs; 0.03 keeps them (0.46 m radius for 0.45 asked at
 # 0.15 m/s). Set explicitly both ways, because SITL keeps parameters.
+# --- Speed and yaw-rate loops for --fast-wheels (Rover Speed Rate mode) ---
+# Tuned in the sim on 2026-12-11 (log/scenario_checks/px4tune2/) on the
+# --fast-wheels drive: a motor line per wheel, 3.85 m/s at full throttle,
+# time constant 0.485 s, dead time ~0.05 s; steering servo 5 rad/s.
+# RO_SPEED_P 0.5, RO_SPEED_I 0.05: steps 0->1->2->1 reach 90 % in 0.37 s
+# with 0-1 % overshoot and steady errors within 2 %; Nav2's 3 m/s^2 ramps
+# are followed 0.15-0.18 s late (0.25-0.34 s with 0.1); P 1.0 made the
+# wheels slip on steps (up to 3.8 m/s rim against body), P 0.25 lagged
+# 0.21-0.25 s. RO_ACCEL_LIM/RO_DECEL_LIM stay off (above): with
+# RO_DECEL_LIM 3 the up-steps overshot 28-34 % and the throttle chattered.
+# A step to 0 (collision monitor) is motor braking only in PX4 (throttle 0
+# below the PID): v x 0.485 s past the command, 0.97 m from 2 m/s.
+# RO_YAW_RATE_P 0.05, RO_YAW_RATE_I 1.0: a 0.3 rad/s kick at 2 m/s started
+# a sustained 13-23 Hz cycle with P 0.25 (before), 0.18 (2 m/s) and 0.12
+# (2.5 m/s = RO_SPEED_LIM); 0.05 keeps a factor 2 there (P 0.10 / I 2.0
+# kicked at 2.5 m/s: no cycle). Yaw-rate steps of 0.3-0.9 rad/s at 1 and
+# 2 m/s reach 90 % in 0.03-0.15 s, 100-105 % in steady state; the first
+# step from 0 overshoots 19-25 % (6 % with I 0.3, which leaves more of the
+# turn error while the speed ramps: PX4 steers with throttle x
+# RO_MAX_THR_SPEED as the speed, v + 0.485 x acceleration on this drive).
+# RO_YAW_RATE_TH 0.5 deg/s: the gyro's noise on the straights is below
+# 0.002 rad/s peak to peak; with 3 deg/s PX4 read 0 for the lane
+# controller's small corrections. RO_YAW_RATE_CORR 1: turns reach 100-105 %.
+if [[ "${FAST_WHEELS}" == "1" ]]; then
+    SPEED_P=0.5
+    SPEED_I=0.05
+    YAW_RATE_P=0.05
+    YAW_RATE_I=1.0
+    YAW_RATE_TH=0.5
+else
+    # The airframe's yaw-rate values and the 2026-12-05 speed loop.
+    SPEED_P=0.1
+    SPEED_I=0.01
+    YAW_RATE_P=0.25
+    YAW_RATE_I=0.01
+    YAW_RATE_TH=3.0
+fi
 if [[ "${OFFICIAL_MODEL}" == "1" ]]; then
     ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.5
       export PX4_PARAM_RO_MAX_THR_SPEED=3.1
@@ -144,9 +181,13 @@ if [[ "${OFFICIAL_MODEL}" == "1" ]]; then
 else
     ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.174
       export PX4_PARAM_RO_MAX_THR_SPEED=${WHEEL_FULL_SPEED}
-      export PX4_PARAM_RO_SPEED_P=0.1
-      export PX4_PARAM_RO_SPEED_I=0.01
-      export PX4_PARAM_RO_SPEED_TH=0.03"
+      export PX4_PARAM_RO_SPEED_P=${SPEED_P}
+      export PX4_PARAM_RO_SPEED_I=${SPEED_I}
+      export PX4_PARAM_RO_SPEED_TH=0.03
+      export PX4_PARAM_RO_YAW_RATE_P=${YAW_RATE_P}
+      export PX4_PARAM_RO_YAW_RATE_I=${YAW_RATE_I}
+      export PX4_PARAM_RO_YAW_RATE_TH=${YAW_RATE_TH}
+      export PX4_PARAM_RO_YAW_RATE_CORR=1.0"
 fi
 SITL_PARAM_EXPORTS="export PX4_PARAM_SIM_GZ_WH_MIN1=${WHEEL_MIN1}
       export PX4_PARAM_SIM_GZ_WH_MAX1=${WHEEL_MAX1}
