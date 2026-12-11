@@ -25,6 +25,7 @@ find_package(nav2_core REQUIRED)
 find_package(nav2_util REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp_components REQUIRED)
+find_package(sensor_msgs REQUIRED)
 
 # Lane goal rules without ROS: the course position decision and the path ending at the goal
 # (unit tested on their own).
@@ -71,8 +72,24 @@ rclcpp_components_register_node(ackermann_monitor_steering_adapter
   PLUGIN "ackermann_nav2_bringup::MonitorSteeringAdapter"
   EXECUTABLE monitor_steering_adapter)
 
+# The blind-zone hold (blind_zone_hold.hpp): bearings of an object seen close and then blind are
+# held at their last range as an extra obstacle source. The rule without ROS (unit tests, replay),
+# and the node as a component (composed Nav2) and an executable.
+add_library(${PROJECT_NAME}_blind_zone_hold_rule STATIC src/blind_zone_hold.cpp)
+set_target_properties(${PROJECT_NAME}_blind_zone_hold_rule PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(${PROJECT_NAME}_blind_zone_hold_rule PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+add_library(ackermann_blind_zone_hold SHARED src/blind_zone_hold_node.cpp)
+target_link_libraries(ackermann_blind_zone_hold ${PROJECT_NAME}_blind_zone_hold_rule)
+ament_target_dependencies(ackermann_blind_zone_hold rclcpp rclcpp_components sensor_msgs)
+rclcpp_components_register_node(ackermann_blind_zone_hold
+  PLUGIN "ackermann_nav2_bringup::BlindZoneHoldNode"
+  EXECUTABLE blind_zone_hold)
+
 install(TARGETS ${PROJECT_NAME}_lane_goal ackermann_lane_goal_bt_nodes
   ackermann_navigate_to_pose_navigator ackermann_monitor_steering_adapter
+  ${PROJECT_NAME}_blind_zone_hold_rule ackermann_blind_zone_hold
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin)
@@ -137,6 +154,22 @@ if(BUILD_TESTING)
     target_compile_definitions(test_monitor_steering PRIVATE HAVE_ROVER_MANUAL_MAPPING=1)
   endif()
 
+  # The blind-zone hold: the rule with synthetic scans (no ROS graph), the node on a ROS domain of
+  # its own (73, this machine only), and the replay tool for recorded scans (not installed).
+  ament_add_gtest(test_blind_zone_hold test/test_blind_zone_hold.cpp)
+  if(TARGET test_blind_zone_hold)
+    target_link_libraries(test_blind_zone_hold ${PROJECT_NAME}_blind_zone_hold_rule)
+  endif()
+  ament_add_gtest(test_blind_zone_hold_node test/test_blind_zone_hold_node.cpp
+    TIMEOUT 60
+    ENV ROS_DOMAIN_ID=73 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_STATIC_PEERS=)
+  if(TARGET test_blind_zone_hold_node)
+    target_link_libraries(test_blind_zone_hold_node ackermann_blind_zone_hold)
+    ament_target_dependencies(test_blind_zone_hold_node rclcpp sensor_msgs)
+  endif()
+  add_executable(blind_zone_replay test/blind_zone_replay.cpp)
+  target_link_libraries(blind_zone_replay ${PROJECT_NAME}_blind_zone_hold_rule)
+
   # The launch file's lane-session settings and the tree copies for lane_controller:=frenet.
   ament_add_pytest_test(test_nav2_bringup_launch test/test_nav2_bringup_launch.py)
 
@@ -144,6 +177,12 @@ if(BUILD_TESTING)
   # it. launch_setup looks up this package's share directory, so the install space goes on the
   # path even when it is not sourced.
   ament_add_pytest_test(test_speed_params_launch test/test_speed_params_launch.py
+    APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
+    TIMEOUT 120
+  )
+
+  # The blind-zone hold in every launch variant, and its sources in both parameter files.
+  ament_add_pytest_test(test_blind_zone_hold_launch test/test_blind_zone_hold_launch.py
     APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX}
     TIMEOUT 120
   )

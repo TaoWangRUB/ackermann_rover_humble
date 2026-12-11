@@ -253,6 +253,9 @@ def lane_bt_navigator_params(params_file):
 MONITOR_IN_TOPIC = 'cmd_vel_monitor_in'
 MONITOR_OUT_TOPIC = 'cmd_vel_monitor_out'
 FOLLOW_LANE_PARAMS = 'nav2_params_follow_lane.yaml'
+# The blind-zone hold (openspec change fix-blind-zone-hold): started in every profile; its
+# parameters, the costmaps' and the monitor's source for its output are in the parameter file.
+BLIND_ZONE_HOLD = 'blind_zone_hold'
 
 
 def _find_node_params(data, node):
@@ -811,6 +814,19 @@ def launch_setup(context, *args, **kwargs):
                 remappings=remappings,
             ),
         ] if monitor_speed_only else []) + [
+            # The blind-zone hold (every profile; the parameter file's blind_zone_hold section,
+            # enabled = the switch): an extra obstacle source for both costmaps and the monitor.
+            Node(
+                package='ackermann_nav2_bringup',
+                executable='blind_zone_hold',
+                name=BLIND_ZONE_HOLD,
+                output='screen',
+                respawn=use_respawn,
+                respawn_delay=2.0,
+                parameters=[configured_params],
+                arguments=['--ros-args', '--log-level', log_level],
+                remappings=remappings,
+            ),
             Node(
                 package='nav2_lifecycle_manager',
                 executable='lifecycle_manager',
@@ -885,6 +901,13 @@ def launch_setup(context, *args, **kwargs):
                     ),
                 ] if monitor_speed_only else []) + [
                     ComposableNode(
+                        package='ackermann_nav2_bringup',
+                        plugin='ackermann_nav2_bringup::BlindZoneHoldNode',
+                        name=BLIND_ZONE_HOLD,
+                        parameters=[configured_params],
+                        remappings=remappings,
+                    ),
+                    ComposableNode(
                         package='nav2_lifecycle_manager',
                         plugin='nav2_lifecycle_manager::LifecycleManager',
                         name='lifecycle_manager_navigation',
@@ -920,6 +943,7 @@ def launch_setup(context, *args, **kwargs):
         + (f'; speed profile {speed_params_file}' if speed_params_file else '')
         + ('; collision monitor limits the speed only (monitor_steering_adapter)'
            if monitor_speed_only else '; collision monitor scales speed and steering')
+        + '; blind-zone hold on /scan_blind_zone_hold (blind_zone_hold, switch: its enabled)'
     ))
 
     return [stdout_linebuf_envvar, log_drive] + follow_lane_info + [ackermann_group]

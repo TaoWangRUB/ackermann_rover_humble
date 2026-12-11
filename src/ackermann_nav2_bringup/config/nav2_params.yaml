@@ -209,7 +209,7 @@ local_costmap:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
         max_obstacle_height: 2.0
-        observation_sources: scan
+        observation_sources: scan blind_zone_hold
         scan:
           topic: /scan
           max_obstacle_height: 2.0
@@ -218,6 +218,18 @@ local_costmap:
           data_type: "LaserScan"
           raytrace_max_range: 3.0
           raytrace_min_range: 0.0
+          obstacle_max_range: 2.5
+          obstacle_min_range: 0.0
+        # Bearings of an object seen close and then blind, at their last range (blind_zone_hold
+        # node, below). Marking only: a held ray is no evidence of free space. The layer clears
+        # with /scan before it marks, so a held mark survives every update while it is held; it
+        # stays after the release until a valid /scan ray crosses it (openspec fix-blind-zone-hold).
+        blind_zone_hold:
+          topic: /scan_blind_zone_hold
+          max_obstacle_height: 2.0
+          clearing: False
+          marking: True
+          data_type: "LaserScan"
           obstacle_max_range: 2.5
           obstacle_min_range: 0.0
       static_layer:
@@ -239,7 +251,7 @@ global_costmap:
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
-        observation_sources: scan
+        observation_sources: scan blind_zone_hold
         scan:
           topic: /scan
           max_obstacle_height: 2.0
@@ -248,6 +260,18 @@ global_costmap:
           data_type: "LaserScan"
           raytrace_max_range: 3.0
           raytrace_min_range: 0.0
+          obstacle_max_range: 2.5
+          obstacle_min_range: 0.0
+        # Bearings of an object seen close and then blind, at their last range (blind_zone_hold
+        # node, below). Marking only: a held ray is no evidence of free space. The layer clears
+        # with /scan before it marks, so a held mark survives every update while it is held; it
+        # stays after the release until a valid /scan ray crosses it (openspec fix-blind-zone-hold).
+        blind_zone_hold:
+          topic: /scan_blind_zone_hold
+          max_obstacle_height: 2.0
+          clearing: False
+          marking: True
+          data_type: "LaserScan"
           obstacle_max_range: 2.5
           obstacle_min_range: 0.0
       static_layer:
@@ -434,10 +458,18 @@ collision_monitor:
       min_points: 6
       visualize: False
       enabled: True
-    observation_sources: ["scan"]
+    observation_sources: ["scan", "blind_zone_hold"]
     scan:
       type: "scan"
       topic: "scan"
+      min_height: 0.15
+      max_height: 2.0
+      enabled: True
+    # The held bearings of the blind_zone_hold node (published with every scan). If it stops
+    # publishing for source_timeout (5 s), the monitor stops the rover ("invalid source").
+    blind_zone_hold:
+      type: "scan"
+      topic: "scan_blind_zone_hold"
       min_height: 0.15
       max_height: 2.0
       enabled: True
@@ -455,6 +487,35 @@ monitor_steering_adapter:
     # Wall time: the monitor's output gets the newest steering command if it is at most this
     # old, otherwise straight wheels (the smoother runs at 20 Hz).
     steering_timeout_s: 0.5
+
+# The blind-zone hold (openspec change fix-blind-zone-hold; include/ackermann_nav2_bringup/
+# blind_zone_hold.hpp). Started by nav2_bringup.launch.py in every profile, rover and simulator.
+# The depth camera sees nothing nearer than its least distance (simulated D435i: 0.30 m along its
+# axis, -inf rays; real D435i at 640x480: about 0.13-0.15 m, NaN rays); Nav2 drops those rays, so an
+# object that moves on inside that zone is lost. The node keeps the bearings of an object that was
+# seen close and then went blind at the range it was last seen at, until the camera sees them again.
+blind_zone_hold:
+  ros__parameters:
+    # The switch: false = nothing is held (the node still publishes, all NaN, so the monitor's
+    # source stays valid). Can be set at run time.
+    enabled: true
+    input_topic: /scan
+    output_topic: /scan_blind_zone_hold
+    # A run starts only on a ray last seen nearer than this along the camera's axis: the
+    # simulated camera's least distance 0.30 m plus 0.10 m (the walker's last valid rays read
+    # 0.30-0.35 m, 2026-12-11). The same value on the rover (least distance ~0.15 m): one rule.
+    near_distance_m: 0.40
+    # Last valid to first blind reading, at most (scans at 15-30 Hz; 0.2 s covers a missed scan
+    # or two). Also how much earlier than a run's start a joining ray may have turned blind.
+    start_window_s: 0.20
+    # A blind ray joins a run within this bearing of a held ray: 4 rays of the simulated scan
+    # (0.125 deg), so the single NaN bins of depthimage_to_laserscan do not split a run.
+    join_gap_deg: 0.5
+    # Released after this even if still blind, with a WARN. Longer than Nav2's way to its first
+    # BackUp in the reversible lane tree (progress checker 10 s, Wait 5 s, progress checker
+    # again 10 s, BackUp 0.30 m at 0.15 m/s 2 s: measured 23.4 s from the stop to the BackUp,
+    # pass_box_on_straight 2026-12-11; holds ended by that BackUp in the replay: 24.5-24.9 s).
+    hold_timeout_s: 30.0
 
 docking_server:
   ros__parameters:

@@ -80,7 +80,10 @@ def test_local_costmap_takes_the_scan_with_a_flat_layer(name):
     with_scan = {p: layer for p, layer in layers.items() if layer.get('observation_sources')}
     assert [layer['plugin'] for layer in with_scan.values()] == ['nav2_costmap_2d::ObstacleLayer']
     for layer in with_scan.values():
-        source = layer[layer['observation_sources']]
+        # /scan's source; the layer also takes the blind-zone hold's marking-only scan
+        # (test_blind_zone_hold_launch.py).
+        source = layer['scan']
+        assert 'scan' in layer['observation_sources'].split()
         assert source['topic'] == '/scan' and source['data_type'] == 'LaserScan'
         assert source['marking'] is True and source['clearing'] is True
         # A ray clears at least as far as it marks.
