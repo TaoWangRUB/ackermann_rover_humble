@@ -70,14 +70,14 @@ controller_server:
       # grown by footprint_padding, front 0.287 m; 0.22 m with the circle before 2026-12-11) the
       # check reaches 2.49 m ahead of base_link; the depth scan reaches 2.5 m from the camera,
       # 0.198 m ahead of base_link (TF), so 2.70 m: it fits.
-      # Close up the camera sees nothing nearer than 0.30 m (the simulated D435i's near clip;
-      # every beam to an obstacle that close reads -inf, so the costmap neither marks nor clears
-      # it): an obstacle ahead leaves its sight when base_link is 0.498 m from it, the footprint's
-      # front 0.211 m and the chassis front 0.261 m. The stop 0.15 m before the footprint's
-      # contact (base_link 0.437 m from the obstacle's lethal cells, which lie up to one cell
-      # nearer than its face) drives its last few centimetres on the local costmap's memory of the
-      # obstacle, at 0.30 m/s. (With the 0.22 m circle before 2026-12-11: the footprint 0.278 m,
-      # the last 0.10-0.18 m on memory.)
+      # Close up the camera sees nothing nearer than 0.15 m (the simulated D435i's least depth
+      # since 2026-12-11, 0.30 m before; every beam to an obstacle that close reads -inf, so the
+      # costmap neither marks nor clears it): an obstacle ahead leaves its sight when base_link is
+      # 0.348 m from it, the footprint's front 0.061 m and the chassis front 0.111 m. At the stop
+      # 0.15 m before the footprint's contact (base_link 0.437 m from the obstacle's lethal cells,
+      # which lie up to one cell nearer than its face) the camera is 0.24 m from them and still
+      # sees the obstacle. (With the 0.30 m least depth the last few centimetres were driven on
+      # the local costmap's memory; with the 0.22 m circle before that, the last 0.10-0.18 m.)
       collision_check_length_m: 2.2
 
 velocity_smoother:
