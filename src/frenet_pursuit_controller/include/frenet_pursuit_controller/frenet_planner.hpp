@@ -22,8 +22,9 @@
 // lowest cost. The candidates are walked in the order of the last three and the
 // first valid one without a pose in the band is taken; only if there is none,
 // the band poses of every valid one are counted. The way back into the own lane
-// during a borrow (start outside the own lane, borrow allowed, end inside it) is
-// valid only with no pose in the band: one inside it is refused, not counted.
+// during a borrow (start outside the own lane, borrow allowed, end inside it) and
+// a move out of it (start inside, end outside) are valid only with no pose in the
+// band: one inside it is refused, not counted.
 // If no candidate is valid, the plan is made as without a corridor, on
 // lateral_end_offsets_m only, without the band (so a blocked road ends in the
 // obstacle stop within the own lane); that stop's speed profile is capped at
@@ -155,6 +156,9 @@ struct PlanStats
   /// With a lane corridor, during a borrow: ways back into the own lane that were free of
   /// contact but had a pose in the band, refused.
   int way_back_band_refusals{0};
+  /// With a lane corridor: moves out of the own lane (start inside it, end outside) that were
+  /// free of contact but had a pose in the band, refused.
+  int move_out_band_refusals{0};
 };
 
 class FrenetPlanner
@@ -191,10 +195,16 @@ public:
     const ReferenceLine & ref, const Trajectory & traj, double s_from, double s_to,
     const LaneCorridor & corridor) const;
 
-  /// First s in [s_from, s_to] where the trajectory collides, or +infinity.
+  /// First s in [s_from, s_to] where the trajectory collides, or +infinity. The poses are
+  /// check_step_m apart from s_from on, and s_to; with grid_s0 given, from the first station
+  /// grid_s0 + k check_step_m at or after s_from on instead: the held trajectory is checked on the
+  /// poses its plan was checked on (from its start s0), so a pose between two of them, where the
+  /// footprint can cut up to the sampling's sagitta into a cell the plan's poses cleared, does not
+  /// count as a new collision.
   double firstCollision(
     const ReferenceLine & ref, const Trajectory & traj, double s_from, double s_to,
-    const CollisionFn & collides, int * checks = nullptr) const;
+    const CollisionFn & collides, int * checks = nullptr,
+    double grid_s0 = std::numeric_limits<double>::quiet_NaN()) const;
 
   /// True if the trajectory is free of collisions on [s_from, s_to]: the same poses as
   /// firstCollision, checked from coarse to fine (start, end, then halving the stride), so an
@@ -205,11 +215,12 @@ public:
 
   /// First s in [s_from, s_to] where the trajectory collides or, with a corridor, where the
   /// body reaches further out of it than max_excess (allow_borrow true), or +infinity; on_road
-  /// tells which (true: the corridor). The same poses as firstCollision.
+  /// tells which (true: the corridor). The same poses as firstCollision (grid_s0 as there).
   double firstBlocked(
     const ReferenceLine & ref, const Trajectory & traj, double s_from, double s_to,
     const CollisionFn & collides, const LaneCorridor * corridor, double max_excess,
-    bool * on_road, int * checks = nullptr) const;
+    bool * on_road, int * checks = nullptr,
+    double grid_s0 = std::numeric_limits<double>::quiet_NaN()) const;
 
   /// How many of the poses of firstCollision on [s_from, s_to] collide.
   int collidingPoses(
@@ -230,6 +241,10 @@ public:
     const LaneCorridor & corridor, double v_max) const;
 
 private:
+  /// The first checked station at or after s_from: s_from itself, or with grid_s0 the first
+  /// station of the grid grid_s0 + k check_step_m.
+  double firstCheckStation(double s_from, double grid_s0) const;
+
   /// The plan on lateral_end_offsets_m (without a corridor). road: the corridor whose edge
   /// counts like an obstacle (see firstBlocked; null: none).
   Trajectory planOwnOffsets(

@@ -60,10 +60,12 @@
 // there for as long as the lane stays blocked and the stretch unseen.
 //
 // A pass that is blocked before the body left the own lane is given up (D16): during a borrow,
-// when a re-plan finds no valid candidate and the body is still inside the own lane, the borrow
-// ends and the plan is the own lane's (its obstacle stop, at no more than borrow.max_speed_mps); a
-// new pass needs a new confirmation. This also ends a wait at the commit point when the oncoming
-// lane turns out blocked. With the body already outside, the held trajectory rule above applies.
+// when a re-plan finds no valid candidate, the held trajectory is checked first as above (on the
+// poses its plan was checked on); while it is free it stays the plan, also with the body still in
+// the own lane. Only when it is blocked and the body is still inside the own lane does the borrow
+// end, with the own lane's plan (its obstacle stop, at no more than borrow.max_speed_mps); a new
+// pass needs a new confirmation. This also ends a wait at the commit point when the oncoming lane
+// turns out blocked. With the body already outside, the held trajectory rule above applies.
 //
 // With lane borrowing the planner also keeps a clearance where it can: the
 // caller's band check (the footprint grown by borrow.pass_clearance_m) ranks
@@ -196,6 +198,12 @@ struct StepResult
   bool view_cleared{false};
   /// This cycle a borrow was given up: blocked before the body left the own lane (D16).
   bool pass_given_up{false};
+  /// During a borrow, on a re-plan without a valid candidate whose held pass trajectory is
+  /// blocked (the pass given up, or the rover stopping on it): where its first pose that is not
+  /// free lies (NaN otherwise), and whether that pose leaves the corridor (true) or is in contact
+  /// (false).
+  double pass_blocked_s{std::numeric_limits<double>::quiet_NaN()};
+  bool pass_blocked_on_road{false};
 };
 
 class FrenetPursuit

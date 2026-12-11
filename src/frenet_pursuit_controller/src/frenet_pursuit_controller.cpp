@@ -613,17 +613,18 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
   const rclcpp::Time now = clock_->now();
   publishTrajectory(r, now);
   if (r.replan != ReplanReason::kNone) {
-    char corridor[320] = "";
+    char corridor[384] = "";
     if (!std::isnan(r.corridor_min)) {
       char band[64] = "";
       if (r.plan_stats.band_counted) {
         std::snprintf(band, sizeof(band), ", none keeps the clearance: %d poses inside it",
           r.plan_stats.band_poses);
       }
-      char way_back[64] = "";
-      if (r.plan_stats.way_back_band_refusals > 0) {
-        std::snprintf(way_back, sizeof(way_back), ", %d ways back refused inside the clearance",
-          r.plan_stats.way_back_band_refusals);
+      char way_back[128] = "";
+      if (r.plan_stats.way_back_band_refusals > 0 || r.plan_stats.move_out_band_refusals > 0) {
+        std::snprintf(way_back, sizeof(way_back), ", %d ways back and %d moves out refused inside "
+          "the clearance", r.plan_stats.way_back_band_refusals,
+          r.plan_stats.move_out_band_refusals);
       }
       char view[96] = "";
       if (r.view_pending) {
@@ -666,8 +667,10 @@ geometry_msgs::msg::TwistStamped FrenetPursuitController::computeVelocityCommand
       "%.2f m along the path", plugin_name_.c_str(), r.s);
   }
   if (r.pass_given_up) {
-    RCLCPP_INFO(logger_, "%s: pass given up: the oncoming lane is blocked, stopping in the own "
-      "lane", plugin_name_.c_str());
+    RCLCPP_INFO(logger_, "%s: pass given up: the pass trajectory is blocked %s at %.2f m along "
+      "the path (%.2f m ahead), stopping in the own lane", plugin_name_.c_str(),
+      r.pass_blocked_on_road ? "by the lane corridor's edge" : "by an obstacle",
+      r.pass_blocked_s, r.pass_blocked_s - r.s);
   }
   if (r.back_in_lane) {
     RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000, "%s: back in the own lane at %.2f m along the "

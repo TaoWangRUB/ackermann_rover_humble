@@ -143,17 +143,27 @@ CartesianState Trajectory::cartesian(const ReferenceLine & ref, double s) const
   return c;
 }
 
+double FrenetPlanner::firstCheckStation(double s_from, double grid_s0) const
+{
+  if (std::isnan(grid_s0)) {
+    return s_from;
+  }
+  const double step = std::max(0.01, params_.check_step_m);
+  return grid_s0 + std::ceil((s_from - grid_s0) / step - 1e-9) * step;
+}
+
 double FrenetPlanner::firstCollision(
   const ReferenceLine & ref, const Trajectory & traj, double s_from, double s_to,
-  const CollisionFn & collides, int * checks) const
+  const CollisionFn & collides, int * checks, double grid_s0) const
 {
   if (!collides || s_to < s_from) {
     return std::numeric_limits<double>::infinity();
   }
   const double step = std::max(0.01, params_.check_step_m);
-  const int n = static_cast<int>(std::ceil((s_to - s_from) / step));
+  const double first = firstCheckStation(s_from, grid_s0);
+  const int n = std::max(0, static_cast<int>(std::ceil((s_to - first) / step)));
   for (int i = 0; i <= n; ++i) {
-    const double s = std::min(s_to, s_from + i * step);
+    const double s = std::min(s_to, first + i * step);
     const CartesianState c = traj.cartesian(ref, s);
     if (checks) {
       ++(*checks);
@@ -168,21 +178,22 @@ double FrenetPlanner::firstCollision(
 double FrenetPlanner::firstBlocked(
   const ReferenceLine & ref, const Trajectory & traj, double s_from, double s_to,
   const CollisionFn & collides, const LaneCorridor * corridor, double max_excess,
-  bool * on_road, int * checks) const
+  bool * on_road, int * checks, double grid_s0) const
 {
   if (on_road) {
     *on_road = false;
   }
   if (corridor == nullptr || !corridor->active()) {
-    return firstCollision(ref, traj, s_from, s_to, collides, checks);
+    return firstCollision(ref, traj, s_from, s_to, collides, checks, grid_s0);
   }
   if (s_to < s_from) {
     return std::numeric_limits<double>::infinity();
   }
   const double step = std::max(0.01, params_.check_step_m);
-  const int n = static_cast<int>(std::ceil((s_to - s_from) / step));
+  const double first = firstCheckStation(s_from, grid_s0);
+  const int n = std::max(0, static_cast<int>(std::ceil((s_to - first) / step)));
   for (int i = 0; i <= n; ++i) {
-    const double s = std::min(s_to, s_from + i * step);
+    const double s = std::min(s_to, first + i * step);
     if (collides) {
       const CartesianState c = traj.cartesian(ref, s);
       if (checks) {
@@ -400,6 +411,7 @@ bool FrenetPlanner::planInCorridor(
   int band_checks = 0;
   int move_out_rejections = 0;
   int way_back_refusals = 0;
+  int move_out_band_refusals = 0;
   bool found = false;
   std::vector<std::size_t> in_band_only;
   // Free of contact, the move-out margin, inside the corridor; then free of the band (found) or
@@ -439,6 +451,13 @@ bool FrenetPlanner::planInCorridor(
         // plan (or the rover stops on it) until a way back with the clearance fits.
         if (allow_borrow && !start_in_own_lane && !c.ends_outside) {
           ++way_back_refusals;
+          return false;
+        }
+        // So must a move out of the own lane: a pass is not started without room for the
+        // clearance (a box seen late is stopped for in the lane), and while the body is still in
+        // the lane a re-plan does not swap the held move out for one inside the clearance.
+        if (start_in_own_lane && c.ends_outside) {
+          ++move_out_band_refusals;
           return false;
         }
         in_band_only.push_back(i);
@@ -507,6 +526,7 @@ bool FrenetPlanner::planInCorridor(
     stats->band_poses = band_poses;
     stats->move_out_rejections = move_out_rejections;
     stats->way_back_band_refusals = way_back_refusals;
+    stats->move_out_band_refusals = move_out_band_refusals;
   }
   return found;
 }

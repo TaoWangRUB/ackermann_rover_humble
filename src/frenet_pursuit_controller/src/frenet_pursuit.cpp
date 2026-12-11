@@ -259,34 +259,41 @@ StepResult FrenetPursuit::step(
     // A borrow in progress goes on as long as it is needed; a new one needs the confirmation.
     Trajectory planned = planner_.plan(ref_, start, targetSpeed(), ref_.length(), collides,
         &stats, corridor, borrowing_, in_band);
-    // No valid candidate during a borrow.
-    bool body_in_own_lane = false;
-    if (borrowing_ && corridor != nullptr && stats.own_offsets_only &&
-      params_.borrow.give_up_blocked_move_out)
-    {
-      const double dd_measured =
-        (1.0 - rp.kappa * proj.d) * std::tan(normalizeAngle(pose.yaw - rp.theta));
-      body_in_own_lane = corridor_.contains(ref_, proj.s, proj.d, dd_measured, false);
-    }
-    if (borrowing_ && corridor != nullptr && stats.own_offsets_only && body_in_own_lane) {
-      // The body has not left the own lane yet: the pass is given up (D16). The plan is the own
-      // lane's (planned above: its obstacle stop at the borrow speed); a new pass needs a new
-      // confirmation, counted from this plan on below.
-      borrowing_ = false;
-      blocked_ = false;
-      view_pending_ = false;
-      r.pass_given_up = true;
-    } else if (borrowing_ && corridor != nullptr && stats.own_offsets_only && held_.valid) {
-      // No valid candidate during a borrow: the held trajectory stays the plan while it is free
-      // and inside the corridor, else the rover stops on it before the first pose that is not.
+    // No valid candidate during a borrow: the held trajectory stays the plan while it is free
+    // and inside the corridor (D13 (b)), whatever the re-plan found, also with the body still in
+    // the own lane. Only a held pass that is blocked ends the pass: given up while the body is
+    // still inside the own lane (D16), else the rover stops on it before the first pose that is
+    // not free.
+    if (borrowing_ && corridor != nullptr && stats.own_offsets_only && held_.valid) {
       bool on_road = false;
       int checks = 0;
       const double check_to = std::min(proj.s + params_.planner.collision_check_length_m,
           ref_.length());
+      // On the poses the plan was checked on (from its start s0): between two of them the body
+      // can reach a few millimetres further out, and the footprint a little further into a cell,
+      // than the plan saw; that is no new blocking.
       const double sb = planner_.firstBlocked(ref_, held_, proj.s, check_to, collides,
-          corridor, 0.0, &on_road, &checks);
+          corridor, 0.0, &on_road, &checks, held_.s0);
       stats.collision_checks += checks;
-      if (std::isinf(sb)) {
+      bool give_up = false;
+      if (!std::isinf(sb)) {
+        r.pass_blocked_s = sb;
+        r.pass_blocked_on_road = on_road;
+        if (params_.borrow.give_up_blocked_move_out) {
+          const double dd_measured =
+            (1.0 - rp.kappa * proj.d) * std::tan(normalizeAngle(pose.yaw - rp.theta));
+          give_up = corridor_.contains(ref_, proj.s, proj.d, dd_measured, false);
+        }
+      }
+      if (give_up) {
+        // The body has not left the own lane yet: the pass is given up (D16). The plan is the
+        // own lane's (planned above: its obstacle stop at the borrow speed); a new pass needs a
+        // new confirmation, counted from this plan on below.
+        borrowing_ = false;
+        blocked_ = false;
+        view_pending_ = false;
+        r.pass_given_up = true;
+      } else if (std::isinf(sb)) {
         planned = held_;
         r.held_kept = true;
       } else {

@@ -127,13 +127,20 @@ struct World
   /// camera becomes camera_late.
   double late_after_stood_s{-1.0};
   camera::CameraParams camera_late;
-  /// The late box appears as soon as a borrow starts (instead of at appear_at_s).
+  /// The late box appears as soon as a borrow starts (instead of at appear_at_s), or this long
+  /// (s) after it.
   bool appear_on_borrow_start{false};
+  double appear_after_borrow_start_s{0.0};
   /// A view check that says "seen" until a borrow has started and "not seen" after it.
   bool view_lost_after_borrow_start{false};
   /// Diagnostics: called at every plant sample with the controller and the camera (if any).
   std::function<void(double t, const Pose2 & truth, const FrenetPursuit & ctrl,
     const camera::CameraModel * cam)> inspect;
+  /// Diagnostics: one line per pass given up (D16): the re-plan's counts, whether the held pass
+  /// trajectory was still free and inside the corridor, re-plans from the same start with the
+  /// move-out share at 1.0 and without the costmap, and how far the plan taken leaves the own lane.
+  bool diagnose_give_up{false};
+  std::string label;
 };
 
 struct Pass
@@ -161,6 +168,7 @@ struct Pass
   int held_kept{0};                  // plans during a borrow that kept the held trajectory
   int held_stops{0};                 // plans during a borrow that stopped on the held trajectory
   int way_back_refusals{0};          // ways back refused because they had a pose in the band
+  int move_out_band_refusals{0};     // moves out refused because they had a pose in the band
   // Standing still (true speed below 0.01 m/s) during a borrow: for how long, where it first
   // stood, and the smallest clearances to the boxes while it stood.
   double stood_in_borrow_s{0.0};
@@ -204,6 +212,17 @@ struct Pass
   double cleared_heading_deg{kNaN};
   double cleared_t{kNaN};
   int zero_v_in_pass{0};
+  // After the first give-up: the largest body corner left of the own lane's centre; and at the
+  // run's end, the left-most body corner of the final pose.
+  double max_corner_after_given_up{-1e9};
+  double end_corner{kNaN};
+  // Diagnostics of the first give-up (World::diagnose_give_up): the held pass trajectory was free
+  // and inside the corridor over the checked length (1), blocked (0), not checked (-1).
+  int held_free_at_give_up{-1};
+  // The plan that started the first borrow: its poses inside the band when no valid candidate
+  // kept the band free (0: band free), and its end offset.
+  int band_poses_at_borrow_start{-1};
+  double d_end_at_borrow_start{kNaN};
 };
 
 Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1e9)
@@ -271,6 +290,7 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
       };
   }
   bool borrow_seen = false;
+  double borrow_start_t = 0.0;
   // D17 bookkeeping: the true pose and its offset and heading against the lane at the last
   // sample, whether the view is missing now, the time of the previous cycle.
   Pose2 last_true{0.0, 0.0, 0.0};
@@ -289,9 +309,111 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
   Pose2 prev_pose;
   double prev_ts = -1.0;
   bool appeared = false;
+  // For the give-up diagnostics: the controller (known from the first plant sample on) and its
+  // held trajectory before this cycle's re-plan.
+  const FrenetPursuit * ctrl_seen = nullptr;
+  Trajectory prev_held;
+  const auto diagnose = [&](double t, const StepResult & r) {
+      const FrenetPursuit & ctrl = *ctrl_seen;
+      const ReferenceLine & ref = ctrl.reference();
+      const LaneCorridor & cor = ctrl.corridor();
+      const FrenetPursuitParams & kp = ctrl.params();
+      FrenetPlanner planner(kp.planner);
+      const double check_to = std::min(r.s + kp.planner.collision_check_length_m, ref.length());
+      // (1) The held pass trajectory from base_link's station: what D13 (b) checks.
+      bool on_road = false;
+      const double sb = planner.firstBlocked(ref, prev_held, r.s, check_to, sc.collides, &cor,
+          0.0, &on_road);
+      char sb_text[24] = "";
+      if (!std::isinf(sb)) {
+        std::snprintf(sb_text, sizeof(sb_text), "%.2f", sb);
+      }
+      // The same on the poses the plan was checked on (s0 + k check_step_m).
+      bool on_road_grid = false;
+      double sg = std::numeric_limits<double>::infinity();
+      {
+        const double step = kp.planner.check_step_m;
+        for (double s = prev_held.s0 + std::ceil((r.s - prev_held.s0) / step - 1e-9) * step;
+          s <= check_to + 1e-9; s += step)
+        {
+          const CartesianState q = prev_held.cartesian(ref, s);
+          if (sc.collides(q.x, q.y, q.theta)) {
+            sg = s;
+            break;
+          }
+          if (cor.excess(ref, s, prev_held.d(s), prev_held.dd(s), true) > 0.0) {
+            sg = s;
+            on_road_grid = true;
+            break;
+          }
+        }
+      }
+      out.held_free_at_give_up = std::isinf(sg) ? 1 : 0;
+      char sg_text[64] = "free";
+      if (!std::isinf(sg)) {
+        std::snprintf(sg_text, sizeof(sg_text), "%s at %.2f", on_road_grid ? "corridor" : "contact",
+          sg);
+      }
+      // (2) Re-plans from the held trajectory's state at the rover (the start the controller
+      // takes while it tracks within its limits), allowed to borrow: as the controller has it,
+      // with the move-out share at 1.0, and without the costmap.
+      FrenetState st;
+      st.s = r.s;
+      st.d = prev_held.d(r.s);
+      st.dd = prev_held.dd(r.s);
+      st.ddd = prev_held.ddd(r.s);
+      st.v = prev_held.profile.speedAt(r.s);
+      const double vt = kp.planner.speed.v_max;
+      const auto replan = [&](double share, bool with_costmap, PlanStats * ps) {
+          LaneBorrowParams bp = cor.params();
+          bp.move_out_curvature_share = share;
+          LaneCorridor c2;
+          c2.build(ref, bp, cor.borrowOnPath());
+          return planner.plan(ref, st, vt, ref.length(), with_costmap ? sc.collides : CollisionFn(),
+              ps, &c2, true, sc.in_band);
+        };
+      PlanStats a, b, c;
+      const Trajectory ta = replan(cor.params().move_out_curvature_share, true, &a);
+      const Trajectory tb = replan(1.0, true, &b);
+      const Trajectory tc = replan(cor.params().move_out_curvature_share, false, &c);
+      // (3) The plan taken (the own lane's stop): how far its body leaves the own lane up to its
+      // stop.
+      const Trajectory & taken = ctrl.trajectory();
+      double own_excess = 0.0;
+      for (double s = r.s; s <= std::min(taken.profile.sStop(), ref.length()) + 1e-9; s += 0.05) {
+        own_excess = std::max(own_excess, cor.excess(ref, s, taken.d(s), taken.dd(s), false));
+      }
+      const double kmax = kp.planner.max_curvature;
+      std::printf("[give-up diag] %s t %.2f s %.3f: true d %+.3f heading %+.1f deg, cmd v %.2f, "
+        "start from %s (%s) | re-plan: %d/%d feasible, %d corridor, %d move-out, %d way back "
+        "refused | held: d_end %+.2f S %.2f from s0 %.2f (%.2f m ago), |k| max %.0f %% of the "
+        "limit, from s %.2f: %s%s (on the plan's poses: %s) | from the held state (d %+.3f dd %+.3f v %.2f): as is %s "
+        "(%d/%d feasible, %d move-out), share 1.0 %s (d_end %+.2f), without the costmap %s "
+        "(d_end %+.2f, %d/%d feasible, %d move-out, %d corridor) | plan taken: own lane excess "
+        "%.3f m up to its stop %.2f\n",
+        world.label.c_str(), t, r.s, last_d, last_dyaw * 180.0 / M_PI, r.v,
+        r.start_from_held ? "held" : "measured", toString(r.replan), r.plan_stats.feasible,
+        r.plan_stats.evaluated, r.plan_stats.corridor_rejections,
+        r.plan_stats.move_out_rejections, r.plan_stats.way_back_band_refusals, prev_held.d_end,
+        prev_held.S, prev_held.s0, r.s - prev_held.s0, 100.0 * prev_held.max_abs_kappa / kmax,
+        r.s, std::isinf(sb) ? "free and inside the corridor" : (on_road ? "leaves the corridor at "
+        : "contact at "), sb_text, sg_text, st.d, st.dd, st.v,
+        a.own_offsets_only ? "none valid" : "valid", a.feasible, a.evaluated,
+        a.move_out_rejections, b.own_offsets_only ? "none valid" : "valid", tb.d_end,
+        c.own_offsets_only ? "none valid" : "valid", tc.d_end, c.feasible, c.evaluated,
+        c.move_out_rejections, c.corridor_rejections, own_excess, taken.profile.sStop());
+      (void)ta;
+    };
   sc.on_result = [&out, &world, &jump_index, &rebuild, &in_pass, &borrowing_now, &borrow_seen,
-      &appeared, &present, &last_true, &last_d, &last_dyaw, &view_missing_now, &prev_cycle_t,
-      &in_confirmed_pass, &late_switched, cam](double t, const StepResult & r) {
+      &borrow_start_t, &appeared, &present, &last_true, &last_d, &last_dyaw, &view_missing_now, &prev_cycle_t,
+      &in_confirmed_pass, &late_switched, cam, &ctrl_seen, &prev_held, &diagnose](double t,
+      const StepResult & r) {
+      if (r.pass_given_up && world.diagnose_give_up && ctrl_seen != nullptr && prev_held.valid) {
+        diagnose(t, r);
+      }
+      if (r.replan != ReplanReason::kNone && ctrl_seen != nullptr) {
+        prev_held = ctrl_seen->trajectory();
+      }
       borrowing_now = r.borrowing;
       const double dt = prev_cycle_t >= 0.0 ? t - prev_cycle_t : 0.0;
       prev_cycle_t = t;
@@ -345,17 +467,34 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
       if (r.borrow_started && std::isnan(out.s_borrow_start)) {
         out.s_borrow_start = r.s;
         out.v_borrow_start = r.v;
+        out.band_poses_at_borrow_start = r.plan_stats.band_counted ? r.plan_stats.band_poses : 0;
+        out.d_end_at_borrow_start = r.d_end;
+      }
+      if (r.held_stop && out.held_stops == 0 && world.diagnose_give_up && ctrl_seen != nullptr) {
+        const Trajectory & h = ctrl_seen->trajectory();
+        std::printf("[held stop] %s t %.2f s %.3f: the held trajectory (d_end %+.2f) is blocked "
+          "(%s) at %.2f, stop at %.2f; re-plan %d/%d feasible, %d corridor, %d move-out, %d way "
+          "back refused, band counted %d\n", world.label.c_str(), t, r.s, h.d_end,
+          h.road_stop ? "corridor" : "contact", h.s_collision, h.profile.sStop(),
+          r.plan_stats.feasible, r.plan_stats.evaluated, r.plan_stats.corridor_rejections,
+          r.plan_stats.move_out_rejections, r.plan_stats.way_back_band_refusals,
+          r.plan_stats.band_counted ? 1 : 0);
       }
       if (r.pass_given_up && out.given_up++ == 0) {
         out.s_given_up = r.s;
       }
+      if (r.borrow_started && !borrow_seen) {
+        borrow_start_t = t;
+      }
       if (r.borrow_started) {
         borrow_seen = true;
-        if (world.appear_on_borrow_start && !appeared) {
-          world.grid.add(world.late_box);
-          present.push_back(world.late_box);
-          appeared = true;
-        }
+      }
+      if (world.appear_on_borrow_start && borrow_seen && !appeared &&
+        t - borrow_start_t >= world.appear_after_borrow_start_s - 1e-9)
+      {
+        world.grid.add(world.late_box);
+        present.push_back(world.late_box);
+        appeared = true;
       }
       if (!world.jumping.empty() && t >= world.jump_until) {
         if (jump_index >= 0) {
@@ -389,11 +528,13 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
       out.held_kept += r.held_kept ? 1 : 0;
       out.held_stops += r.held_stop ? 1 : 0;
       out.way_back_refusals += r.plan_stats.way_back_band_refusals;
+      out.move_out_band_refusals += r.plan_stats.move_out_band_refusals;
       out.max_cmd_v = std::max(out.max_cmd_v, r.v);
       out.borrow_starts += r.borrow_started ? 1 : 0;
       out.backs += r.back_in_lane ? 1 : 0;
     };
   sc.on_sample = [&](double ts, const Pose2 & p, const FrenetPursuit & ctrl) {
+      ctrl_seen = &ctrl;
       bool changed = false;
       for (std::size_t i = 0; i < world.timed.size(); ++i) {
         const bool on = ts >= world.timed[i].t_on && ts < world.timed[i].t_off;
@@ -423,6 +564,8 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         out.min_corner = std::min(out.min_corner, dc);
         if (out.given_up == 0) {
           out.max_corner_before_given_up = std::max(out.max_corner_before_given_up, dc);
+        } else {
+          out.max_corner_after_given_up = std::max(out.max_corner_after_given_up, dc);
         }
         if (view_missing_now) {
           out.max_corner_view_missing = std::max(out.max_corner_view_missing, dc);
@@ -476,6 +619,13 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
       }
     };
   out.r = run(sc, cfg, &out.end);
+  {
+    const std::size_t h = nearestTrue(truth, out.end.x, out.end.y, 0, 0, truth.size());
+    for (const auto & c : obstacles::body(out.end).corners()) {
+      const double dc = signedOffset(truth[nearestTrue(truth, c.x, c.y, h)], c.x, c.y);
+      out.end_corner = std::isnan(out.end_corner) ? dc : std::max(out.end_corner, dc);
+    }
+  }
   return out;
 }
 
@@ -1418,6 +1568,46 @@ TEST(LaneBorrow, WayBackDuringABorrowKeepsTheBandFree)
   EXPECT_EQ(in_lane.way_back_band_refusals, 0);
   EXPECT_TRUE(in_lane.band_counted);
   EXPECT_NEAR(t_own.d_end, 0.0, 1e-9);
+}
+
+// A move out of the own lane keeps the band free, as the way back does (R3 of the give-up fix,
+// design D16): the rover in its lane, a box on the lane centre 1.6 m ahead. With the band of the
+// costmap's circle the move out is taken (band free); with a band every move out reaches (beyond
+// 0.15 m left of the lane centre) every move out is refused and the plan is the own lane's
+// obstacle stop; without a band the move out is taken as before.
+TEST(LaneBorrow, MoveOutKeepsTheBandFree)
+{
+  const SimConfig cfg = withBorrow(measuredPlant(1, 0.1), {});
+  PlannerBench b(cfg);
+  b.grid.add(obstacles::box(2.7, 0.0, 0.0, 0.2, 0.2));
+  const auto band_above = [](double y_min) {
+      return CollisionFn([y_min](double, double y, double) {return y > y_min;});
+    };
+  FrenetState own;
+  own.s = 1.0;
+  own.v = 0.30;
+  PlanStats real_band;
+  PlanStats all_out;
+  PlanStats no_band;
+  const Trajectory t_real = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.circle,
+      &real_band, &b.corridor, true, b.band);
+  const Trajectory t_all = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.circle, &all_out,
+      &b.corridor, true, band_above(0.15));
+  const Trajectory t_none = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.circle, &no_band,
+      &b.corridor, true);
+  std::printf("[move out band] the circle's band: d_end %+.2f m (%d refused); a band beyond 0.15 m: "
+    "d_end %+.2f m, obstacle stop %d (%d refused); no band: d_end %+.2f m\n", t_real.d_end,
+    real_band.move_out_band_refusals, t_all.d_end, t_all.obstacle_stop,
+    all_out.move_out_band_refusals, t_none.d_end);
+  EXPECT_FALSE(real_band.own_offsets_only);
+  EXPECT_GE(t_real.d_end, 0.30);
+  EXPECT_FALSE(real_band.band_counted);
+  EXPECT_GT(all_out.move_out_band_refusals, 0);
+  EXPECT_TRUE(all_out.own_offsets_only);
+  EXPECT_TRUE(t_all.obstacle_stop);
+  EXPECT_NEAR(t_all.d_end, 0.0, 1e-9);
+  EXPECT_EQ(no_band.move_out_band_refusals, 0);
+  EXPECT_GE(t_none.d_end, 0.30);
 }
 
 // The road check of the plan on the own end offsets: a rover outside its lane without
@@ -2462,6 +2652,56 @@ TEST(LaneBorrowView, PassBlockedBeforeTheBodyLeftTheLaneIsGivenUp)
   }
 }
 
+// A box appears in the oncoming lane beside the box being passed, 0 to 0.6 s after the move out
+// started (run by hand; the costmap knows every box): while the body is still in the own lane the
+// pass is given up (D16), once the body is out the rover stops on its held trajectory (D13 (b)).
+// Per delay and setting: given up, stopped on the held trajectory, the largest body corner left of
+// the own lane's centre over the run and at the end, contact. (The lead's R2, which stopped on the
+// held trajectory instead whenever the own lane's stop would leave the lane, took the body further
+// out here: design Findings 17.)
+void oncomingBoxDuringTheMoveOut(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config)
+{
+  Scenario sc = straight(10.0);
+  sc.t_max = 30.0;
+  for (const double delay : {0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6}) {
+    int given = 0, held_stops = 0, touching = 0, runs = 0;
+    double corner = -1e9, end_corner = -1e9;
+    for (const double period : kPeriods) {
+      for (const unsigned seed : {1u, 2u, 3u}) {
+        World world;
+        world.boxes.push_back(obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2));
+        world.late_box = obstacles::box(5.0, 0.4, 0.0, 0.2, 0.2);
+        world.appear_on_borrow_start = true;
+        world.appear_after_borrow_start_s = delay;
+        const Pass p = drive(sc, withBorrow(config(seed, period), {}), world);
+        ++runs;
+        given += p.given_up > 0 ? 1 : 0;
+        held_stops += p.held_stops > 0 ? 1 : 0;
+        touching += touches(p) ? 1 : 0;
+        corner = std::max(corner, p.max_corner);
+        end_corner = std::max(end_corner, p.end_corner);
+        std::printf("[oncoming late] %s delay %.1f s %s: given up %d, held stops %d, corners up "
+          "to %+.3f, at the end %+.3f, body %s, end s %.2f\n", tag.c_str(), delay,
+          periodLabel(period, seed).c_str(), p.given_up, p.held_stops,
+          p.max_corner, p.end_corner, clearanceText(p.min_body_clearance).c_str(), p.end_s);
+        SCOPED_TRACE(tag + " " + periodLabel(period, seed));
+        EXPECT_FALSE(offRoad(p));
+        expectSafeCommands(p);
+      }
+    }
+    std::printf("[oncoming late] %s delay %.1f s: %d runs, given up %d, held stops %d, corners up "
+      "to %+.3f m, at the end up to %+.3f m, touching %d\n", tag.c_str(), delay, runs, given,
+      held_stops, corner, end_corner, touching);
+  }
+}
+
+TEST(LaneBorrowView, DISABLED_OncomingBoxDuringTheMoveOut)
+{
+  oncomingBoxDuringTheMoveOut("rover",
+    [](unsigned seed, double period) {return measuredPlant(seed, period);});
+}
+
 // Both lanes blocked on the east half circle (the simulator's both_lanes_blocked) with the camera
 // model, at the rover's settings, with the nominal camera and with the one that sees the oncoming
 // box late (+-36.5 degrees).
@@ -2498,6 +2738,394 @@ TEST(LaneBorrowView, ViewComesLateStandsThenPasses)
     {1u, 2u, 3u}, 3.0);
 }
 
+// ------------------------------------------------------------------------------------------------
+// A pass confirmed late and given up (the simulator's pass_box_on_straight, 2026-12-11): the pass
+// was confirmed 1.62 m before the box's near face at 0.50 m/s, given up 0.76 s later with the body
+// still in the own lane although the oncoming lane was free, and the rover stood half outside its
+// lane before the box. Sweeps run by hand: late boxes on the straight and both half circles, and
+// the simulator's geometry (junction J2's left turn, then the box on the top straight).
+
+namespace
+{
+
+struct LateCase
+{
+  std::string name;
+  Scenario sc;
+  obstacles::Rect box;
+  double s_near;
+  double s_far;
+  std::vector<std::vector<Point2>> zones;
+};
+
+std::vector<LateCase> lateCases()
+{
+  return {
+    {"straight", straight(10.0), obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2), 4.9, 5.1, {}},
+    {"forward half circle", halfCircle(), obstacles::box(2.5 + 2.2, 0.0, M_PI / 2.0, 0.2, 0.2),
+      kArcBoxS - 0.1, kArcBoxS + 0.1, hall::noBorrowZones()},
+    {"backward half circle", backwardHalfCircle(),
+      obstacles::box(2.5 + 1.8, 0.0, M_PI / 2.0, 0.2, 0.2), kBackArcBoxS - 0.1,
+      kBackArcBoxS + 0.1, hall::noBorrowZones()},
+  };
+}
+
+/// How a run ended.
+enum class Outcome {kPass, kLaneStop, kGivenUpInLane, kGivenUpOutside, kGivenUpThenPassed,
+  kStopAfterMoveOut, kOther};
+
+const char * outcomeName(Outcome o)
+{
+  switch (o) {
+    case Outcome::kPass: return "pass";
+    case Outcome::kLaneStop: return "stop in the lane (no move out)";
+    case Outcome::kGivenUpInLane: return "given up, stands in the lane";
+    case Outcome::kGivenUpOutside: return "given up, stands outside the lane";
+    case Outcome::kGivenUpThenPassed: return "given up, then passed";
+    case Outcome::kStopAfterMoveOut: return "moved out, stands (not given up)";
+    case Outcome::kOther: return "other";
+  }
+  return "?";
+}
+
+Outcome outcomeOf(const Pass & p)
+{
+  const bool clean = !touches(p) && !offRoad(p);
+  if (p.r.finished && p.given_up == 0 && p.borrow_starts >= 1 && p.borrow_starts == p.backs &&
+    clean)
+  {
+    return Outcome::kPass;
+  }
+  if (p.r.finished && p.given_up > 0 && clean) {
+    return Outcome::kGivenUpThenPassed;
+  }
+  if (!p.r.finished && p.given_up > 0) {
+    return p.end_corner > kCentreLineFace ? Outcome::kGivenUpOutside : Outcome::kGivenUpInLane;
+  }
+  if (!p.r.finished && p.borrow_starts == 0) {
+    return Outcome::kLaneStop;
+  }
+  if (!p.r.finished) {
+    return Outcome::kStopAfterMoveOut;
+  }
+  return Outcome::kOther;
+}
+
+/// Totals of a sweep for its checks.
+struct GiveUpTotals
+{
+  int runs{0};
+  int given_up{0};
+  int stand_outside{0};             // stood at the end with a body corner beyond the line's face
+  int given_up_out_after{0};        // given up, a corner beyond 0.19 m after the give-up
+  double max_corner_after_given_up{-1e9};
+  int touching{0};
+  int off_road{0};
+  int other{0};
+  int held_free{0};                 // give-ups whose held pass trajectory was still free
+  std::vector<std::string> outside_runs;
+};
+
+/// One run: a line, its counts into the totals and the per-gap tallies.
+void tallyRun(
+  const std::string & trace, const Pass & p, GiveUpTotals & tot, std::map<Outcome, int> & n)
+{
+  const Outcome o = outcomeOf(p);
+  ++n[o];
+  ++tot.runs;
+  tot.given_up += p.given_up > 0 ? 1 : 0;
+  tot.touching += touches(p) ? 1 : 0;
+  tot.off_road += offRoad(p) ? 1 : 0;
+  tot.other += o == Outcome::kOther ? 1 : 0;
+  tot.held_free += p.held_free_at_give_up == 1 ? 1 : 0;
+  if (!p.r.finished && p.end_corner > kCentreLineFace) {
+    ++tot.stand_outside;
+    tot.outside_runs.push_back(trace);
+  }
+  if (p.given_up > 0) {
+    tot.max_corner_after_given_up = std::max(tot.max_corner_after_given_up,
+        p.max_corner_after_given_up);
+    tot.given_up_out_after += p.max_corner_after_given_up > kCentreLineFace ? 1 : 0;
+  }
+  std::printf("[giveup run] %s: %s | first blocked %s, confirmed %s, borrow start %s (gap to the "
+    "near face; d_end %s, %d band poses) | given up %d at gap %s, held pass free then %d | corners up to %+.3f, after the "
+    "give-up %s, at the end %+.3f | body %s, circle %s (%d hits) | held kept %d, stopped on %d, "
+    "moves out refused for the band %d | end s %.2f\n", trace.c_str(), outcomeName(o), num(p.s_first_blocked).c_str(),
+    num(p.s_confirmed).c_str(), num(p.s_borrow_start).c_str(),
+    num(p.d_end_at_borrow_start, "%+.2f").c_str(), p.band_poses_at_borrow_start, p.given_up,
+    num(p.s_given_up).c_str(), p.held_free_at_give_up, p.max_corner,
+    num(p.given_up > 0 ? p.max_corner_after_given_up : kNaN, "%+.3f").c_str(), p.end_corner,
+    clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_circle_clearance).c_str(),
+    p.circle_hits, p.held_kept, p.held_stops, p.move_out_band_refusals, p.end_s);
+}
+
+std::string tallyText(const std::map<Outcome, int> & n)
+{
+  std::string t;
+  for (const auto & [o, k] : n) {
+    t += std::string(t.empty() ? "" : ", ") + outcomeName(o) + " " + std::to_string(k);
+  }
+  return t;
+}
+
+/// The late-box sweep of a pass given up: a 0.20 m box on the own lane's centre of each case
+/// appears when base_link's true station is gap metres before its near face, gap from gap_from to
+/// gap_to (0.05 m apart), every control period and seed. The s values of the run lines are gaps
+/// to the near face at the controller's station.
+GiveUpTotals giveUpSweep(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  double gap_from, double gap_to, const std::vector<unsigned> & seeds)
+{
+  GiveUpTotals all;
+  for (const auto & c : lateCases()) {
+    GiveUpTotals tot;
+    Scenario sc = c.sc;
+    sc.t_max = 45.0;
+    const int gaps = static_cast<int>(std::round((gap_to - gap_from) / 0.05));
+    for (int g = 0; g <= gaps; ++g) {
+      const double gap = gap_from + 0.05 * g;
+      std::map<Outcome, int> n;
+      double after_max = -1e9;
+      int held_free = 0, given = 0;
+      for (const double period : kPeriods) {
+        for (const unsigned seed : seeds) {
+          char trace[128];
+          std::snprintf(trace, sizeof(trace), "%s %s gap %.2f m, %s", tag.c_str(), c.name.c_str(),
+            gap, periodLabel(period, seed).c_str());
+          World world;
+          world.late_box = c.box;
+          world.appear_at_s = c.s_near - gap;
+          world.diagnose_give_up = true;
+          world.label = trace;
+          Pass p = drive(sc, withBorrow(config(seed, period), c.zones), world, c.s_far);
+          p.s_first_blocked = gapTo(c.s_near, p.s_first_blocked);
+          p.s_confirmed = gapTo(c.s_near, p.s_confirmed);
+          p.s_borrow_start = gapTo(c.s_near, p.s_borrow_start);
+          p.s_given_up = gapTo(c.s_near, p.s_given_up);
+          tallyRun(trace, p, tot, n);
+          if (p.given_up > 0) {
+            ++given;
+            held_free += p.held_free_at_give_up == 1 ? 1 : 0;
+            after_max = std::max(after_max, p.max_corner_after_given_up);
+          }
+          SCOPED_TRACE(trace);
+          expectSafeCommands(p);
+        }
+      }
+      std::printf("[giveup] %s %s gap %.2f m: %s | given up %d (held pass free then %d), largest "
+        "corner after a give-up %s m\n", tag.c_str(), c.name.c_str(), gap, tallyText(n).c_str(),
+        given, held_free, num(given > 0 ? after_max : kNaN, "%+.3f").c_str());
+    }
+    std::printf("[giveup total] %s %s: %d runs, given up %d (held pass free then %d), standing "
+      "outside the lane at the end %d, corner beyond 0.19 m after a give-up %d (largest %s m), "
+      "touching %d, off the road %d, other %d\n", tag.c_str(), c.name.c_str(), tot.runs,
+      tot.given_up, tot.held_free, tot.stand_outside, tot.given_up_out_after,
+      num(tot.given_up > 0 ? tot.max_corner_after_given_up : kNaN, "%+.3f").c_str(), tot.touching,
+      tot.off_road, tot.other);
+    for (const auto & r : tot.outside_runs) {
+      std::printf("      standing outside: %s\n", r.c_str());
+    }
+    all.runs += tot.runs;
+    all.given_up += tot.given_up;
+    all.stand_outside += tot.stand_outside;
+    all.given_up_out_after += tot.given_up_out_after;
+    all.max_corner_after_given_up = std::max(all.max_corner_after_given_up,
+        tot.max_corner_after_given_up);
+    all.touching += tot.touching;
+    all.off_road += tot.off_road;
+    all.other += tot.other;
+    all.held_free += tot.held_free;
+    all.outside_runs.insert(all.outside_runs.end(), tot.outside_runs.begin(),
+      tot.outside_runs.end());
+  }
+  return all;
+}
+
+/// The simulator's geometry of pass_box_on_straight: the loop's first straight, J1's left turn,
+/// the cross road, J2's left turn onto the top straight (loop/F4), a 0.20 m box on the forward
+/// lane's centre box_after metres after the turn's end (the simulator: 2.117 m, course x -2.017).
+/// Known: the costmap knows the box from the start; camera: the camera model sees it; late: the
+/// box at the simulator's place (2.117 m after the turn) appears in the costmap when base_link is
+/// `after` metres before its near face (the simulator saw it first in the turn, 2.14 m before it).
+GiveUpTotals afterTheJ2Turn(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  double after_from, double after_to, const std::vector<unsigned> & seeds, double t_max,
+  double late_from = 1.80, double late_to = 2.40)
+{
+  Scenario sc;
+  sc.name = "after J2";
+  sc.route = hall::route({"loop/F0", "J1/through_left", "cross/F0", "J2/side_left", "loop/F4"});
+  sc.t_max = t_max;
+  const double s_turn_end = 2.6 + 1.7279 + 2.2 + 1.7279;
+  GiveUpTotals tot;
+  for (const int mode : {0, 1, 2}) {
+    const bool known = mode == 0;
+    const bool late = mode == 2;
+    const char * mode_name = mode == 0 ? "known" : (mode == 1 ? "camera" : "late");
+    const double from = late ? late_from : after_from;
+    const double to = late ? late_to : after_to;
+    const int steps = static_cast<int>(std::round((to - from) / 0.05));
+    for (int i = 0; i <= steps; ++i) {
+      const double after = late ? 2.117 : from + 0.05 * i;
+      const double appear_gap = from + 0.05 * i;
+      const obstacles::Rect box = obstacles::box(0.1 - after, 2.2, 0.0, 0.2, 0.2);
+      const double s_near = s_turn_end + after - 0.1;
+      std::map<Outcome, int> n;
+      int given = 0, held_free = 0;
+      double after_max = -1e9;
+      for (const double period : kPeriods) {
+        for (const unsigned seed : seeds) {
+          char trace[128];
+          std::snprintf(trace, sizeof(trace), "%s J2 %s box %.2f m after the turn%s, %s",
+            tag.c_str(), mode_name, after, late ? (", seen at gap " +
+            std::to_string(appear_gap).substr(0, 4) + " m").c_str() : "",
+            periodLabel(period, seed).c_str());
+          World world = mode == 1 ? cameraWorld({box}, false) : World{};
+          if (known) {
+            world.boxes.push_back(box);
+          }
+          if (late) {
+            world.late_box = box;
+            world.appear_at_s = s_near - appear_gap;
+          }
+          world.diagnose_give_up = true;
+          world.label = trace;
+          Pass p = drive(sc, withBorrow(config(seed, period)), world, s_near + 0.2);
+          p.s_first_blocked = gapTo(s_near, p.s_first_blocked);
+          p.s_confirmed = gapTo(s_near, p.s_confirmed);
+          p.s_borrow_start = gapTo(s_near, p.s_borrow_start);
+          p.s_given_up = gapTo(s_near, p.s_given_up);
+          tallyRun(trace, p, tot, n);
+          if (p.given_up > 0) {
+            ++given;
+            held_free += p.held_free_at_give_up == 1 ? 1 : 0;
+            after_max = std::max(after_max, p.max_corner_after_given_up);
+          }
+          SCOPED_TRACE(trace);
+          expectSafeCommands(p);
+        }
+      }
+      std::printf("[giveup] %s J2 %s box %.2f m after the turn (seen at gap %.2f m): %s | given "
+        "up %d (held pass free then %d), largest corner after a give-up %s m\n", tag.c_str(),
+        mode_name, after, late ? appear_gap : kNaN, tallyText(n).c_str(), given, held_free,
+        num(given > 0 ? after_max : kNaN, "%+.3f").c_str());
+    }
+  }
+  std::printf("[giveup total] %s J2: %d runs, given up %d (held pass free then %d), standing "
+    "outside the lane at the end %d, corner beyond 0.19 m after a give-up %d (largest %s m), "
+    "touching %d, off the road %d, other %d\n", tag.c_str(), tot.runs, tot.given_up,
+    tot.held_free, tot.stand_outside, tot.given_up_out_after,
+    num(tot.given_up > 0 ? tot.max_corner_after_given_up : kNaN, "%+.3f").c_str(), tot.touching,
+    tot.off_road, tot.other);
+  return tot;
+}
+
+/// One late-box run on the straight (the box seen gap metres before its near face): it passes
+/// or stops in its lane, touches nothing, stays on the road, never ends with a corner beyond the
+/// line's face and has no corner beyond it after a give-up.
+void expectLateRunInLaneOrPassed(
+  const std::string & tag, const SimConfig & cfg, double gap, const std::string & label)
+{
+  const LateCase c = lateCases().front();
+  Scenario sc = c.sc;
+  sc.t_max = 45.0;
+  World world;
+  world.late_box = c.box;
+  world.appear_at_s = c.s_near - gap;
+  world.diagnose_give_up = true;
+  world.label = tag + " " + label;
+  Pass p = drive(sc, withBorrow(cfg, c.zones), world, c.s_far);
+  GiveUpTotals tot;
+  std::map<Outcome, int> n;
+  p.s_first_blocked = gapTo(c.s_near, p.s_first_blocked);
+  p.s_confirmed = gapTo(c.s_near, p.s_confirmed);
+  p.s_borrow_start = gapTo(c.s_near, p.s_borrow_start);
+  p.s_given_up = gapTo(c.s_near, p.s_given_up);
+  tallyRun(world.label, p, tot, n);
+  SCOPED_TRACE(world.label);
+  const Outcome o = outcomeOf(p);
+  EXPECT_TRUE(o == Outcome::kPass || o == Outcome::kLaneStop || o == Outcome::kGivenUpInLane ||
+    o == Outcome::kGivenUpThenPassed) << outcomeName(o);
+  EXPECT_FALSE(touches(p));
+  EXPECT_FALSE(offRoad(p));
+  EXPECT_EQ(tot.stand_outside, 0);
+  EXPECT_EQ(tot.given_up_out_after, 0);
+  expectSafeCommands(p);
+}
+
+/// The plant of a sweep changed by hand: GIVEUP_DEAD multiplies both dead times, GIVEUP_STEER_LAG
+/// and GIVEUP_SPEED_LAG set the lags (s).
+SimConfig plantFromEnv(SimConfig c)
+{
+  if (const char * v = std::getenv("GIVEUP_DEAD")) {
+    c.vehicle.steer_delay_s *= std::atof(v);
+    c.vehicle.speed_delay_s *= std::atof(v);
+  }
+  if (const char * v = std::getenv("GIVEUP_STEER_LAG")) {
+    c.vehicle.steer_lag_s = std::atof(v);
+  }
+  if (const char * v = std::getenv("GIVEUP_SPEED_LAG")) {
+    c.vehicle.speed_lag_s = std::atof(v);
+  }
+  return c;
+}
+
+/// Seeds 1 .. GIVEUP_SEEDS (default 3).
+std::vector<unsigned> giveUpSeeds()
+{
+  const int n = std::getenv("GIVEUP_SEEDS") ? std::atoi(std::getenv("GIVEUP_SEEDS")) : 3;
+  std::vector<unsigned> seeds;
+  for (int i = 1; i <= std::max(1, n); ++i) {
+    seeds.push_back(static_cast<unsigned>(i));
+  }
+  return seeds;
+}
+
+/// The acceptance of a sweep: nothing stands outside its lane, no give-up takes a corner beyond
+/// the line's face, nothing touched or off the road.
+void expectGiveUpAcceptance(const GiveUpTotals & t)
+{
+  EXPECT_EQ(t.stand_outside, 0);
+  EXPECT_EQ(t.given_up_out_after, 0);
+  EXPECT_EQ(t.touching, 0);
+  EXPECT_EQ(t.off_road, 0);
+  EXPECT_EQ(t.other, 0);
+}
+
+}  // namespace
+
+// The late-box sweep of a pass given up at the rover's settings (run by hand; GIVEUP_GAP_FROM,
+// GIVEUP_GAP_TO change the range): gaps 1.2 to 2.2 m, straight and both half circles.
+TEST(LaneBorrowGiveUp, DISABLED_LateBoxSweep)
+{
+  const double from = std::getenv("GIVEUP_GAP_FROM") ? std::atof(std::getenv("GIVEUP_GAP_FROM")) :
+    1.2;
+  const double to = std::getenv("GIVEUP_GAP_TO") ? std::atof(std::getenv("GIVEUP_GAP_TO")) : 2.2;
+  expectGiveUpAcceptance(giveUpSweep("rover",
+    [](unsigned seed, double period) {return plantFromEnv(measuredPlant(seed, period));}, from,
+    to, giveUpSeeds()));
+}
+
+// The runs of the late-box sweep that gave a pass up and stood outside the own lane before the
+// fix (rover settings, box seen 1.15 m before its near face): each now passes or stops in its lane,
+// nothing touched, never a corner beyond the line's face after a give-up.
+TEST(LaneBorrowGiveUp, LatePassPassesOrStopsInTheLane)
+{
+  const std::vector<std::pair<double, unsigned>> runs = {{0.025, 1u}, {0.025, 2u}, {0.025, 3u},
+    {0.05, 2u}, {0.05, 7u}};
+  for (const auto & [period, seed] : runs) {
+    expectLateRunInLaneOrPassed("rover", measuredPlant(seed, period), 1.15,
+      periodLabel(period, seed));
+  }
+}
+
+// The simulator's geometry at the rover's settings (run by hand).
+TEST(LaneBorrowGiveUp, DISABLED_AfterTheJ2Turn)
+{
+  expectGiveUpAcceptance(afterTheJ2Turn("rover",
+    [](unsigned seed, double period) {return plantFromEnv(measuredPlant(seed, period));}, 1.8,
+    2.4, giveUpSeeds(), 80.0));
+}
 #ifdef NAV2_CONFIG_DIR
 // The simulator's failure (lead, 2026-12-10) at the simulator's speed profile: without the rules
 // the rover moved out towards the oncoming box it had not seen (the first-sight camera); with
@@ -2666,6 +3294,43 @@ TEST_F(LaneBorrowSimSpeed, DISABLED_WhereTheStretchIsNotSeen)
   const Pass p = drive(sc, withBorrow(sim ? simSpeed(seed, period) : measuredPlant(seed, period),
       c.zones), world, c.s_far);
   printViewRun("[where] " + c.name + " " + periodLabel(period, seed), p, c.s_near);
+}
+
+
+// The late-box sweep of a pass given up at the simulator's profile (run by hand; GIVEUP_GAP_FROM,
+// GIVEUP_GAP_TO change the range): gaps 1.2 to 2.2 m, straight and both half circles.
+TEST_F(LaneBorrowSimSpeed, DISABLED_GiveUpLateBoxSweep)
+{
+  const double from = std::getenv("GIVEUP_GAP_FROM") ? std::atof(std::getenv("GIVEUP_GAP_FROM")) :
+    1.2;
+  const double to = std::getenv("GIVEUP_GAP_TO") ? std::atof(std::getenv("GIVEUP_GAP_TO")) : 2.2;
+  expectGiveUpAcceptance(giveUpSweep("sim",
+    [](unsigned seed, double period) {return plantFromEnv(simSpeed(seed, period));}, from, to,
+    giveUpSeeds()));
+}
+
+// The simulator's geometry of pass_box_on_straight at its profile (run by hand): the box 1.8 to
+// 2.4 m after J2's left turn, known from the start and seen by the camera model.
+TEST_F(LaneBorrowSimSpeed, DISABLED_GiveUpAfterTheJ2Turn)
+{
+  expectGiveUpAcceptance(afterTheJ2Turn("sim",
+    [](unsigned seed, double period) {return plantFromEnv(simSpeed(seed, period));}, 1.8, 2.4,
+    giveUpSeeds(), 35.0));
+}
+
+TEST_F(LaneBorrowSimSpeed, DISABLED_OncomingBoxDuringTheMoveOut)
+{
+  oncomingBoxDuringTheMoveOut("sim", simSpeed);
+}
+
+// The runs of the late-box sweep at the simulator's profile that gave the pass up and stood
+// outside the own lane before the fix (box seen 1.70 m before its near face; design Findings 15):
+// each now passes or stops in its lane.
+TEST_F(LaneBorrowSimSpeed, LatePassPassesOrStopsInTheLane)
+{
+  for (const unsigned seed : {1u, 3u}) {
+    expectLateRunInLaneOrPassed("sim", simSpeed(seed, 0.025), 1.70, periodLabel(0.025, seed));
+  }
 }
 
 #endif  // NAV2_CONFIG_DIR
