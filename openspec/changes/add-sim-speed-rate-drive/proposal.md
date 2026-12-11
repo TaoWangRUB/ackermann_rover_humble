@@ -63,5 +63,8 @@ and settled 0.010-0.015 rad off the commanded angle (open-loop test plant3).
 - The rover is unchanged: it boots RoverManual (`rover-px4-bringup.service.in mode_type:=manual`),
   and without `drive_mode` every launch gives exactly the parameters it gave before (design,
   "Rover unchanged"). Switching the rover is the user's decision and needs hardware.
-- Not done here: no PX4 parameter tuning, no PX4 source change. The baseline of PX4's loops and
-  two laps are measured as they are (design, Baseline) for the tuning phase.
+- **PX4's speed and yaw-rate loops tuned on that drive**, parameters only, in
+  `start_px4_sitl.sh --fast-wheels` (design D9): `RO_SPEED_P` / `I` 0.5 / 0.05, `RO_YAW_RATE_P` /
+  `I` 0.05 / 1.0, `RO_YAW_RATE_TH` 0.5 deg/s.
+- Not done here: no PX4 source change (two limits of PX4's code that parameters cannot remove are
+  measured in design D9), and the planning side is not tuned for this drive yet (tasks 5.2).

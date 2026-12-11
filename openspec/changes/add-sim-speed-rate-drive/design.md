@@ -290,6 +290,120 @@ plant gain is about 0.97 x v / L (0.95-0.99 of the kinematic one) instead of 0.6
 the rate loop's gain at a given `RO_YAW_RATE_P` is 1.2-1.6 times what the earlier sweeps saw, so
 their candidate values (`RO_YAW_RATE_CORR` 1.35 in particular) no longer apply.
 
+### D9. PX4's speed and yaw-rate loops on the D8 drive (tuned, simulator only)
+
+The user's rule: PX4's side first, then the planning side; PX4 parameters only (no PX4 source, no
+Nav2 or lane controller parameter). Tuned 2026-12-11 in PX4's speed and rate mode (Rover Speed
+Rate) on the D8 drive. Evidence `log/scenario_checks/px4tune2/` (notes `NOTES.md`, tables
+`table_speed.md`, `table_yaw.md`, `table_comb.md`, `table_confirm.md`; tools `p2_*.py`, `pt_*`).
+Commands on `/cmd_vel` (the mode node's input) at 20 Hz, speed ramps at Nav2's 3 m/s^2; truth from
+Gazebo's pose at base_link; free running, real-time factor 0.28-0.53.
+
+**Values (`scripts/start_px4_sitl.sh`, exported with `--fast-wheels`; without it the earlier
+values are set explicitly, since SITL keeps parameters):**
+
+| parameter | was | now | why (measured) |
+|---|---|---|---|
+| `RO_SPEED_P` | 0.1 | 0.5 | steps 0->1->2->1 reach 90 % in 0.36-0.40 s (0.79-0.81 s before) with 0-1 % overshoot; 3 m/s^2 ramps followed 0.15-0.18 s late (0.25-0.34 s before). Halved (0.25): ramps 0.21-0.25 s late. Doubled (1.0): ramps 0.10-0.11 s late, but on steps the throttle saturates (1.00 / -0.74) and the wheels slip (rim 1.7-3.8 m/s off the body), and 0.12 m/s on the 2 -> 0 ramp |
+| `RO_SPEED_I` | 0.01 | 0.05 | steady errors within 2 % on 1.0-1.2 s holds (feed-forward exact: settled speed = throttle x 3.85); PX4's speed figure reads 0.01-0.03 m/s high in holds |
+| `RO_ACCEL_LIM` / `RO_DECEL_LIM` / `RO_JERK_LIM` | -1 | -1 | with `RO_DECEL_LIM` 3 the step stops get shorter (1 -> 0: 0.35 m past the command instead of 0.50) but up-steps overshoot 28-34 % with throttle chatter (sd 0.03-0.05), and the 2 -> 0 ramp brakes at 4.7 m/s^2 with 0.13 m/s wheel slip |
+| `RO_YAW_RATE_P` | 0.25 | 0.05 | a 0.3 s kick of +0.3 rad/s starts a sustained 13-23 Hz cycle at P 0.25 (2 m/s, before), 0.18 (2 m/s) and 0.12 (2.5 m/s = `RO_SPEED_LIM`, the fastest PX4 drives); 0.12 at 2 m/s and 0.15 at 2.5 m/s rang 60-140 % and died out. 0.05 keeps a factor 2 at 2.5 m/s: the set doubled (P 0.10, I 2.0) kicked at 2.5 m/s rings 55 % and dies out |
+| `RO_YAW_RATE_I` | 0.01 | 1.0 | closes the feed-forward's 3-8 % under-steer (doublets reach 100-105 %) and takes the largest share of the turn error while the speed ramps (rate loop's share on the 2 -> 1 ramp +0.084 m with I 1.0, +0.117 with I 0.3, +0.104 with P 0.025). Price: the first yaw-rate STEP from 0 overshoots ~22 % (6 % with I 0.3); Nav2's smoother ramps the yaw rate at 3.2 rad/s^2 |
+| `RO_YAW_RATE_TH` | 3 deg/s | 0.5 deg/s | gyro noise standing sd 0.00013 rad/s, on the 1 and 2 m/s straights pp <= 0.002 rad/s (0.5 deg/s = 0.0087); small commands followed: heading change 94-101 % of +-0.02, +-0.05, +-0.10 rad/s at 1 m/s, 80-98 % at 2 m/s |
+| `RO_YAW_RATE_CORR` | 1 | 1 | turns reach 98-104 % with the I; the plant is 0.97 of kinematic |
+
+**PX4's speed figure (step 1).** `vehicle_local_position` against Gazebo on this drive: no lag
+(best fit 0-5 ms), rms 0.013-0.028 m/s over a run, at most 0.03-0.10 m/s within 0.5 s of a speed
+change, 0.00-0.03 m/s high in holds (VO interval 30-50 ms sim). It does not bound the speed gain;
+the plant's dead time and the wheels' grip do.
+
+**What the parameters cannot fix (PX4 code, measured).**
+Two things in PX4's code that no parameter changes; measured with the chosen values unless said.
+
+1. *The rate controller's speed is the throttle.* `AckermannRateControl` estimates the speed as
+   throttle x `RO_MAX_THR_SPEED` (0 below `RO_SPEED_TH`) and uses it for the feed-forward wheel
+   angle atan(yaw rate x L / speed), the yaw-rate limit, and two switches: speed 0 -> steering 0
+   and the integral reset; speed > 0 -> PID on. On a motor with a time constant the throttle
+   needed is (v + 0.485 a) / 3.85 whatever the controller, so this speed reads v + 0.485 a:
+   +1.1..+1.5 m/s on Nav2's 3 m/s^2 up-ramps, -1.1..-1.7 m/s on the down-ramps, +-2.8 m/s on steps
+   (measured); its integral over a speed change is 0.485 x the change for any speed gain, so the
+   gain only moves the error in time. With the yaw rate held at 0.5 rad/s while the speed ramps at
+   3 m/s^2 (speed P 0.5; lateral = base_link's distance from the commanded path at the phase end,
+   in brackets the rate loop's share; table_comb.md):
+   - 1 -> 2 m/s: 98-101 % of the yaw rate, +0.013..+0.030 m (-0.014..-0.029): the I catches it.
+   - 2 -> 1 m/s: the speed reads low, the feed-forward over-steers: 117-133 % of the yaw rate,
+     rate loop's share +0.084 m (I 1.0) to +0.117 m (I 0.3).
+   - 1 -> 0 m/s: the throttle is negative for 53-64 % of the ramp while the rover still rolls
+     forward: the feed-forward turns the wheels the wrong way and the PID is off: 63-66 % of a
+     left yaw rate with the rover yawing the wrong way at up to 0.55 rad/s; -0.09 m.
+   - 2 -> 0.3 m/s: feed-forward wrong or zero 22-26 % of the ramp, the rover yaws the wrong way
+     at up to 1.0-1.5 rad/s for moments; -0.27 m (+0.27 m for the right turn).
+   A lower speed gain does not help: the throttle then drops long before the rover slows and the
+   feed-forward over-steers (speed P 0.1: 2 -> 0.3 at 165 % of the yaw rate, +0.41 m; P 0.25:
+   -0.36 m; P 0.5: -0.27 m). At 1.5 m/s^2 the rate loop's share halves (2 -> 1: +0.045 m), the
+   1 -> 0 ramp still over-turns (158 %, +0.12 m). What would remove it (PX4 source, the lead's and
+   the user's decision): take the rate controller's speed from `vehicle_local_position` as the
+   speed controller does (no lag measured, rms 0.02 m/s), and keep the PID when braking.
+2. *A speed setpoint of 0 switches the speed PID off.* `RoverControl::speedControl` resets the PID
+   and the feed-forward is 0, so the throttle is exactly 0 and every stop is the motor's own
+   braking: the rover runs on v x 0.485 s past the command: 0.13 m from Nav2's 0.30 m/s minimum
+   speed (the laps' 0.12-0.15 m long stops), 0.50 m from 1 m/s, 0.97 m from a 2 m/s
+   collision-monitor stop (4 m/s^2 at first, no slip); at the end of a 3 m/s^2 ramp to 0 the
+   remaining lag coasts out: 0.28 m (from 1 m/s) to 0.49 m (from 2 m/s) past the command.
+   `RO_DECEL_LIM` keeps the PID braking while the setpoint slews, but costs overshoot and chatter
+   (above).
+3. *Not PX4's: a yaw-rate command at a lagging speed.* The rover follows the yaw rate at its own
+   speed, so a speed lag bends the path (curvature = yaw rate / speed): the larger part of the
+   lateral errors above (lateral minus the rate loop's share: -0.04..-0.37 m on the down-ramps).
+   The planning side can send the yaw rate for the measured speed or lead the speed (task 5.2).
+
+**Confirmation (measured, 2026-12-12 00:00-00:45).** A fresh session started with
+`scripts/start_sim_session.sh`; the parameters read back from PX4 were the script's. Each kind ran
+three times, plus one kick at 2 and one at 2.5 m/s; mean (min..max); real-time factor 0.28-0.54.
+After the first run, a Nav2 lane goal driven with these values (the return to the top place) ended
+11.3 deg off the lane heading (tolerance 10 deg), so the returns then drove with the old values. Each
+run set the script's values first. "Before" means PX4's values as they were on the same D8 drive:
+the drive agent's runs (`log/scenario_checks/drive/`), and this sweep's speed-P-0.1 runs for the
+ramps. Table `log/scenario_checks/px4tune2/table_confirm.md`.
+
+| what | before | after |
+|---|---|---|
+| speed step 1 -> 2 m/s: t90 / overshoot | 0.79-0.81 s / 0 % | 0.365 (0.359..0.377) s / 0.1 (0..0.3) % |
+| speed steps 0 -> 0.3, 0 -> 1, 2 -> 1: t90 | - | 0.37, 0.37, 0.40 s; overshoot 0-1.2 % |
+| speed error at the end of 1.0-1.2 s holds | -0.5..-0.6 % | -0.6..+0.5 %; +1.8..+2.5 % after 2 -> 1 |
+| lag behind Nav2-shaped 3 m/s^2 ramps | 0.25-0.34 s (laps 0.28 s) | 0.145-0.182 s |
+| past the commanded stop, steps (motor braking only) | 2 -> 0: 0.95-0.97 m | 1 -> 0: 0.49 m, 0.3 -> 0: 0.13 m (unchanged: PID off at 0) |
+| past the commanded stop, 3 m/s^2 ramps to 0 | 1 -> 0: 0.45 m | 1 -> 0: 0.26 (0.25..0.28) m, 2 -> 0: 0.46 (0.44..0.48) m, 0.3 -> 0: 0.13 m |
+| throttle below 0 while braking on the ramps | 0-0.05 s | 0.19-0.29 s, down to -0.24 |
+| wheel rims, spread of the four | <= 0.03 m/s | <= 0.05 m/s from 0.5 m/s up; 0.15-0.30 m/s below 0.3 m/s while the heading feed-forward steers (the front wheels counter-rotate; the model, not PX4) |
+| yaw-rate steps at 1 m/s: t90 / overshoot / reached | feedback off: 0.03-0.13 s / 0 % / 92-94 % | 0.036-0.097 s / 25 % first step from 0, 2-6 % the rest / 100-102 % |
+| yaw-rate steps at 2 m/s | feedback off: 0.06-0.19 s / 0 % / 92-94 % | 0.032-0.091 s / 19 % (10-26) first step, 11 % 0 -> 0.6, 2-5 % reversals / 101-105 % |
+| 0.3 s kick of +0.3 rad/s at 2 m/s, then 0 | sustained 13.5 Hz cycle, true yaw-rate sd 0.41-0.43 rad/s | 29 % overshoot, then quiet: sd 0.004 rad/s |
+| the same at 2.5 m/s | - | 30 % overshoot, then quiet: sd 0.006 rad/s |
+| yaw 0.5 rad/s held, 1 -> 2 m/s at 3 m/s^2: yaw rate / lateral at the end | - | 101 (100..101) % / +0.032 (0.031..0.033) m |
+| the same, 2 -> 1 m/s | - | 110 (109..112) % / +0.020 (0.017..0.023) m |
+| the same, 1 -> 0 m/s | - | 108 (79..145) % / -0.034 (-0.101..+0.097) m; throttle < 0 for 46 % of the ramp, feed-forward wrong or 0 for 51 % |
+| the same, 2 -> 0.3 m/s | - | 84 (66..115) % / -0.083 (-0.266..+0.267) m; feed-forward wrong or 0 for 27 % |
+
+For the combined rows, speed P 0.1 with the new yaw-rate values (sweep E, single runs) gave
++0.061 / -0.084 / -0.140 m and +0.405 m for 2 -> 0.3.
+
+Two laps of `lane_keep_lap` at the 2 m/s profile (lane borrowing off), started at the start
+place after a return with the old values; an indication only, since the planning side is not
+tuned for this plant yet (measured):
+
+| lap | verdict | lane deviation max / p95 (m) | straight / junction / curve max (m) | stop along (m): bays, start | speed lag (best shift) | yaw-rate error mean / p95 (rad/s) |
+|---|---|---|---|---|---|---|
+| before 1 / 2 | FAIL / FAIL | 0.038 / 0.030; 0.103 / 0.049 | - | 0.13-0.15 long | 0.28 s | -0.015 / 0.53; -0.021 / 0.55 |
+| after 1 | FAIL | 0.165 / 0.095 | 0.165 / 0.159 / 0.022 | 0.102 (limit 0.1), 0.071 | 0.14 s | +0.000 / 0.45 |
+| after 2 | FAIL | 0.149 / 0.104 | 0.050 / 0.149 / 0.041 | 0.107, 0.069 | 0.16 s | +0.005 / 0.56 |
+
+The speed lag halves, the stops are shorter, and the yaw-rate error averages to zero. In the
+junction zone, though, the lane controller now commands 0.9 rad/s (median) and the steering swings
+19-21 times a second (sd 0.08-0.10 rad), and the lane deviation reaches 0.15-0.16 m there. Two
+earlier attempts did not start: their lane goal from standstill, just before the west half
+circle, left the lanes by 0.30-0.31 m (limit 0.3). This is planning-side work (task 5.2).
+
 ## Baseline of PX4's loops and the laps (measured 2026-12-11, before any tuning)
 
 Measured with the velocity-mode drive of before D8 (2.31 m/s at full throttle): its under-steer,
