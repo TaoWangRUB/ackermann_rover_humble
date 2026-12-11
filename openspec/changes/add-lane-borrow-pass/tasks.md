@@ -75,6 +75,12 @@ D17, the approach budget, the test results and the findings.
 - [x] 6.5 New closed-loop cases: a parked car beside the lane at every cell alignment (G3; smallest side distance by hand), a pass that survives the box's picture growing by a cell (G4), the room a move out needs from standstill per control period (by hand), where a second box in the oncoming lane stops the rover (by hand), the view rule with the footprint's cells (by hand).
 - [ ] 6.6 In the simulator (not run here): the scenarios of the design's "Simulator checks after the footprint"; on the rover: the outline measured, the margin, the collision monitor and the behaviours with the polygon (Limits).
 
+### 7. The view rule on the footprint's area, and waiting where a pass can still start (2026-12-11, `wip/pass-wait-view`)
+
+- [x] 7.1 D17 on the footprint's area: `SeenSpace::markPolygon`/`polygonSeen` (every cell whose square overlaps the polygon's area, column by column); the plugin checks the padded footprint polygon at each pose of the stretch and marks the rover's own place with it (`view_radius_` removed); the camera model does the same (`view_circle_radius_m` keeps the circle as a variant, `CAMERA_NEAR_M`, near limit default 0.15 m); cost per pose measured.
+- [x] 7.2 Gates A1 to A3 at both settings and near limits 0.30 and 0.15 m, A5 in the plugin (design, Test results of D17 on the footprint's area); D17 on by default (`borrow_view_scan_topic: /scan` in the plugin and `config/follow_lane.yaml`; empty switches it off); Findings 16 and 19 (c) settled.
+- [ ] 7.5 In the simulator (not run here): D17 on with lane borrowing; `pass_box_on_arc` (the forward half circle, where the circle waited twice, tasks 5.7) and the other pass scenarios (design, Simulator checks after the view on the footprint's area).
+
 ## Simulator (later, in the main tree, after the scenario runner)
 
 - [x] 5.1 Runner additions (add-driving-scenarios D10, design.md "Simulator checks: what the runner needs"): the `lane_borrow` session key (`start_sim_session.sh --lane-borrow`, `session.env` `LANE_BORROW`, scenario `session.lane_borrow`, `run_scenario.sh` starts with `--lane-borrow`), the stack's `FollowLane.lane_borrow` checked and recorded, `corner_offset`. Left out for a first check: `lane_deviation` with `except_road_s`, `max_speed_across`, `borrows`.

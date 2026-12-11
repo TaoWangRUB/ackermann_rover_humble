@@ -56,12 +56,11 @@ car, and it spends the least time in the oncoming lane."
   borrowing, when it is the fallback with a corridor, stops before a pose
   that would take the body further out of the corridor than it is.
 - **A pass leaves the lane only once the oncoming lane beside the obstacle
-  has been seen** (D17, replaces D15; an option, off by default:
-  `borrow_view_scan_topic` empty, because on the forward lane's half circles
-  the +-40 degree camera does not see all of it in every run): with a scan
-  topic set (e.g. `/scan`) the controller keeps a memory of the space the
-  scan has seen, and a move out whose space beside the obstacle has not been
-  seen stops at the commit point, the last station with the body still in
+  has been seen** (D17, replaces D15; on with lane borrowing since
+  2026-12-11, `borrow_view_scan_topic` `/scan`, the empty string switches it
+  off; checked on the cells under the footprint's area): the controller
+  keeps a memory of the space the scan has seen, and a move out whose space
+  beside the obstacle has not been seen stops at the commit point, the last station with the body still in
   its own lane, until it is seen. **A pass blocked before the body left the
   lane is given up** (D16, always on): the rover stops in its lane instead
   of going on out of it; this also ends a wait at the commit point when the

@@ -667,7 +667,7 @@ History: D16 as first built (2026-12-10) gave the pass up whenever the re-plan f
 candidate with the body inside the own lane, without looking at the held trajectory or at where the
 own lane's stop plan goes; the simulator's `pass_box_on_straight` showed the result (Findings 17).
 
-### D17. The view rule as a hold at the lane edge: seen space with a memory, a commit point (user's decision, 2026-12-10; an option, off by default)
+### D17. The view rule as a hold at the lane edge: seen space with a memory, a commit point (user's decision, 2026-12-10; checked on the footprint's area and on by default since 2026-12-11)
 
 The user's words: "build the form till oncoming lane was seen". D15 was too strict for this
 camera: from the lane centre the space beside a box on a left curve is never in the scan
@@ -680,8 +680,10 @@ and only if the obstacle came into view while the body was still in its lane. D1
    marks the cells along each ray from the sensor (Amanatides-Woo traversal) up to the ray's
    range, at most `borrow_view_max_range_m` (2.5 m, where the costmap stops marking): NaN, -inf
    and returns nearer than `range_min` mark nothing; +inf and returns beyond `range_max` mark up
-   to min(2.5 m, `range_max`); the cell of a hit counts as seen, nothing behind it. The cells the
-   costmap circle overlaps where base_link stood at the scan's stamp count as seen too. A cell
+   to min(2.5 m, `range_max`); the cell of a hit counts as seen, nothing behind it. The cells under
+   the costmap footprint's area where base_link stood at the scan's stamp count as seen too (the
+   rover's own place is free; until 2026-12-11 the cells under the footprint's circumscribed
+   circle, which claimed cells beside the rover that no scan had seen). A cell
    counts as seen for `borrow_view_memory_s` (30 s; the design already relies on the costmap's
    unlimited memory of free space and of the box beside the rover, static world; longer than a
    wait at the lane edge should last). The memory is a fixed window of n x n slots (n = the
@@ -697,9 +699,19 @@ and only if the obstacle came into view while the body was still in its lane. D1
    a transform marks nothing). The seen space is touched by the control thread only, so it needs
    no lock; the queue has its own mutex. The view check of a pose takes it into the costmap frame
    with the cycle's path-to-costmap transform.
-3. **A pose is in view** when every cell the costmap footprint's circle (for a polygon its
-   circumscribed circle) overlaps at that pose was seen within the memory, at the node clock's
-   time of the cycle.
+3. **A pose is in view** when every cell whose square overlaps the area of the costmap footprint
+   at that pose (the padded polygon from `getRobotFootprint()`, placed at the pose's heading) was
+   seen within the memory, at the node clock's time of the cycle (as built 2026-12-11, Findings 19
+   (c); before, the cells under the footprint's circumscribed circle). The area, not only the
+   cells along the edges as Nav2's contact check takes them: a pass must not start into space of
+   which only an outline was seen, and a cell wholly inside the footprint is exactly where an
+   unseen obstacle would end up under the body. A cell the polygon only touches (zero area) does
+   not count. The cells are found column by column (`SeenSpace::forEachPolygonCell`: the polygon's
+   y extent within each 0.05 m column from its vertices there and its edges' crossings of the
+   column's sides), exact for a convex polygon such as the stack's rectangle, a superset (more
+   cells asked for, the safe side) for a non-convex one. Cost of one pose: CPU mean 0.94 us, p95
+   1.05 us, max 4.8 us on this laptop (`SeenSpaceMarksAndForgets`); a stretch has at most about
+   45 poses.
 4. **The stretch** (as D15): every checked pose (0.05 m) of the chosen move out whose body is
    outside the own lane, from its start up to the own lane's first contact (of the confirming
    plan, kept for the borrow) plus `borrow_view_beyond_contact_m` (0.22 m).
@@ -732,7 +744,7 @@ and only if the obstacle came into view while the body was still in its lane. D1
    has been seen: passing"; the plan debug line names the commit point. `StepResult` has
    `view_pending` (with `s_commit`), `stopped_for_view` and `view_cleared`.
 8. **Parameters** (refused at configure when not positive / negative):
-   `borrow_view_scan_topic` (empty = no rule), `borrow_view_max_range_m` 2.5,
+   `borrow_view_scan_topic` (`/scan` since 2026-12-11; empty = no rule), `borrow_view_max_range_m` 2.5,
    `borrow_view_beyond_contact_m` 0.22, `borrow_view_memory_s` 30 (new),
    `borrow_view_stop_margin_m` 0.0 (new). `borrow_view_max_age_s` is removed: a scan is marked
    once, at its stamp's time, and how long it counts is the memory's business; nothing is left
@@ -760,17 +772,19 @@ at most. Default 0.0 m, the smallest; a larger margin also stops the rover earli
 heading towards the oncoming lane, which is what lets the camera see it (Findings 16).
 
 **With the footprint (2026-12-11)**: `borrow_view_beyond_contact_m` 0.22 -> 0.29 m (the footprint's
-front, 0.287 m: base_link abreast of the obstacle's near face); the view circle is the footprint's
-circumscribed circle, 0.318 m (0.234 m before). With it the stretch is never seen in the closed
-loop, in no case (Findings 19); the view over the footprint rectangle's own cells would pass every
-case. Not built; D17 stays off.
+front, 0.287 m: base_link abreast of the obstacle's near face; it keeps that meaning with the
+area). The view on the footprint's circumscribed circle (0.318 m) never saw the stretch in the
+closed loop (Findings 19 (c)); since 2026-12-11 the view is checked on the footprint's area (item
+3) and every case of the acceptance passes, the forward lane's half circles included (Test
+results of D17 on the footprint's area). No radius is left: the plugin's `view_radius_` is gone;
+the camera model keeps a circle only as a variant for the comparisons.
 
-**Default: off** (`borrow_view_scan_topic` empty, the brief's rule: on only if the acceptance is
-met). It is not met on the forward lane's half circles: one box there passes in 10 of 12 runs at
-the rover's settings and 4 of 12 at the simulator's profile; the other runs wait at the commit
-point for good (Findings 16, Test results of D17). Every other case of the acceptance passes.
-With the rule off nothing differs from before (the library gets no view check; the earlier tests
-are unchanged).
+**Default: on** since 2026-12-11 (`borrow_view_scan_topic` `/scan` in the plugin and in
+`config/follow_lane.yaml`; the empty string switches it off; the lead's rule: on if the gates pass
+at both near limits of the camera, 0.30 and 0.15 m). The rule acts only with `lane_borrow` true, and
+the stack's overlay keeps lane borrowing off until it is verified in the simulator. Before, off:
+on the circle the forward lane's half circles passed in 10 of 12 runs (rover) and 4 of 12
+(simulator profile), Findings 16.
 
 
 ## Control periods in the closed-loop tests
@@ -1242,6 +1256,44 @@ colcon test ...`; by hand `build/frenet_pursuit_controller/test_lane_borrow
 --gtest_also_run_disabled_tests --gtest_filter=<test>` (`FOOTPRINT_PADDING`, `PARKED_FROM`,
 `PARKED_TO`, `GIVEUP_*`, `DIAG_*` in the environment).
 
+### Test results of D17 on the footprint's area (2026-12-11)
+
+Worktree `wip/pass-wait-view` (base 403b670), container `jazzy_slam_x86_64`, `colcon build
+--packages-select frenet_pursuit_controller --symlink-install` (niced, worktree overlay), tests on
+ROS domains 72 to 92 with localhost discovery. Closed loop with the camera model as in "Test
+results of D17": the same scans feed the costmap and the seen space; rover settings and the
+simulator's profile; periods 0.025, 0.037, 0.05 and 0.1 s; three seeds (12 runs per cell). The
+view as the plugin now checks it: every cell under the footprint's area at the pose's heading, the
+rover's own place marked the same way. Each gate at the camera's near limit 0.30 m (the simulated
+camera until now) and 0.15 m (the D435i's least depth at 640 x 480, `CAMERA_NEAR_M`): **every line
+of both tables is the same** at both limits (measured; the camera is never within 0.30 m of a box
+while the stretch is decided: the rover stands 1.0 m or more before the box at the commit point,
+and at version 1's stop, camera 0.15 to 0.19 m before the face, the box has long been marked).
+The camera model's default near limit is 0.15 m from now on.
+
+| gate | rover settings | simulator profile | status |
+|---|---|---|---|
+| A1 one box, straight | 12 of 12 pass, confirmed at gap 1.95-1.99 m, no wait | 12 of 12, 1.53-1.62 m, no wait | PASS |
+| A1 one box, forward lane's half circle (left curve, r 2.2 m) | 12 of 12 pass; all 12 move towards the commit point with the view pending and see the stretch on the way (base_link d +0.003 to +0.005 m, heading +3.0 to +3.6 degrees), none stands; corner while pending at most 0.095 m | 12 of 12; seen at d +0.005 to +0.009 m, heading +2.7 to +3.3 degrees, none stands; corner while pending 0.096 m | PASS (with the circle: 10 and 4 of 12, Findings 16) |
+| A1 one box, backward lane's half circle (right curve, r 1.8 m) | 12 of 12 pass, 2 with the view pending for a moment, none stands | 12 of 12, no wait | PASS |
+| A1 all single-box runs | no contact (body at least 0.136 m from the box), corners up to 0.463 m (face 0.59 m) | body at least 0.150 m, corners up to 0.519 m | PASS |
+| A2 both lanes blocked, east half circle, nominal camera | 12 of 12 version 1's stop (the oncoming box known before the confirmation), corners at most 0.089 m, body 0.110 m or more | 12 of 12 the same, corners at most 0.096 m, body 0.151 m or more | PASS |
+| A2 the same, camera that sees the oncoming box late (+-36.5 degrees) | 12 of 12 ended by D16 (the pass given up with the body in the lane), corners at most 0.095 m, body 0.108 m or more; before both rules 12 of 12 left the lane | 12 of 12 ended by D16, corners at most 0.151 m, body 0.154 m or more; before both rules 12 of 12 left the lane | PASS |
+| A3 the oncoming lane never seen (cut camera) | every case 12 of 12 stand at the commit point (1.31-1.44 m before the face) for 44.4-44.9 s to the run's end, creep 0.0000 m, corner at most 0.170 m, no pass | 12 of 12 per case, commit point 1.02-1.29 m, 47.5-54.3 s, creep 0, corner at most 0.174 m | PASS |
+| A3 the view comes late (cut until 3 s at the commit point) | every case 12 of 12 stand 3.0-3.1 s, then pass, body 0.149 m or more | 12 of 12 per case, body 0.150 m or more | PASS (the forward half circle too; with the circle 8 and 2 of 12) |
+| A5 plugin with a real costmap and published scans (`PluginBorrowViewTest`) | no scan: stops at the lane edge (y at most 0.031 m, corner 0.151 m), INFO "waiting at the lane edge"; the camera's scans: passes (y max 0.414 m, body 0.201 m from the box, no lethal footprint, no wait); scans cut to +-10 degrees: stops at the lane edge (corner 0.158 m) | | PASS |
+| Cost (`SeenSpaceMarksAndForgets`) | the footprint's area at one pose: CPU mean 0.94 us, p95 1.05 us, max 4.8 us; one scan of 640 rays to 2.5 m: 41 140 cells, mean 308 us, p95 334 us, max 468 us; a stretch is at most about 45 poses, so the check costs at most about 0.05 ms per cycle | | PASS |
+| Variants by hand (`DISABLED_ViewWithTheFootprint`) | the footprint's circumscribed circle (0.318 m; checked and marked): 0 of 12 in every case, the rover waits at the commit point; the circle 0.234 m: straight 12, forward half circle 11, backward 12 of 12 | circumscribed circle 0 of 12 in every case; circle 0.234 m: 12 / 0 / 12 of 12 | documents Findings 19 (c) |
+
+`colcon test` of `frenet_pursuit_controller` on this step: 146 results, 0 failures, 20 skipped (by
+hand), as before it (the count is unchanged: no test was added, the variants changed).
+
+Re-derived expectations: `SingleBoxPassesWithTheCamera` and `ViewComesLateStandsThenPasses` now
+require every case to pass with the plugin's rule (before: the forward half circle could wait; with
+the circumscribed circle nothing was required to pass); the variants keep the circle's
+expectations (`view_circle_radius_m`). `SeenSpaceMarksAndForgets` checks the footprint's cells (54
+cells along the grid, cells only touched not counted, an unseen cell inside the area found).
+
 ### Planning time against the cycle budget
 
 The controller server calls the plugin every 100 ms of wall time, in the
@@ -1432,6 +1484,14 @@ optimisation.
     it), a wider or second sensor, or let the commit point take the body nearer the centre line
     (more heading at the stop). The default stays off (D17).
 
+    **Settled 2026-12-11 by the view on the footprint's area (D17 item 3, Findings 19 (c))**: the
+    unseen cells lay under the edge of the circle, beside the footprint; the footprint's own cells
+    come into view on the way to the commit point. Closed loop with the camera model: 12 of 12 at
+    both settings and both near limits (0.30 and 0.15 m), the stretch seen at base_link d +0.003 to
+    +0.005 m, heading +3.0 to +3.6 degrees (rover), +0.005 to +0.009 m, +2.7 to +3.3 degrees
+    (simulator profile), no run stands at the commit point. The simulator's two waits of tasks 5.7
+    (circle 0.234 m) are the case to repeat there.
+
 17. **A pass confirmed, then given up half way, the rover standing half outside its lane
     (simulator, 2026-12-11, `pass_box_on_straight`, pass speed 0.50 m/s; settled by D16 as built)**.
     The simulator (lead's evidence, `step8/accept3`): the rover came out of J2's left turn onto the
@@ -1593,9 +1653,11 @@ optimisation.
     including the forward lane's half circle (the stretch seen at base_link d +0.003 to +0.009 m,
     never a stand); with the old 0.234 m circle rover 11 of 12 and simulator 0 of 12 there. My
     reading: the circumscribed circle adds cells beside and behind the rover's poses that the
-    forward camera never sees; the rectangle's own cells lie where the camera looks. Not built
-    (D17 stays off); the change would be the plugin's view check over the footprint's cells
-    (`SeenSpace` with a rotated rectangle instead of `circleSeen`), the lead's choice.
+    forward camera never sees; the rectangle's own cells lie where the camera looks. **Built
+    2026-12-11** (D17 item 3): the plugin checks the cells under the footprint's area
+    (`SeenSpace::polygonSeen`) and marks the rover's own place the same way (`markPolygon`; the
+    variant above still marked the circle there). Every gate passes at both settings and both
+    near limits (Test results of D17 on the footprint's area); D17 is on by default.
 
 ## Limits
 
@@ -1622,16 +1684,26 @@ optimisation.
   the approach leaves the rover waiting for good, even when the view comes
   back (variant `DISABLED_ViewVariants`, whole oncoming lane cut: 4 of 4
   per case wait).
-- With D17 off (the default) nothing guarantees that the oncoming lane was
+- With D17 switched off (`borrow_view_scan_topic` empty; on by default since
+  2026-12-11) nothing guarantees that the oncoming lane was
   seen before the body leaves the lane: unseen space counts as free, as
   before D15. D16 covers what comes into view while the body is still in
   its own lane (the pass is given up, the rover stops in its lane); an
   obstacle that comes into view only after the body has left the lane is
   D13 (b)'s case (the rover stops on its held trajectory, possibly across
   both lanes).
-- D17 with the depth camera's +-40 degrees (why it is off by default): on the
-  forward lane's half circles the rover waits at the lane edge in some runs
-  (Findings 16).
+- D17 with the depth camera's +-40 degrees: on the forward lane's half
+  circles the stretch comes into view only in the last centimetres before the
+  commit point (heading about +3 degrees, closed loop); with the circle the
+  rover waited there in some runs (Findings 16). Measured in the model only;
+  the simulator waited twice with the circle (tasks 5.7) and has not run the
+  footprint's area. A camera mounted or aimed otherwise, or a lane curving
+  more sharply, can leave the rover waiting at the lane edge until Nav2's
+  progress checker ends the goal.
+- D17 checks the footprint's area at the poses of the stretch, 0.05 m apart:
+  a cell that lies between two poses' footprints only is not asked for (the
+  footprint moves at most 0.05 m between poses, less than a cell; not
+  measured).
 - D17 trusts the scan: a NaN ray marks nothing, a +inf ray marks free space up
   to 2.5 m. If the simulated or real depth camera gives NaN for free space,
   no pass ever leaves the lane; if it gives +inf for rays it could not
@@ -1783,6 +1855,26 @@ Left out, not needed for a first check at the rover's speed:
 Not needed any more: a speed limit action (the speed profile is a session key),
 and "the stop against version 1's stop point" (`clearance_at` and
 `forward_after_stop` hold the stop as `stop_for_box` does).
+
+### Simulator checks after the view on the footprint's area: what to run and watch (written, not run)
+
+D17 is on by default with lane borrowing (`borrow_view_scan_topic` `/scan`), checked on the
+footprint's area. With the simulated camera's least depth set to 0.15 m (the lead's change) and
+also before it (the model gave the same tables at 0.30 and 0.15 m).
+
+1. Before judging: FollowLane's configure line names the view rule ("leaving the lane only once the
+   scan '/scan' has seen the oncoming lane beside the obstacle ..."); `/scan` carries +inf, not
+   NaN, for rays that see nothing; the scan's frame and base_link resolve in TF at its stamp.
+2. `pass_box_on_arc` (the forward lane's half circle, where the circle waited for good in 2 of 2
+   runs, tasks 5.7), at least three runs: the borrow line may end "moving out up to the lane edge
+   only"; within about a second "the oncoming lane beside the obstacle has been seen: passing" and
+   the pass (model: seen at base_link d +0.003 to +0.009 m, heading about +3 degrees, no stand). A
+   "waiting at the lane edge" line every 2 s means it was not seen: bring back the offset and
+   heading at the wait and the corner offset left (model: at most 0.174 m while waiting).
+3. `pass_box_on_straight`, `pass_box_on_right_curve`, `pass_box_at_lane_edge`: pass without a wait,
+   as with the rule off.
+4. `both_lanes_blocked`: no corner beyond the centre line's face; the pass given up (D16) or no
+   move out.
 
 ### Simulator checks after the footprint: what to run and watch (written, not run)
 
