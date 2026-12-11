@@ -3,7 +3,7 @@
 Worktree branch `wip/step6-lane-borrow`, one commit on `add-sim-speed-profile`
 (for review); D15 and D16 on `wip/borrow-view`; the pass speed 0.50 m/s and D17 (replacing D15) in
 the main tree on `task/motion-control-tuning` (2026-12-10). See `design.md` for the decisions D1 to
-D18, the approach budget, the test results and the findings.
+D19, the approach budget, the test results and the findings.
 
 ## Code and tests, without the simulator
 
@@ -85,6 +85,18 @@ D18, the approach budget, the test results and the findings.
 - [x] 7.6 Scenario files: `stop_for_box` 0.20, `both_lanes_blocked` at the wait point (0.95), `no_pass_in_junction`/`no_pass_near_goal` 0.25, `box_ahead_brakes`/`box_appears_after_curve` 0.25, the circle's comments corrected; new `both_lanes_blocked_then_clear` (top straight); the package's tests.
 - [x] 7.7 In the simulator (round 5, 2026-12-11): `both_lanes_blocked` 2 of 2 PASS (stand 1.14 m before the boxes), `both_lanes_blocked_then_clear` 2 of 3 PASS (all indicative; bct1 FAIL: the progress checker ended the wait, the restarted path drove past the wait point to the close stop; two design gaps and the lead's proposed rule, not built, in the design), `no_pass_in_junction` and `no_pass_near_goal` PASS without a wait line; `stop_for_box` ran only with lane borrowing off, FAIL `clearance_at` 0.216 > 0.20 m (not valid by RTF; limit corrected to 0.27 m).
 - [x] 7.5 In the simulator (round 5, 2026-12-11): D17 on with lane borrowing; `pass_box_on_arc` 2 of 2 PASS (lane edge, then "has been seen" about 1 s later, no stand; one valid), `pass_box_on_straight` 2 of 2, `pass_box_on_right_curve` and `pass_box_at_lane_edge` PASS; a wait line in J2's turn in both straight passes (slowed, never stood; not analysed).
+
+### 8. The wait holds (D19, 2026-12-11, `wip/wait-hold`)
+
+- [x] 8.1 Rule A in `FrenetPursuit`: the approach capped at the wait point while the block is not confirmed (`approach_capped`, `Trajectory::wait_cap`, `LaneBorrowParams::cap_unconfirmed_approach` for the comparisons); the known block (place in the path frame, since when, wait or cap, the hold's start and stop point, last found) kept over `reset()`, taken over by the first cycle of a new path that runs over it (`known_block_applied`/`_dropped`), dropped when not on it, older than `block_memory_s`, behind the rover, or in another frame (`forgetKnownBlock`).
+- [x] 8.2 Rule B: the time the rover stands held at a wait point or at the lane edge (`waiting_s`, over new paths), `wait_counts_as_progress` up to `wait_limit_s`, `wait_limit_reached`; plugin parameters `borrow_wait_limit_s` 120 and `borrow_block_memory_s` 30 (`config/follow_lane.yaml`, refused when negative); the lane wait board and `LaneWaitProgressChecker` (Nav2's SimpleProgressChecker plus the wait, in the plugin's library, `frenet_pursuit_controller.xml`); FollowLane throws `ControllerTimedOut` (107) at the limit with the reason; INFO lines for the known block and every 30 s of waiting. New dependencies `nav2_controller`, `nav_2d_utils`.
+- [x] 8.3 Stack: `nav2_params_follow_lane.yaml` adds `lane_progress_checker` beside `progress_checker`; `nav2_bringup.launch.py` gives the lane tree's FollowPath `progress_checker_id` `lane_progress_checker`, the other trees `progress_checker`; launch tests.
+- [x] 8.4 Closed loop with the controller server around the controller (`Scenario::intervene`: Nav2's progress check, the reset after a failed goal, the recovery's 5 s, the route sent again from where the rover stands): bct1's chain before and with D19, the path sent again mid-wait (with and without the reset), the wait limit; the cases that must not change against the controller without D19 (late boxes, a crossing box, a goal before the wait point); direct tests of what a new path takes over and of the cap; both settings, four periods, three seeds.
+- [x] 8.5 Plugin tests (the progress checker through pluginlib on FollowLane's node: the wait counts beyond the allowance, the limit throws with the reason, Nav2's rule again after the reset; a new path after the reset keeps the wait); the lane trees end at once on 107 without a recovery (both trees).
+- [x] 8.6 Why a pass may start late after the oncoming lane clears (bct1 step 1): the scenario's geometry in the closed loop with the camera model, its cells forgotten at once or cleared by the camera's rays as Nav2's obstacle layer clears them, with and without the view rule, after 5 s and 40 s of waiting (`DISABLED_LatePassStartAfterTheOncomingBoxGoes`, design Findings 21).
+- [ ] 8.7 In the simulator: the runs of "Simulator checks after D19" (design).
+- [ ] 8.8 On the rover: the wait, the limit and the lane progress checker with the real stack.
+- [ ] 8.9 The reason in the NavigateToPose result's `error_msg` (Nav2 1.3.11 leaves it empty; a BT node of our own would have to carry it): open.
 
 ## Simulator (later, in the main tree, after the scenario runner)
 

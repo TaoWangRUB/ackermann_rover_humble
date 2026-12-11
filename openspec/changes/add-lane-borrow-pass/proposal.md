@@ -121,6 +121,17 @@ car, and it spends the least time in the oncoming lane."
   stop there; once the oncoming lane clears the pass starts from there, from
   standstill. No long BackUp. 0 switches it off; where borrowing is not
   allowed the stop is as before.
+- **The wait holds** (D19, 2026-12-11, after the simulator's run bct1): the
+  rover never drives past a wait point without a confirmed pass or a free
+  lane (the approach stops at the wait point while the block is not
+  confirmed; what is known about the block outlives the path, for
+  `borrow_block_memory_s` 30 s), and a wait counts as progress for Nav2 (the
+  lane trees' progress checker `lane_progress_checker`,
+  `frenet_pursuit_controller::LaneWaitProgressChecker`) up to
+  `borrow_wait_limit_s` (120 s); then FollowLane ends the goal with error 107
+  and says why, the rover standing. Free space keeps Nav2's progress checker.
+  New dependencies of `frenet_pursuit_controller`: `nav2_controller`,
+  `nav_2d_utils`.
 - **One collision shape (2026-12-11, design D6)**: both costmaps of
   `nav2_params.yaml` and `nav2_params_rpp.yaml` use the body's outline as
   `footprint` grown by `footprint_padding` 0.05 m instead of `robot_radius`

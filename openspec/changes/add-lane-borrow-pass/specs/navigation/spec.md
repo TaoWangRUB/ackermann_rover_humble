@@ -220,6 +220,33 @@ With `lane_borrow` true, when a plan finds the own lane blocked by an obstacle (
 - **WHEN** the blockage is in a no-borrow zone or near the goal
 - **THEN** the rover SHALL stop where it stops without borrowing
 
+### Requirement: The wait before a blocked lane holds
+With `lane_borrow` true the rover SHALL never drive past a wait point without a confirmed pass or a free own lane. While the own lane is blocked and the block is not confirmed yet, the approach SHALL stop at the wait point (where borrowing is allowed there and the rover can still stop there, as for the wait), also when a pass looks possible; once the block is confirmed a pass SHALL start from where the rover is. What the controller knows about a blockage (its place in the path's frame, since when it is blocked there, whether the rover waits for it, since when it stands there and where it is held) SHALL outlive the path and the controller server's reset after a goal: the first cycle on a new path SHALL take it over when its place lies on the new path (within a quarter of the lane width, heading the same way, ahead of the rover) and a plan found it there at most `borrow_block_memory_s` (default 30 s) ago, and SHALL drop it otherwise; a path in another frame SHALL drop it. While the rover stands held at a wait point or at the lane edge for the view, the wait SHALL count as progress for the lane trees' progress check (Nav2's rule otherwise, `lane_progress_checker`, `frenet_pursuit_controller::LaneWaitProgressChecker`) for at most `borrow_wait_limit_s` (default 120 s); beyond it the controller SHALL end the goal with FOLLOW_PATH error 107 and a message that says in plain words that the lane has been blocked for that long, the rover standing; the lane trees SHALL not retry it. With `borrow_wait_limit_s` 0 a wait SHALL not count as progress and the controller SHALL end nothing. Goals outside the lanes SHALL keep Nav2's own progress checker. Negative values SHALL be refused at configure.
+
+#### Scenario: Nav2's progress check while the rover waits
+- **WHEN** both lanes are blocked, the rover waits at the wait point, Nav2's progress check (0.5 m in 10 s) runs around the controller and the oncoming box is taken away 20 s after the stop, on a straight or a hall half circle, at the rover's settings or the simulator's profile and control periods 0.025 to 0.1 s
+- **THEN** the progress check SHALL never fail, the rover SHALL not move past the wait point, and the pass SHALL start from the wait point after the box went and complete
+
+#### Scenario: The path sent again during the wait
+- **WHEN** the route is sent again 3 s into the wait (after the server's reset and 5 s of nothing, or without them) and the oncoming box is taken away 12 s after the stop
+- **THEN** the new path SHALL take the known block over, the rover SHALL stay at the wait point, and the pass SHALL start from there
+
+#### Scenario: The wait limit
+- **WHEN** both lanes stay blocked and the limit is 20 s
+- **THEN** the wait SHALL count as progress until the limit and the goal SHALL end at the limit (within half a second) with the rover standing at the wait point, its body in its lane, without a move out
+
+#### Scenario: What a new path drops
+- **WHEN** a new path runs on the oncoming lane, or along the same line the other way, or the block lies behind the rover, or was last found longer ago than `borrow_block_memory_s`
+- **THEN** the known block SHALL be dropped and nothing of it applied
+
+#### Scenario: Cases that do not change
+- **WHEN** lane borrowing is off, or a box appears nearer than the rover can stop at the wait point, or the goal lies before the wait point, or a box crosses the lane and leaves it
+- **THEN** the rover SHALL stop or drive as before; a box that appears where the rover can still stop at the wait point SHALL be stopped for there before the confirmation and passed from there if a pass is possible, never worse than before
+
+#### Scenario: The plugins and the lane trees
+- **WHEN** FollowLane and `LaneWaitProgressChecker` are loaded on one node and the rover waits before both lanes blocked longer than `movement_time_allowance`
+- **THEN** every progress check SHALL pass, and at `borrow_wait_limit_s` the controller SHALL throw `ControllerTimedOut` with "the lane has been blocked for"; a FollowPath failure 107 SHALL end both lane trees at once without a recovery
+
 ### Requirement: Lane geometry and zones from the course
 With a route graph whose course has a lane map and the launch argument `lane_borrow` true, `nav2_bringup.launch.py` SHALL pass `FollowLane` the lane width, the line width, the side of the oncoming lane and the no-borrow zones in the course frame: per junction the through road between its split stations, the side road from the junction to its mouth line, and every connector. Without a lane map the launch SHALL pass none of these. The lane overlay SHALL keep `lane_borrow` false; a launch argument `lane_borrow` of `nav2_bringup.launch.py` (default false), which `robot_bringup.launch.py` SHALL declare and pass through, SHALL set it. With the argument false the controller SHALL get the same parameter sources as without this change (the parameter file and the lane overlay).
 

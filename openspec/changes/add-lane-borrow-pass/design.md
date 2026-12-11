@@ -864,6 +864,123 @@ own. 0 switches the rule off. (Against the footprint agent's "room from standsti
 the start, this from the held wait stop; the passes from the wait point need less.)
 
 
+### D19. The wait holds: no driving past a wait point without a confirmed pass or a free lane, and a wait counts as progress up to a limit (lead's rules, 2026-12-11, after the simulator's run bct1)
+
+What it settles (Findings 21, the simulator's `both_lanes_blocked_then_clear` run bct1): the rover
+waited at the wait point (D18), Nav2's progress check (`SimpleProgressChecker`, 0.5 m in 10 s)
+ended the FollowPath goal 8.8 s after the stand, the lane tree's recovery sent the route again,
+and with the new path FollowLane had forgotten the block and the wait; while it confirmed the
+block again (D9, 1.0 s) it drove on past the wait point to the close stop, where no pass fits.
+
+How Nav2 1.3.11 (Jazzy) runs this (code read: `nav2_controller/src/controller_server.cpp` and
+`simple_progress_checker.cpp` of 1.3.11, `would_a_controller_recovery_help_condition.cpp`): the
+controller server asks the goal's progress checker every cycle *before* the controller; a failed
+check throws `FailedToMakeProgress` (FOLLOW_PATH error 105). The checker is reset at every new
+FollowPath goal; a FollowPath goal names it with `progress_checker_id` (empty is accepted only
+when there is exactly one checker). When a goal ends, failed or succeeded, `publishZeroVelocity()`
+calls `reset()` on every controller: FollowLane forgot everything already then, not only at the
+new path. An exception thrown by the controller ends the goal with its code (`ControllerTimedOut`
+107, `FailedToMakeProgress` 105, ...); the server logs its message as ERROR and does not put it
+into the result (1.3.11 never fills `error_msg`). The lane trees retry a FollowPath failure only
+for 100, 104, 105, 106 (`WouldAControllerRecoveryHelp`) or a route error 400, 401, 403, 404: after
+a 5 s Wait (and in the reversible tree a 0.30 m BackUp, taking turns) the route is computed again
+from where the rover stands, so the new path's points differ from the old ones.
+
+**Rule A: the rover never drives past a wait point without a confirmed pass or a free lane.** Two
+parts in `FrenetPursuit` (library, ROS-free):
+
+1. **The approach is capped at the wait point while the block is not confirmed.** With the own
+   lane blocked, borrowing allowed from the wait point over the checked length (as D18) and the
+   rover still able to stop there (as D18), the stop of every plan before the confirmation is the
+   wait point, also when the extra plan of D18 finds a pass possible (`approach_capped`,
+   `Trajectory::wait_cap`; held and followed like the wait stop). Once confirmed, the confirming
+   plan starts the pass from wherever the rover is (moving or standing), or the wait goes on (D18).
+   An unconfirmed block can so never cost the room a pass needs. A block that becomes known nearer
+   than the wait point, where the rover cannot stop any more, keeps the stop of before (D18 item
+   4). `LaneBorrowParams::cap_unconfirmed_approach` (library only, for the comparisons) switches it
+   off.
+2. **What is known about the block outlives the path.** At every plan that finds the own lane
+   blocked FollowLane keeps, in the path frame (`course` for the lane routes): the place (the own
+   lane's first contact on the reference line, with the line's heading there), since when it is
+   blocked there (D9's count), whether the rover waits for it (D18) or caps its approach, since
+   when it stands held there and the held stop point, and the time a plan last found it. `reset()`
+   keeps it (the server resets its controllers after every goal); the plugin drops it when a path
+   comes in another frame, and at cleanup. The first cycle on a new path takes it over when its
+   place lies on the new reference line (within a quarter of the lane width, 0.10 m; the
+   reference's heading there within 0.5 rad of the stored one, so not the oncoming lane's path nor
+   the same line driven back; ahead of the rover) and it was last found at most
+   `borrow_block_memory_s` (30 s) ago; else it is dropped and the plans find what is there, as
+   before. Taken over, the block counts as found at that station since its first finding (a block
+   that was confirmed is confirmed again by the first plan that finds it there), a wait goes on,
+   and a rover that stood held at the wait point stays held at the same stop point (followed only
+   when the wait point moves on by `wait_follow_m`, as on one path). The first plan checks it as
+   every plan does: a free lane ends it at once, a contact more than 0.15 m away starts a new count.
+   INFO "a new path over the blockage known from before (...): it is not driven past" or "the
+   blockage known from before is dropped (...)".
+   Why 30 s: the memory must cover the gap between two paths (the lane trees' 5 s Wait, the
+   reversible tree's BackUp, a goal sent again by hand); 30 s is the design's horizon of a static
+   world already (`borrow_view_memory_s`); a block remembered too long costs nothing but one plan,
+   which finds the lane free and ends it.
+
+**Rule B: waiting counts as progress, up to a limit.** While the rover stands held at a wait point
+(D18, or capped before the confirmation) or at the lane edge for the view (D17), FollowLane counts
+how long it has stood there (`StepResult::waiting_s`, carried over new paths by the known block).
+Up to `borrow_wait_limit_s` (120 s) the wait counts as progress; beyond it FollowLane ends the
+goal: `computeVelocityCommands` throws `nav2_core::ControllerTimedOut` with the reason, e.g.
+"FollowLane: the lane has been blocked for 125 s: the rover has waited 120 s
+(borrow_wait_limit_s 120 s) before the obstacle, 0.85 m between its footprint and it, with no
+pass through the oncoming lane possible and its own lane not free; the goal ends here, the rover
+stands at 8.88 m along the path" (at the lane edge: "... has waited 120 s at the lane edge ... for
+the oncoming lane beside the obstacle to be seen ..."). INFO every 30 s while it waits ("lane
+blocked, waiting before the obstacle for 40 s (counted as progress for at most 120 s)").
+
+Chosen: **a progress checker of our own and no change to the lane trees.**
+
+- *The progress checker* (`frenet_pursuit_controller::LaneWaitProgressChecker`, in the plugin's
+  library): Nav2's `SimpleProgressChecker` (it derives from it: same parameters, same rule), plus:
+  while FollowLane of the same controller server reports that its wait counts as progress, the
+  check passes and its baseline (pose and time) moves along, so Nav2's 10 s start afresh when the
+  wait ends. FollowLane reports every cycle on a process-wide board keyed by the controller
+  server node's full name (both plugins are loaded by that node into one process; no topic, no
+  executor in between); the check reads the previous cycle's report, and a report older than
+  `max_report_age_s` (1.0 s) does not count. The overlay `nav2_params_follow_lane.yaml` adds it as
+  `lane_progress_checker` beside Nav2's `progress_checker`, and `nav2_bringup.launch.py` gives the
+  lane tree's FollowPath node `progress_checker_id="lane_progress_checker"` and every other tree's
+  `progress_checker` (with two checkers each node must name one, as for the goal checkers). Free
+  space (MPPI) keeps Nav2's own checker, plugin and numbers unchanged; without the overlay (no
+  lanes, or `lane_controller:=mppi`) nothing changes at all.
+- *The limit is FollowLane's*: it knows what it waits for and says it in plain words. The error
+  is 107: the lane trees do not retry it (it is not one of the codes `WouldAControllerRecoveryHelp`
+  takes), so the goal fails at once, with the rover standing where it waited (no Wait, no BackUp
+  that would drive it 0.30 m back and up again), and NavigateToPose returns 107. A rule in the
+  lane trees is not needed for that, and a tree rule alone could not know whether the rover waits
+  (the tree sees only the error code). 105 would have been retried six times, each retry failing
+  at once (the known block carries the wait's time), with three BackUps in the reversible tree.
+- Not chosen: a longer `movement_time_allowance` (it would also hold a rover that is stuck at a
+  close stop with borrowing off, and MPPI); a rule in the lane trees alone (no knowledge of the
+  wait); a status topic (an executor and a queue between two plugins of one process).
+- The result's `error_msg` stays empty: Nav2 1.3.11's controller server does not fill it, and the
+  FollowPath BT node has no message output; the words are in the controller server's ERROR line
+  (`/rosout`). Carrying them into the NavigateToPose result (the navigator NavigateToPoseWithErrorMsg
+  reads `*_error_msg` from the blackboard) would need a BT node of our own: open.
+- **Limit 120 s**, the lead's default, kept. The scenarios do not argue for another value (their
+  acts time out after 180 s, their waits last 3 to 5 s), but the code does in one respect: the
+  view rule's memory (`borrow_view_memory_s`, 30 s, D17) is shorter than the limit. After a wait
+  of more than about 30 s at the wait point the stretch beside the obstacle, seen on the approach,
+  counts as unseen again, and from the wait point and the commit point the camera does not see it
+  again: in the closed loop, after 40 s at the wait point on the simulator's geometry (top straight
+  after J2), the pass stopped at the lane edge for good in 11 of 12 runs at the rover's settings and
+  2 of 12 at the simulator's profile (Findings 21 (d)); with `borrow_view_memory_s` 150 s in none.
+  So with the view rule on, a wait that counts as progress beyond about 30 s mostly ends at the
+  lane edge and then at the limit. The lead's choice, not made here: a view memory at least the
+  limit plus the approach (150 s; the static-world assumption then spans 2.5 minutes), or a limit
+  near the memory (about 30 s), or both as they are. A known block is kept 30 s between paths. 0
+  switches rule B off: a wait is no progress (Nav2's 10 s rule ends it, as before) and FollowLane
+  ends nothing; rule A stays.
+
+Where it holds: the rover runs the same files and plugins as the simulator; the wait's time is the
+node clock (sim time in the simulator, wall time on the rover).
+
 ## Control periods in the closed-loop tests
 
 Every lane-borrow closed-loop test runs at 0.025, 0.037, 0.05 and 0.1 s
@@ -1410,6 +1527,42 @@ hand `DISABLED_WaitGapSweep` (`WAIT_GAP_FROM`, `WAIT_GAP_TO`), `DISABLED_PassSta
 `StopsBeforeTheBoxWithTheWaitOff`. The camera model's `forget` (a box taken away leaves its costmap,
 the newest scan's hits on it included).
 
+### Test results of D19 (2026-12-11)
+
+Worktree `wip/wait-hold` (from fa6bd14), container `jazzy_slam_x86_64`, niced overlay build; no
+simulator. Both lanes blocked by 0.20 m boxes side by side (straight, the forward lane's east half
+circle, the backward lane's), costmap holding every box unless said; four periods, three seeds (12
+runs per cell). "Before D19": the same build with the cap off, no known block taken over and no
+wait limit (`withoutHold`), and Nav2's own progress check. The controller server and the lane tree
+are emulated around the controller (`Scenario::intervene`): Nav2's progress check before every
+cycle on the true pose (0.5 m in 10 s; with D19 the previous cycle's report counts as progress),
+on a failure the server's reset, 5 s of nothing (the recovery's Wait) and the route again from 0.25
+m behind the rover (a new path), at most six retries.
+
+| gate | rover settings | simulator profile | status |
+|---|---|---|---|
+| C1 bct1's chain: Nav2's progress check, the oncoming box taken away 20 s after the stop (`WaitCountsAsProgressAndThePassStartsFromTheWaitPoint`) | every case 12 of 12: no progress failure, never past the wait point (0.000 m), the pass from the wait point (0.000 m) after the box went, goal | every case 12 of 12, the same | PASS |
+| C1 before D19 (printed) | every run: Nav2's failure 9.3-9.9 s after the stop; straight: 3 of 12 drove on to the close stop (0.750-0.775 m past the wait point) and never passed; half circles 12 of 12 passed, the pass up to 0.045 m from where it had stood | every run a failure; 6 of 12 (straight), 1 of 12 (each half circle) drove on 0.70-0.75 m past the wait point and never passed | the defect, reproduced |
+| C2 the route sent again 3 s into the wait, after the server's reset and 5 s, and without them; the oncoming box goes 12 s after the stop (`PathSentAgainKeepsTheWait`) | every case 12 of 12 both ways: the known block taken over (1 of 1, none dropped), never past the wait point (0.000 m), the pass from there | every case 12 of 12 both ways, the same | PASS |
+| C2 before D19 (printed) | straight 3 of 12 drove on 0.755 m and never passed; half circles 12 of 12, up to 0.045 m on | straight 5 of 12, half circles 1 of 12 each drove on up to 0.74 m and never passed | as before D19 |
+| C3 the wait limit 20 s, nothing goes, Nav2's check (`WaitEndsAtTheLimitWithTheRoverStanding`) | every case 12 of 12: no progress failure, the wait counted in every cycle, the goal ended 20.0-20.1 s after the stop, creep 0.0000 m, no move out, corners within 0.19 m | every case 12 of 12, 20.0-20.1 s | PASS |
+| C4 what a new path takes over (`KnownBlockIsTakenOverOrDropped`, direct) | the same place on a path that starts 2.5 m later: taken over, the wait point at the same x (3.764 m), confirmed at once (blocked 3.0 s before); after `reset()`: taken over; the oncoming lane's path, the same line driven back, older than 30 s, behind the rover: dropped; after `forgetKnownBlock()`: nothing | | PASS |
+| C5 the cap (`ApproachIsCappedAtTheWaitPointUntilConfirmed`, direct, one box, a pass possible) | stop at 3.764 m (contact 4.650 less 0.85 + refinement) instead of 4.550 m (cap off), no wait point, the extra plan made | | PASS |
+| C6 the cases that must not change, against the controller without D19 (`CasesThatMustNotChange`) | late boxes 0.50-2.00 m every 0.10 m, 128 runs: 120 the same; at 1.20 m all 8 differ: before, the stop of before (end s 4.52-4.56); with D19 the cap holds the rover at the wait point and the pass starts from there (goal); never worse; a box crossing the lane at 0.3 m/s 2 m ahead: the same drive time and clearance (capped 10-35 cycles, no effect); a goal 0.3 m before where the wait point would be: the same stop, no cap | late boxes 0.50-2.50 m, 168 runs: 168 the same; crossing box and goal before the wait point: the same, no cap | PASS (one change for the better, 1.20 m at the rover's settings) |
+| C7 the slow boxes (B7, existing tests, D19 on) | 0.055 m/s: 12 of 12 pass, no wait point, base_link at least 2.007 m behind (as before D19) | 0.055 m/s: 12 of 12 pass, 1.814 m; 0.5 m/s: no pass, 9 of 12 take the wait point, 1.448 m (as before) | unchanged |
+| C8 the late pass start (Findings 21 (b)-(d), by hand) | 5 s wait: 12 of 12 in every variant, start 0.04-0.50 s after the removal; rays that do not clear on +inf: 0 of 12; 40 s wait, view rule on: 1 of 12 (the other 11 stand at the lane edge for good), off: 12 of 12; 40 s wait with `borrow_view_memory_s` 150: 12 of 12 | 5 s: 12 of 12, 0.03-0.50 s; 40 s, view rule on: 10 of 12 (2 at the lane edge); with 150 s: 12 of 12 | as found |
+| Plugin (`PluginWaitLimitTest.WaitCountsAsProgressThenEndsAtTheLimit`, `PluginBorrowTest.NewPathKeepsTheWaitBeforeAKnownBlockage`) | the progress checker through pluginlib on FollowLane's node: every check passed, the wait counted 4.05 s after the stop (allowance 2 s); `ControllerTimedOut` 4.05 s after the stop (limit 4 s) with "FollowLane: the lane has been blocked for 5 s: the rover has waited 4 s (borrow_wait_limit_s 4 s) before the obstacle, 0.91 m between its footprint and it, with no pass through the oncoming lane possible and its own lane not free; the goal ends here, ..."; after the reset Nav2's rule again (fails after the allowance). A new path after the reset: moved 0.000 m, INFO "a new path over the blockage known from before" once | | PASS |
+| Lane trees (`LaneTree.WaitLimitEndsTheGoalWithoutRecovery`, both trees) | FollowPath failing with 107: the tree fails at once, no recovery, no second route, result 107 | | PASS |
+| Launch (`test_frenet_copies_keep_the_guard_and_the_path_end`, `test_follow_lane_overlay_progress_checkers`) | the lane tree's FollowPath gets `lane_progress_checker`, the others `progress_checker`; the overlay adds `lane_progress_checker` with Nav2's numbers, Nav2's checker unchanged | | PASS |
+| Every test | `frenet_pursuit_controller` and `ackermann_nav2_bringup` by colcon (test_lane_borrow excluded from ctest): 254 results, 0 failures, 3 skipped; `test_lane_borrow` run directly: 66 of 66 passed (24 disabled, by hand), 1397 s; `test_plugin` again after the last change (a debug line): 20 of 20 | | PASS |
+
+Re-derived expectations: none of the existing tests needed a change (the cap is its own flag,
+`approach_capped`; `wait_point` and `wait_taken` keep their meaning). New: the tests above, the sim
+profile's twins (`LaneBorrowSimSpeed.*`), by hand `DISABLED_LatePassStartAfterTheOncomingBoxGoes`
+(both settings; `LATE_WAIT_S`, `LATE_INF_CLEARS`, `LATE_VIEW_MEMORY_S`, `LATE_D19`). The camera model
+can clear by rays (`CameraParams::clear_by_rays`); the harness can run the controller server around
+the controller (`World::nav2_progress`, `restart_after_wait_s`).
+
 ### Planning time against the cycle budget
 
 The controller server calls the plugin every 100 ms of wall time, in the
@@ -1813,6 +1966,50 @@ optimisation.
     of 12 runs take the wait point (no pass possible from behind a car at 0.5 m/s), the rover keeps
     base_link at least 1.45 m behind the car's rear. With lane borrowing off nothing changes.
 
+21. **The wait did not hold (simulator, `both_lanes_blocked_then_clear` run bct1), and why a pass
+    may start late (closed loop, 2026-12-11)**.
+    (a) **The chain of bct1 is in the model** (`LaneBorrowWaitHold.WaitCountsAsProgressAndThePassStartsFromTheWaitPoint`,
+    the run before D19: both lanes blocked, Nav2's progress check around the controller, the
+    oncoming box taken away 20 s after the stop): Nav2's check ended the wait in every run, 9.3 to
+    9.9 s after the stop (rover settings, 36 of 36; simulator profile: Test results of D19); after
+    the reset, the recovery's 5 s and the route sent again, on the straight 3 of 12 runs (rover
+    settings) drove on past the wait point to the close stop (0.750-0.775 m past it), with the
+    oncoming box still there, and never passed (four progress failures, no pass after the box
+    went), as bct1 did. Why the wait was not taken again there (by elimination from the code: the
+    box was still there, so the extra plan of D18 found no pass, and the place allows borrowing):
+    the wait point the new path computes lay behind where the rover stood, so D18's "only where it
+    can still stop there" gave the stop of before. That fits bct1 without the box's cells having
+    gone (the sim agent's reading was that the extra plan found a pass); which of the two happened
+    in bct1 is not known (light probe).
+    (b) **Step 1 of bct1 (no pass for 3.8 s after the oncoming box went) is not reproduced by the
+    model** (`DISABLED_LatePassStartAfterTheOncomingBoxGoes`: the scenario's geometry, J2's left turn
+    onto the top straight and the boxes 2.12 m after J2's split, with the camera model and the view
+    rule; both settings, four periods, three seeds). The pass starts 0.03 to 0.50 s after the box
+    is taken away in every run, whether the box's cells leave the costmap at once (the model so
+    far) or only by the camera's rays as Nav2's obstacle layer clears them (raytrace to 3.0 m, a
+    ray with no return clearing to that range as when the hall's walls are in range: the cells are
+    gone 0.02 to 0.10 s (rover) and up to 0.20 s (simulator profile) after the removal). What
+    bounds the start: the re-plan interval (5 cycles) and the costmap's update; the view rule's
+    memory is not involved (the stretch beside the box was seen on the approach, 0 cycles with the
+    view pending). With rays that do not clear when they read +inf (Nav2 drops them without
+    `inf_is_valid`; nothing within range behind the box) the cells never leave the costmap and no
+    pass starts at all (0 of 12, 237 plans without a pass in 29.5 s). So in the model the start is
+    set by when the box's cells leave the controller's costmap, either within one update or never;
+    a delay of seconds needs a clearing that comes only now and then (for instance returns near the
+    scan's range limit), which the model does not have. Not measured in the simulator (bct1 had
+    only the light probe); the simulator check below records it.
+    (c) The wait line in J2's turn of bct1 (gap 2.41 m) is the wait, correctly: the model takes the
+    wait point at gap 2.30 m (rover, 0.30 m/s) and 2.42 to 2.49 m (simulator profile, 0.50-0.59
+    m/s) on the same geometry, both lanes blocked.
+    (d) **A wait longer than the view rule's memory (30 s) leaves the pass at the lane edge**: with
+    the oncoming box taken away after 40 s at the wait point (possible since D19 counts the wait as
+    progress), the pass starts at once but stops at the commit point for good in 11 of 12 runs at
+    the rover's settings and 2 of 12 at the simulator profile (view rule on; off: 12 of 12 pass):
+    the stretch beside the box was seen on the approach more than 30 s before, and from the wait
+    point and the commit point the camera does not see it again. With `borrow_view_memory_s` 150 s
+    (longer than the wait limit and the approach) 12 of 12 pass at both settings. Not changed (D17's
+    parameter, the user's decision): the lead's choice, see D19 and Limits.
+
 ## Limits
 
 - Static obstacles only; there is no model of oncoming traffic. With D17
@@ -1974,11 +2171,31 @@ optimisation.
 - A cell marked at the view's edge close beside the nose cannot be cleared
   from the stand (outside the camera's view, or behind -inf rays): the rover
   stood 23 s until Nav2's BackUp (round 5, one run).
-- A wait (D18) lasts only until Nav2's progress checker fails (0.5 m in 10 s);
-  after the path restart the wait is not taken again and the rover drives on
-  past the wait point to the close stop, where no pass fits (round 5, bct1).
-  Not built: a wait that counts as progress, and no driving past the wait
-  point without a confirmed pass or a free lane (lead's proposal).
+- A wait (D18) lasted only until Nav2's progress checker failed (0.5 m in 10 s),
+  and after the path restart the wait was not taken again (round 5, bct1):
+  settled by D19 in the closed loop (simulator open). What D19 does not
+  cover: a known block older than `borrow_block_memory_s` (30 s) when the
+  next path comes, or one whose place the new path does not run over (a route
+  in another lane, a path in another frame), is found again by the plans as
+  before D19, with the cap of rule A (the rover stops at the wait point if it
+  can still stop there, else as before); a wait at the lane edge for the view
+  (D17) is counted only within one path (it is no known block: the borrow has
+  started); the reason of the 107 is in the controller server's log, not in
+  the NavigateToPose result.
+- D19's cap changes the approach to every block that is found while the
+  rover can still stop at its wait point: the rover brakes for the wait
+  point instead of the close stop until the confirmation (1.0 s). At the
+  rover's settings (0.30 m/s, no stop approach) that changes nothing but the
+  stop point, at the simulator's profile it can lower the speed at the
+  confirmation (the stop approach: the last 0.5 m before a stop at 0.30 m/s);
+  Test results of D19 for what it changed.
+- D19 lets a wait last up to `borrow_wait_limit_s` (120 s), the view rule's
+  memory is 30 s: after a longer wait the pass mostly stops at the lane edge
+  and stays there until the limit (closed loop, Findings 21 (d)); the
+  lead's choice (D19).
+- Why bct1's pass did not start for 3.8 s after the oncoming box went is not
+  known: the model starts it within 0.5 s whenever the box's cells leave the
+  costmap (Findings 21 (b)); the simulator check after D19 records it.
 
 ## Simulator checks (written, not run)
 
@@ -2108,6 +2325,61 @@ Left out, not needed for a first check at the rover's speed:
 Not needed any more: a speed limit action (the speed profile is a session key),
 and "the stop against version 1's stop point" (`clearance_at` and
 `forward_after_stop` hold the stop as `stop_for_box` does).
+
+### Simulator checks after D19 (the wait holds): what to run and watch (written, not run)
+
+Main tree with D19 (`wip/wait-hold` merged), lane borrowing on, simulator profile, D17 on.
+
+1. Before judging, in the session log: the launch line "lane_controller:=frenet: the lane tree
+   drives with FollowLane, lane_goal_checker and lane_progress_checker (...); free space keeps
+   FollowPath and progress_checker"; the controller server's "Created progress_checker :
+   lane_progress_checker of type frenet_pursuit_controller::LaneWaitProgressChecker" beside
+   `progress_checker` of type `nav2_controller::SimpleProgressChecker`; the checker's line
+   "lane_progress_checker: Nav2's progress check (0.50 m within 10.0 s), and a wait of the lane
+   controller before a blocked lane counts as progress"; FollowLane's configure line ends "...
+   waiting 0.85 m before the obstacle (where a pass can still start) for at most 120 s (counted as
+   progress), a known blockage kept over new paths for 30 s". A lane goal that fails at once with
+   "FollowPath called with progress_checker name ... which does not exist" means the tree copies
+   were not rewritten (launch).
+2. `both_lanes_blocked_then_clear`, three runs, with the full probe (the local costmap and /scan
+   recorded): the wait line in J2's turn (gap about 2.4 m), the stand at the wait point (base_link
+   1.12-1.15 m before the box's near face), the oncoming box taken away after 5 s, then "the wait
+   before the obstacle ends: a pass is possible, passing" and the borrow line within about 0.5 s
+   (model: 0.03-0.50 s), the pass from the wait point (base_link within 0.02 m of where it stood),
+   the goal without a BackUp. No "Failed to make progress" anywhere. If no pass line comes within
+   1 s of the removal (bct1's step 1): bring back the time at which the box's lethal cells left the
+   local costmap, the /scan ranges at the box's bearings before and after the removal (finite,
+   NaN, +inf; beyond 3.0 m), and FollowLane's plan debug lines of that time ("none valid: lane
+   centre plan", the counts); the model gives the start within one costmap update when the rays
+   clear and never when they do not (design Findings 21 (b)).
+3. Rule B, a long wait (a copy of `both_lanes_blocked_then_clear` whose trigger is `stand_still:
+   40.0`, act timeout 240 s): no "Failed to make progress"; FollowLane INFO "lane blocked,
+   waiting before the obstacle for 10 s (counted as progress for at most 120 s)" and again at 40 s;
+   after the removal the pass starts from the wait point, and with the view rule's memory of 30 s
+   it may then stop at the lane edge ("moving out up to the lane edge only", "waiting at the lane
+   edge") and stay there: the model gives that in 2 of 12 runs at the simulator profile (11 of 12 at
+   the rover's settings), 0 with `borrow_view_memory_s` 150 (design Findings 21 (d)). Bring back
+   which.
+4. Rule B, the limit (a copy of `both_lanes_blocked` or of the then-clear file in which no box is
+   taken away, act timeout 240 s, `goal: aborted`): the stand at the wait point, no "Failed to make
+   progress", at 120 s after the stand the controller server's ERROR "FollowLane: the lane has been
+   blocked for ... s: the rover has waited 120 s (borrow_wait_limit_s 120 s) before the obstacle,
+   ... the goal ends here", NavigateToPose aborted with error code 107, no Wait or BackUp after it
+   (the lane trees do not retry 107), the rover standing at the wait point (no creep, corners
+   within 0.19 m).
+5. Rule A, a path sent again during the wait (by hand while the rover waits in run 4: the same goal
+   sent again): FollowLane INFO "a new path over the blockage known from before (last found ... s
+   ago, ...): it is not driven past"; the rover does not move (base_link within 0.005 m).
+6. Unchanged: `stop_for_box` (borrowing off: the stop and Nav2's recovery as before),
+   `stop_for_box_abort` (the goal aborted after Nav2's retries with 105, as before: a close stop
+   is no wait), `no_pass_in_junction`, `no_pass_near_goal` (no wait line, the close stop as
+   before), `both_lanes_blocked` (as in round 5). The passes `pass_box_on_arc`,
+   `pass_box_on_straight`, `pass_box_on_right_curve`, `pass_box_at_lane_edge`,
+   `oncoming_box_during_pass`: as before; the approach is now capped at the wait point until the
+   block is confirmed (DEBUG plan line "block not confirmed yet: approach capped at the wait point"),
+   so at the simulator profile the speed at the confirmation can be lower (the stop approach's
+   0.30 m/s instead of 0.50 m/s) where the confirmation comes within 0.5 m of the wait point: bring
+   back the speed at the borrow start and the gap to the box then.
 
 ### Simulator checks after D18 (waiting where a pass can still start): what to run and watch (written, not run)
 
