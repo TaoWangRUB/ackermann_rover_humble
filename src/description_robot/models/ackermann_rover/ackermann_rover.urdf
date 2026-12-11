@@ -114,12 +114,19 @@
     <limit lower="-1e16" upper="1e16" effort="100" velocity="100"/>
     <dynamics damping="0.0" friction="0.0"/>
   </joint>
+  <!-- Steering joints with a hobby servo speed, 5 rad/s at the wheel (velocity
+       limit here). Lead's
+       estimate of 2026-12-11, not measured on the rover, 0.13 s per 60 deg
+       at the horn (Power HD-1810MG datasheet 0.16 s at 4.8 V and 0.13 s at
+       6.0 V; Traxxas 2080 0.11 s; EMAX ES08MA II 0.12 or 0.10 s) = 8.1 rad/s,
+       times 0.76 for the linkage (horn about +-45 deg to wheels +-0.6 rad),
+       times 0.8 under load. Before 2026-12-11 the limit was 1 rad/s. -->
   <joint name="$(arg ns)/front_left_wheel_steering_joint" type="revolute">
     <origin xyz="${wheel_base} ${wheel_separation/2} 0" rpy="0 0 0"/>
     <parent link="$(arg ns)/base_link"/>
     <child link="$(arg ns)/front_left_wheel_steering_link"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-0.6" upper="0.6" effort="25" velocity="1"/>
+    <limit lower="-0.6" upper="0.6" effort="25" velocity="5"/>
   </joint>
 
   <link name="$(arg ns)/front_left_wheel_steering_link">
@@ -176,7 +183,7 @@
     <child link="$(arg ns)/front_right_wheel_steering_link"/>
     <origin xyz="${wheel_base} ${-wheel_separation/2} 0" rpy="0 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-0.6" upper="0.6" effort="25" velocity="1"/>
+    <limit lower="-0.6" upper="0.6" effort="25" velocity="5"/>
   </joint>
 
   <link name="$(arg ns)/front_right_wheel_steering_link">
@@ -479,22 +486,43 @@
       <p_gain>10.0</p_gain>
     </plugin>
 
-    <!-- Steering position controllers (PX4 gz_bridge sends servo commands here) -->
+    <!-- Steering position controllers (PX4 gz_bridge sends servo commands here).
+         A servo held by a force PID. Inertia about the steering axis about
+         2.2e-5 kg m2 (steering link 1.8e-6 + wheel 2.04e-5), physics step 1 ms.
+         P 30 and D 0.02 give P dt2 / I = 1.35 and D dt / I = 0.9, inside the
+         stable range of the explicit step (P dt2 / I below 4 - 2 D dt / I =
+         2.2) at a damping ratio of about 0.4. While the rover rolls a torque
+         of about 0.18 N m holds the joint back on the side it came from (P 30
+         alone left 0.006 rad, the old P 10 0.010 to 0.015 rad, plant3 and mode1,
+         2026-12-11). A fast, small I term takes it, 200 capped at 0.25 N m (an
+         I of 10 capped at 0.1 was too slow). cmd_max 3 N m caps the torque. The speed (5 rad/s) is the joint velocity limit above. The
+         velocity-command mode (use_velocity_commands) was tried first and left
+         the joints up to 0.25 rad off the command when PX4's command reversed
+         quickly (mode1, 2026-12-11). No colons in comments here, because launch
+         reads the expanded model text as YAML. -->
     <plugin filename="gz-sim-joint-position-controller-system"
             name="gz::sim::systems::JointPositionController">
       <joint_name>$(arg ns)/front_left_wheel_steering_joint</joint_name>
       <sub_topic>servo_0</sub_topic>
-      <p_gain>10</p_gain>
-      <i_gain>0</i_gain>
-      <d_gain>0</d_gain>
+      <p_gain>30</p_gain>
+      <i_gain>200</i_gain>
+      <d_gain>0.02</d_gain>
+      <i_max>0.25</i_max>
+      <i_min>-0.25</i_min>
+      <cmd_max>3.0</cmd_max>
+      <cmd_min>-3.0</cmd_min>
     </plugin>
     <plugin filename="gz-sim-joint-position-controller-system"
             name="gz::sim::systems::JointPositionController">
       <joint_name>$(arg ns)/front_right_wheel_steering_joint</joint_name>
       <sub_topic>servo_0</sub_topic>
-      <p_gain>10</p_gain>
-      <i_gain>0</i_gain>
-      <d_gain>0</d_gain>
+      <p_gain>30</p_gain>
+      <i_gain>200</i_gain>
+      <d_gain>0.02</d_gain>
+      <i_max>0.25</i_max>
+      <i_min>-0.25</i_min>
+      <cmd_max>3.0</cmd_max>
+      <cmd_min>-3.0</cmd_min>
     </plugin>
     </xacro:if>
   </gazebo>
