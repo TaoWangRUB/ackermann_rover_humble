@@ -1849,9 +1849,10 @@ optimisation.
 - D17 with the depth camera's +-40 degrees: on the forward lane's half
   circles the stretch comes into view only in the last centimetres before the
   commit point (heading about +3 degrees, closed loop); with the circle the
-  rover waited there in some runs (Findings 16). Measured in the model only;
-  the simulator waited twice with the circle (tasks 5.7) and has not run the
-  footprint's area. A camera mounted or aimed otherwise, or a lane curving
+  rover waited there in some runs (Findings 16). The simulator waited twice
+  with the circle (tasks 5.7); on the footprint's area it saw the stretch
+  about 1 s after stopping the move out at the lane edge and passed (2 of 2,
+  round 5). A camera mounted or aimed otherwise, or a lane curving
   more sharply, can leave the rover waiting at the lane edge until Nav2's
   progress checker ends the goal.
 - D17 checks the footprint's area at the poses of the stretch, 0.05 m apart:
@@ -1919,8 +1920,8 @@ optimisation.
   stop where it stands, which the plant cannot hold at speed: a last net,
   not a guarantee.
 - Costmap memory: beside the box the camera cannot see it (forward view),
-  and closer than 0.3 m it cannot see it either (the lead's measurement at
-  the stop, Context). During a pass the plan relies on the local costmap's
+  and closer than its least depth it cannot see it either (0.3 m measured at
+  the stop, Context; 0.15 m since e996ec8). During a pass the plan relies on the local costmap's
   memory of the box. A costmap clear while the rover is beside the box
   removes the box, and the next plan sees a free own lane and returns into
   it. No workaround in the plugin; the recoveries are being changed
@@ -1929,8 +1930,8 @@ optimisation.
   version 1's stop (every candidate is in contact at its first pose); Nav2's
   progress checker then ends the attempt and the recovery (wait, or back up)
   takes over. No special rule (lead's decision); documented by its test.
-- The footprint (D6, 2026-12-11) is untested on the rover and in the
-  simulator. The rover runs the same parameter files, so on the rover too
+- The footprint (D6, 2026-12-11) is checked in the simulator (round 5,
+  Simulator checks), not on the rover. The rover runs the same parameter files, so on the rover too
   both costmaps, the collision monitor's approach, the behaviours (BackUp,
   DriveOnHeading) and FollowLane change from the padded 0.22 m circle to the
   outline grown by 0.05 m: the rover stops with its nose further from an
@@ -1963,8 +1964,21 @@ optimisation.
   footprint's corners (Findings 19).
 - The closed-loop plant was measured at 0.30 m/s; the numbers at 2.0 m/s
   are provisional.
-- The simulator has not been run with D17, nor with the pass speed 0.50 m/s
-  (D16 with D15 off was run, 2026-12-10, tasks 5.5).
+- D17, the pass speed 0.50 m/s, the footprint and D18 ran in the simulator
+  (tasks 5.7 to 5.9, round 5), most runs at indicative real-time factors.
+- Crossing objects (round 5, lane borrowing off): FollowLane stops for an
+  object entering from the side only once it is inside the footprint's path,
+  0.4 to 0.5 m ahead at 2 m/s in two of four runs: hard stops, pitch up to
+  7.85 deg, yaw swings that put a corner 1 to 4 mm past 0.19 m
+  (fix-blind-zone-hold, In the simulator).
+- A cell marked at the view's edge close beside the nose cannot be cleared
+  from the stand (outside the camera's view, or behind -inf rays): the rover
+  stood 23 s until Nav2's BackUp (round 5, one run).
+- A wait (D18) lasts only until Nav2's progress checker fails (0.5 m in 10 s);
+  after the path restart the wait is not taken again and the rover drives on
+  past the wait point to the close stop, where no pass fits (round 5, bct1).
+  Not built: a wait that counts as progress, and no driving past the wait
+  point without a confirmed pass or a free lane (lead's proposal).
 
 ## Simulator checks (written, not run)
 
@@ -1978,6 +1992,75 @@ box). Every limit says in the file where it comes from. They run at the rover's
 speed (0.30 m/s, where the approach budget fits everywhere); at 2.0 m/s with D11
 and D13 the pass needs a checked length of at least 1.6 m (Approach budget), and
 the simulator's file gives 2.2 m, but no scenario is written for that yet.
+
+### Simulator round 5 (2026-12-11): results and findings
+
+Main tree at b68b52c (footprint, view rule on the footprint's area and on by default, D18,
+`pass_clearance_m` 0.10), camera with depth from 0.15 m (e996ec8) for the lane-borrow runs,
+simulator profile (2 m/s). Notes and evidence: the lead's scratchpad `step11/accept5a/`,
+`accept5a2/` (lane borrowing off) and `accept5b/` (on). Validity by the story real-time factor
+(RTF): 0.40 or more valid, 0.30 to 0.40 indicative, below 0.30 not valid (laptop on a 45 W
+source, add-driving-scenarios, Simulator results). Gap = base_link to the box's near face in lane
+metres; clearance = the body's.
+
+| scenario | runs: RTF, validity | verdicts | key numbers |
+|---|---|---|---|
+| `pass_box_on_arc` | 0.449 valid; 0.292 not valid | PASS, PASS | "moving out up to the lane edge only", then "has been seen" 1.14 / 0.95 s later, no stand; clearance 0.197 / 0.196 m; corner left 0.483 / 0.484 (limit 0.54); speed outside the lane at most 0.508 m/s |
+| `pass_box_on_straight` | 0.495 valid; 0.358 indicative | PASS, PASS | wait line in J2's turn at 0.98 m/s, never stood (least 0.30 m/s), pass 1.8 / 1.6 s later at gap 1.57 / 1.60 m; no give-up; clearance 0.181 / 0.179 m; corner left 0.479 (0.59) |
+| `both_lanes_blocked_then_clear` | 0.315, 0.307, 0.321, all indicative | FAIL (bct1), PASS, PASS | stood at gap 1.127 / 1.138 / 1.150 m (body 0.89-0.91 m from the box); bct2 / bct3: pass from standstill 0.44 / 0.39 s after the oncoming box went, clearance 0.191 / 0.186 m, corner left 0.524 / 0.517 (0.59), no BackUp |
+| `both_lanes_blocked` | 0.427 valid; 0.369 indicative | PASS, PASS | wait line while still coming; stood at gap 1.141 / 1.144 m, `clearance_at` 0.827 / 0.830 (0.95), corners at most 0.097 m; on 0.55 / 0.51 s after the boxes went |
+| `pass_box_on_right_curve` | 0.333 indicative | PASS | clearance 0.111 m (expected about 0.15); base_link at most d +0.306 against the planned +0.40; corner left 0.427 (0.59) |
+| `pass_box_at_lane_edge` | 0.513 valid | PASS | "has been seen" 0.32 s after the lane-edge line; clearance 0.206 m; corner left 0.334 (0.39) |
+| `no_pass_in_junction` / `no_pass_near_goal` | 0.510 valid / 0.302 indicative | PASS / PASS | no wait line; the close stop, nose 0.196 / 0.182 m (0.25) |
+| `follow_slow_box` (borrowing off) | 0.299 not valid; 0.371 indicative | PASS, PASS | past the car in bay P1 at 1.83 / 1.98 m/s, no stand, clearance 0.178 / 0.174 m, no BackUp |
+| `crossing_box_behind_parked` (off) | 0.474 valid; 0.327 indicative | FAIL corner right 0.1943 > 0.19, PASS | stood 1.6 / 1.8 s beside bay P1 for the walker, not the car; clearance to the parked van 0.095 / 0.124 m |
+| stops before a box (off, old camera; `stop_for_box`, `box_appears_after_curve` x2, `box_ahead_brakes` x2, `stop_for_box_abort`) | 0.23-0.47, 2 valid | see add-driving-scenarios | nose 0.158 to 0.216 m from the box (model 0.15 to 0.19; the circle 0.09 to 0.13) |
+
+PX4 SITL with the timer fix: 34 arms over the round, no failure.
+
+Findings (measured unless marked):
+- The parked car in bay P1 is driven past without a stand (`follow_slow_box` 2 of 2, neither
+  valid by RTF); with the circle the rover stood beside it (Findings 18).
+- No pass was given up on the straight (2 of 2; last night 1 of 4). Body clearance in the passes
+  0.18 to 0.21 m, but 0.111 m on the right curve (one indicative run): base_link reached d +0.306
+  against the planned +0.40 (last night, circle: 0.143 m at d +0.362). Why it stayed inside the
+  planned offset is not analysed.
+- The view rule on the left curve: the move out stops at the lane edge, the stretch is seen
+  about 1 s later and the pass goes on without a stand (2 of 2, one valid); with the circle it
+  waited for good (tasks 5.7).
+- The wait point: both lanes blocked, the rover stands 1.14 m before the boxes (2 of 2; model
+  1.147-1.167 m). Then clear: 2 of 3 pass from the wait point. The failure, bct1 (sim s): 285.93
+  wait line; 289.20 stood at gap 1.127 m; 294.20 oncoming box taken away; no pass line, "obstacle
+  on the trajectory" every 2 s; 298.00 "Failed to make progress" (8.8 s after the stand; the
+  checker wants 0.5 m in 10 s), Wait 5 s; 303.10 on at 0.31 m/s in its lane, no wait line; 305.31
+  stood at gap 0.419 m (clearance 0.181 m), where no pass fits; three BackUps of 0.32 m with
+  re-approaches to gap 0.40-0.44 m and stands of about 24 s; 378.36 goal aborted after 6
+  recoveries; the body never left its lane (corner left at most 0.134 m). The lead's reading, two
+  design gaps: (a) Nav2's progress checker ends a wait after about 10 s, so a wait for an
+  oncoming obstacle can last only that long; (b) after the path restart the wait state is reset
+  (code read: `waiting_` resets with a new path) and the rover drives on past the wait point
+  while the block is confirmed again, to where no pass fits. Not measured: why no pass was found
+  in the 3.8 s from the removal to the checker's failure (light probe, no costmap recorded; in
+  bct2 and bct3 the box's cells went in the first costmap update, +0.41 / +0.59 s). The lead's
+  proposed rule, NOT built: the rover never passes the wait point without a confirmed pass or a
+  free lane, and a wait counts as progress up to a limit.
+- A wait line in J2's turn in the single-box passes on the straight (2 of 2): "no pass possible
+  now: waiting 0.85 m before it" at 0.98 m/s about 2.4 m before the box; the rover slows (0.50,
+  then 0.30 m/s) and the wait ends with "a pass is possible, passing" 1.6 to 1.8 s later; it
+  never stands. Check item 5 of "after D18" expected no wait line here; why the extra plan found
+  no pass in the turn is not analysed.
+- The slow-down from 2.0 to 1.0 m/s before J2 in the laps is FollowLane's junction speed
+  (`cmd_vel_nav` falls 2.0 -> 1.0 m/s in the turn, the morning laps included); the collision
+  monitor only trims it (0.04 to 0.2 s at 0.75 to 0.83 of its input, set off by markers 19 / 20).
+  Recomputed by the agent on the recorded scans and commands (the method reproduces the monitor's
+  outputs): the old 16-gon (r 0.23 m) slows about as often (lap 3, valid: 7 of 60 inputs against
+  the rectangle's 8; lap 4, indicative: 25 of 114 against 16) and as much or more in 7 of 11
+  events: the new shape does not cause the slow-down.
+
+Scenario limits after the round: `stop_for_box` `clearance_at` 0.20 -> 0.27 m (the largest nose
+gap of the round, 0.216 m, plus one 0.05 m cell, rounded up to the centimetre; 0.20 m was the
+designed 0.15 m plus one cell). Open for the lead, not changed: `tilt_deg` 5 and the corner
+offsets 0.19 m that the crossing scenarios failed (add-driving-scenarios, Simulator results).
 
 ### Simulator checks: what the runner got
 
