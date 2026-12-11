@@ -684,9 +684,9 @@ and only if the obstacle came into view while the body was still in its lane. D1
    the costmap footprint's area where base_link stood at the scan's stamp count as seen too (the
    rover's own place is free; until 2026-12-11 the cells under the footprint's circumscribed
    circle, which claimed cells beside the rover that no scan had seen). A cell
-   counts as seen for `borrow_view_memory_s` (30 s; the design already relies on the costmap's
-   unlimited memory of free space and of the box beside the rover, static world; longer than a
-   wait at the lane edge should last). The memory is a fixed window of n x n slots (n = the
+   counts as seen for `borrow_view_memory_s` (150 s since D19, 30 s before; the design already
+   relies on the costmap's unlimited memory of free space and of the box beside the rover, static
+   world; at least the wait limit `borrow_wait_limit_s`, D19). The memory is a fixed window of n x n slots (n = the
    costmap's width in cells, 160 for the 8 m rolling window), a cell (i, j) kept in slot
    (i mod n, j mod n) with its own indices: it follows the rover with no copying and no
    allocation after configure. Cost of one scan (640 rays that all reach 2.5 m, the most cells,
@@ -918,8 +918,8 @@ parts in `FrenetPursuit` (library, ROS-free):
    INFO "a new path over the blockage known from before (...): it is not driven past" or "the
    blockage known from before is dropped (...)".
    Why 30 s: the memory must cover the gap between two paths (the lane trees' 5 s Wait, the
-   reversible tree's BackUp, a goal sent again by hand); 30 s is the design's horizon of a static
-   world already (`borrow_view_memory_s`); a block remembered too long costs nothing but one plan,
+   reversible tree's BackUp, a goal sent again by hand) with a margin; it is not tied to the
+   view rule's memory (150 s, below); a block remembered too long costs nothing but one plan,
    which finds the lane free and ends it.
 
 **Rule B: waiting counts as progress, up to a limit.** While the rover stands held at a wait point
@@ -963,20 +963,23 @@ Chosen: **a progress checker of our own and no change to the lane trees.**
   FollowPath BT node has no message output; the words are in the controller server's ERROR line
   (`/rosout`). Carrying them into the NavigateToPose result (the navigator NavigateToPoseWithErrorMsg
   reads `*_error_msg` from the blackboard) would need a BT node of our own: open.
-- **Limit 120 s**, the lead's default, kept. The scenarios do not argue for another value (their
-  acts time out after 180 s, their waits last 3 to 5 s), but the code does in one respect: the
-  view rule's memory (`borrow_view_memory_s`, 30 s, D17) is shorter than the limit. After a wait
-  of more than about 30 s at the wait point the stretch beside the obstacle, seen on the approach,
-  counts as unseen again, and from the wait point and the commit point the camera does not see it
-  again: in the closed loop, after 40 s at the wait point on the simulator's geometry (top straight
-  after J2), the pass stopped at the lane edge for good in 11 of 12 runs at the rover's settings and
-  2 of 12 at the simulator's profile (Findings 21 (d)); with `borrow_view_memory_s` 150 s in none.
-  So with the view rule on, a wait that counts as progress beyond about 30 s mostly ends at the
-  lane edge and then at the limit. The lead's choice, not made here: a view memory at least the
-  limit plus the approach (150 s; the static-world assumption then spans 2.5 minutes), or a limit
-  near the memory (about 30 s), or both as they are. A known block is kept 30 s between paths. 0
+- **Limit 120 s**, the lead's default. The scenarios do not argue for another value (their acts
+  time out after 180 s, their waits last 3 to 5 s). A known block is kept 30 s between paths. 0
   switches rule B off: a wait is no progress (Nav2's 10 s rule ends it, as before) and FollowLane
   ends nothing; rule A stays.
+- **The view rule's memory outlasts the longest wait (lead's decision, 2026-12-11):
+  `borrow_view_memory_s` 150 s** (the wait limit 120 s plus 30 s; 30 s before), in the plugin's
+  default, `config/follow_lane.yaml` and the camera model. Why: the stretch beside the obstacle is
+  seen on the approach, and from the wait point and the commit point the camera does not see it
+  again; with the old 30 s memory a wait longer than about 30 s ended in a pass that stopped at the
+  lane edge for good (closed loop, 40 s at the wait point on the simulator's geometry: 11 of 12
+  runs at the rover's settings, 2 of 12 at the simulator's profile; Findings 21 (d)); with 150 s
+  every run passes (gate `LongWaitEndsInAPassWithTheView`). A memory shorter than the wait limit is
+  a configuration FollowLane warns about at configure (with lane borrowing, the view rule, the wait
+  and the limit on). Reason the longer memory is acceptable: the stack has no model of oncoming
+  traffic yet (a known gap with its own scenario), and the memory concerns static space seen
+  before, so 150 s adds no new kind of risk today; when oncoming traffic is handled, the memory is
+  revisited together with it.
 
 Where it holds: the rover runs the same files and plugins as the simulator; the wait's time is the
 node clock (sim time in the simulator, wall time on the rover).
@@ -2001,14 +2004,15 @@ optimisation.
     (c) The wait line in J2's turn of bct1 (gap 2.41 m) is the wait, correctly: the model takes the
     wait point at gap 2.30 m (rover, 0.30 m/s) and 2.42 to 2.49 m (simulator profile, 0.50-0.59
     m/s) on the same geometry, both lanes blocked.
-    (d) **A wait longer than the view rule's memory (30 s) leaves the pass at the lane edge**: with
+    (d) **A wait longer than the view rule's memory (then 30 s) left the pass at the lane edge**: with
     the oncoming box taken away after 40 s at the wait point (possible since D19 counts the wait as
     progress), the pass starts at once but stops at the commit point for good in 11 of 12 runs at
     the rover's settings and 2 of 12 at the simulator profile (view rule on; off: 12 of 12 pass):
     the stretch beside the box was seen on the approach more than 30 s before, and from the wait
     point and the commit point the camera does not see it again. With `borrow_view_memory_s` 150 s
-    (longer than the wait limit and the approach) 12 of 12 pass at both settings. Not changed (D17's
-    parameter, the user's decision): the lead's choice, see D19 and Limits.
+    (longer than the wait limit and the approach) 12 of 12 pass at both settings. Settled by the
+    lead's decision (D19): the memory is 150 s since, with a warning at configure when it is shorter
+    than the wait limit; the 40 s case is a regular gate (`LongWaitEndsInAPassWithTheView`).
 
 ## Limits
 
@@ -2020,7 +2024,7 @@ optimisation.
 - What "seen" (D17) does not cover: obstacles low enough to stay under the
   scan plane (one plane, about 0.22 m high) and anything the scan cannot
   return; traffic or anything that enters seen space from outside the
-  camera's view within the memory (30 s: a static world is assumed); the way
+  camera's view within the memory (150 s since D19: a static world is assumed); the way
   back into the own lane, which is still planned on the costmap alone.
 - The seen space and the costmap are fed differently: every scan is marked
   in the next control cycle, the costmap marks the newest scan at its own
@@ -2189,10 +2193,11 @@ optimisation.
   stop point, at the simulator's profile it can lower the speed at the
   confirmation (the stop approach: the last 0.5 m before a stop at 0.30 m/s);
   Test results of D19 for what it changed.
-- D19 lets a wait last up to `borrow_wait_limit_s` (120 s), the view rule's
-  memory is 30 s: after a longer wait the pass mostly stops at the lane edge
-  and stays there until the limit (closed loop, Findings 21 (d)); the
-  lead's choice (D19).
+- D19 lets a wait last up to `borrow_wait_limit_s` (120 s); the view rule's
+  memory is 150 s since (it was 30 s, after which a long wait ended at the
+  lane edge for good, Findings 21 (d)); a static world is assumed for that
+  long, and there is no model of oncoming traffic yet: the memory is to be
+  revisited with it.
 - Why bct1's pass did not start for 3.8 s after the oncoming box went is not
   known: the model starts it within 0.5 s whenever the box's cells leave the
   costmap (Findings 21 (b)); the simulator check after D19 records it.
@@ -2355,11 +2360,11 @@ Main tree with D19 (`wip/wait-hold` merged), lane borrowing on, simulator profil
 3. Rule B, a long wait (a copy of `both_lanes_blocked_then_clear` whose trigger is `stand_still:
    40.0`, act timeout 240 s): no "Failed to make progress"; FollowLane INFO "lane blocked,
    waiting before the obstacle for 10 s (counted as progress for at most 120 s)" and again at 40 s;
-   after the removal the pass starts from the wait point, and with the view rule's memory of 30 s
-   it may then stop at the lane edge ("moving out up to the lane edge only", "waiting at the lane
-   edge") and stay there: the model gives that in 2 of 12 runs at the simulator profile (11 of 12 at
-   the rover's settings), 0 with `borrow_view_memory_s` 150 (design Findings 21 (d)). Bring back
-   which.
+   after the removal the pass starts from the wait point and goes on without staying at the lane
+   edge (`borrow_view_memory_s` 150 s; with the old 30 s the model stood at the lane edge for good
+   in 2 of 12 runs at the simulator profile, Findings 21 (d)). A stand at the lane edge ("waiting
+   at the lane edge") is the case to bring back. Before judging, FollowLane must not warn that
+   "borrow_view_memory_s ... is shorter than borrow_wait_limit_s".
 4. Rule B, the limit (a copy of `both_lanes_blocked` or of the then-clear file in which no box is
    taken away, act timeout 240 s, `goal: aborted`): the stand at the wait point, no "Failed to make
    progress", at 120 s after the stand the controller server's ERROR "FollowLane: the lane has been

@@ -148,10 +148,16 @@ controller_server:
       borrow_view_max_range_m: 2.5  # rays mark at most this far from the sensor (the local
                                     # costmap's obstacle_max_range: beyond it an obstacle would not
                                     # be in the costmap, so the space does not count as seen)
-      borrow_view_memory_s: 30.0    # a cell counts as seen this long after a scan saw it (static
-                                    # world, longer than a wait at the lane edge should last; does
-                                    # not cover something that enters seen space from outside the
-                                    # camera's view)
+      borrow_view_memory_s: 150.0   # a cell counts as seen this long after a scan saw it (static
+                                    # world; does not cover something that enters seen space from
+                                    # outside the camera's view). At least borrow_wait_limit_s
+                                    # (below; the plugin warns at configure when it is shorter): a
+                                    # wait of up to the limit must be able to end in a pass whose
+                                    # move out beside the obstacle was seen on the approach;
+                                    # shorter, the pass stops at the lane edge for good (design
+                                    # D19, Findings 21). 150 s = the wait limit 120 s + 30 s. The
+                                    # stack has no model of oncoming traffic yet; when it gets one
+                                    # this memory is revisited with it
       borrow_view_beyond_contact_m: 0.29  # the stretch that must have been seen ends this far
                                     # beyond the own lane's first contact (the costmap footprint's
                                     # front, 0.237 m + footprint_padding 0.05 m: base_link abreast
@@ -175,10 +181,11 @@ controller_server:
                                     # "the lane has been blocked for ... s" (FOLLOW_PATH error
                                     # 107, not retried by the lane trees), the rover standing.
                                     # 0: a wait is no progress (Nav2's 10 s rule ends it), and
-                                    # FollowLane ends nothing (design D19). Longer than
-                                    # borrow_view_memory_s: after a wait of more than that the
-                                    # space beside the obstacle counts as unseen again, and the
-                                    # pass may then stop at the lane edge (design Findings 21)
+                                    # FollowLane ends nothing (design D19). Not longer than
+                                    # borrow_view_memory_s (above; warned at configure): after a
+                                    # wait longer than the memory the space beside the obstacle
+                                    # counts as unseen again, and the pass stops at the lane edge
+                                    # (design Findings 21)
       borrow_block_memory_s: 30.0   # what is known about a blockage (its place, since when, the
                                     # wait) outlives the path and the controller server's reset
                                     # after a goal: a new path over that place takes it over if

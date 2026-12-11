@@ -198,7 +198,9 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
   // camera's scan); empty: no rule (design D17).
   view_scan_topic_ = declareAndGet(node, p + "borrow_view_scan_topic", std::string("/scan"));
   view_max_range_m_ = declareAndGet(node, p + "borrow_view_max_range_m", 2.5);
-  view_memory_s_ = declareAndGet(node, p + "borrow_view_memory_s", 30.0);
+  // At least the wait limit (D19): the space beside the obstacle seen on the approach must still
+  // count as seen when a wait of up to borrow_wait_limit_s ends in a pass (warned at configure).
+  view_memory_s_ = declareAndGet(node, p + "borrow_view_memory_s", 150.0);
   lb.view_beyond_contact_m = declareAndGet(node, p + "borrow_view_beyond_contact_m",
       lb.view_beyond_contact_m);
   lb.view_stop_margin_m = declareAndGet(node, p + "borrow_view_stop_margin_m",
@@ -225,6 +227,15 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
   if (!(lb.wait_limit_s >= 0.0) || !(lb.block_memory_s >= 0.0)) {
     throw std::runtime_error("FrenetPursuitController: " + p + "borrow_wait_limit_s and "
             "borrow_block_memory_s must not be negative");
+  }
+  if (lb.enabled && !view_scan_topic_.empty() && lb.wait_gap_m > 0.0 && lb.wait_limit_s > 0.0 &&
+    view_memory_s_ < lb.wait_limit_s)
+  {
+    RCLCPP_WARN(logger_, "%s: %sborrow_view_memory_s (%.0f s) is shorter than "
+      "borrow_wait_limit_s (%.0f s): after a wait longer than the memory the space beside the "
+      "obstacle seen on the approach counts as unseen again, and a pass that then starts may stop "
+      "at the lane edge for good; set the memory to at least the wait limit (default 150 s for "
+      "120 s)", plugin_name_.c_str(), p.c_str(), view_memory_s_, lb.wait_limit_s);
   }
   const std::string zones = declareAndGet(node, p + "no_borrow_zones", std::string(""));
   zones_frame_ = declareAndGet(node, p + "no_borrow_zones_frame", std::string(""));

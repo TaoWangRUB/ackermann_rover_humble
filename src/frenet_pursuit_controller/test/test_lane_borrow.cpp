@@ -5314,7 +5314,8 @@ struct LateStartTally
 /// left the controller's costmap, when the pass started, and what the plans between said.
 LateStartTally latePassStart(
   const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
-  const std::vector<unsigned> & seeds, bool clear_by_rays, bool view_rule, bool d19)
+  const std::vector<unsigned> & seeds, bool clear_by_rays, bool view_rule, bool d19,
+  double wait_s = kNaN)
 {
   LateStartTally tally;
   const BctCase c = bctCase();
@@ -5332,11 +5333,11 @@ LateStartTally latePassStart(
       // By hand: how long it stands before the box goes (LATE_WAIT_S; the scenario's 5 s), and
       // whether rays that read +inf clear (LATE_INF_CLEARS=0: they do not, as Nav2's obstacle
       // layer drops them without inf_is_valid, for a scan with no wall in range behind the box).
-      w.remove_after_wait_s = std::getenv("LATE_WAIT_S") ? std::atof(std::getenv("LATE_WAIT_S")) :
-        5.0;
+      w.remove_after_wait_s = !std::isnan(wait_s) ? wait_s :
+        (std::getenv("LATE_WAIT_S") ? std::atof(std::getenv("LATE_WAIT_S")) : 5.0);
       w.camera_params.inf_clears = !(std::getenv("LATE_INF_CLEARS") &&
         std::string(std::getenv("LATE_INF_CLEARS")) == "0");
-      // And the view rule's memory (LATE_VIEW_MEMORY_S; the plugin's 30 s).
+      // And the view rule's memory (LATE_VIEW_MEMORY_S; the plugin's 150 s, 30 s before D19).
       if (std::getenv("LATE_VIEW_MEMORY_S")) {
         w.camera_params.view_memory_s = std::atof(std::getenv("LATE_VIEW_MEMORY_S"));
       }
@@ -5420,6 +5421,19 @@ LateStartTally latePassStart(
 
 }  // namespace
 
+// A wait longer than the view rule's memory was before (30 s) ends in a pass (the memory, 150 s,
+// outlasts the wait limit, D19): the simulator's both_lanes_blocked_then_clear with the camera
+// model clearing by rays and the view rule, the oncoming box taken away after 40 s at the wait
+// point; every run passes from the wait point (with 30 s: 1 of 12, Findings 21 (d)).
+TEST(LaneBorrowWaitHold, LongWaitEndsInAPassWithTheView)
+{
+  const auto t = latePassStart("rover", [](unsigned seed, double period) {
+        return measuredPlant(seed, period);
+      }, {1u, 2u, 3u}, true, true, true, 40.0);
+  EXPECT_EQ(t.passed, t.runs);
+  EXPECT_EQ(t.pass_within_1s, t.runs);
+}
+
 // Why a pass may start late after the oncoming lane clears (simulator run bct1: no pass in the
 // 3.8 s from the oncoming box's removal to Nav2's progress failure), by hand: the scenario's
 // geometry with the camera model, the oncoming box taken away after 5 s at the wait point; its
@@ -5495,6 +5509,13 @@ TEST_F(LaneBorrowSimSpeed, WaitEndsAtTheLimitWithTheRoverStanding)
 TEST_F(LaneBorrowSimSpeed, CasesThatMustNotChange)
 {
   unchangedCases("sim", simSpeed, 0.50, 2.50, {1u, 2u});
+}
+
+TEST_F(LaneBorrowSimSpeed, LongWaitEndsInAPassWithTheView)
+{
+  const auto t = latePassStart("sim", simSpeed, {1u, 2u, 3u}, true, true, true, 40.0);
+  EXPECT_EQ(t.passed, t.runs);
+  EXPECT_EQ(t.pass_within_1s, t.runs);
 }
 
 TEST_F(LaneBorrowSimSpeed, DISABLED_LatePassStartAfterTheOncomingBoxGoes)

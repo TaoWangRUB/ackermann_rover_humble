@@ -56,7 +56,7 @@ struct CameraParams
   /// The seen space (the plugin's parameters): rays mark up to view_max_range_m, a cell counts as
   /// seen for view_memory_s, the footprint's circle, the costmap's cell size and window.
   double view_max_range_m{2.5};
-  double view_memory_s{30.0};
+  double view_memory_s{150.0};
   double resolution_m{0.05};
   int window_cells{160};
   /// A region the camera cannot see into (empty: none).

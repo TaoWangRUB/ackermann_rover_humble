@@ -1235,3 +1235,23 @@ TEST_F(PluginBorrowTest, NewPathKeepsTheWaitBeforeAKnownBlockage)
   EXPECT_EQ(log.count("the blockage known from before is dropped"), 0);
   EXPECT_EQ(log.count("a new path over the blockage known from before"), 1);
 }
+
+// D19: a view memory shorter than the wait limit is warned about at configure.
+TEST_F(PluginBorrowViewTest, WarnsWhenTheViewMemoryIsShorterThanTheWaitLimit)
+{
+  EXPECT_DOUBLE_EQ(node_->get_parameter("FollowLane.borrow_view_memory_s").as_double(), 150.0);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("FollowLane.borrow_wait_limit_s").as_double(), 120.0);
+  {
+    LogCapture log;
+    ctrl_->deactivate();
+    ctrl_->cleanup();
+    ctrl_->configure(node_, "FollowLane", tf_, costmap_);
+    EXPECT_EQ(log.count("is shorter than borrow_wait_limit_s"), 0);
+  }
+  node_->set_parameter(rclcpp::Parameter("FollowLane.borrow_view_memory_s", 30.0));
+  LogCapture log;
+  ctrl_->cleanup();
+  ctrl_->configure(node_, "FollowLane", tf_, costmap_);
+  ctrl_->activate();
+  EXPECT_EQ(log.count("borrow_view_memory_s (30 s) is shorter than borrow_wait_limit_s (120 s)"), 1);
+}

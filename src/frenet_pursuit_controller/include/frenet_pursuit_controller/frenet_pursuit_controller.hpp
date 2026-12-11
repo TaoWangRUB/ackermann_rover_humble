@@ -152,7 +152,7 @@ private:
   };
   std::string view_scan_topic_;
   double view_max_range_m_{2.5};
-  double view_memory_s_{30.0};
+  double view_memory_s_{150.0};
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
   std::mutex scan_mutex_;
   std::deque<QueuedScan> scan_queue_;
