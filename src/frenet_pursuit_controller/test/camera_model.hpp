@@ -51,7 +51,9 @@ struct CameraParams
   /// seen for view_memory_s, the footprint's circle, the costmap's cell size and window.
   double view_max_range_m{2.5};
   double view_memory_s{30.0};
-  double footprint_radius_m{obstacles::kRobotRadius};
+  /// The footprint's circumscribed radius, as the plugin takes it for the view (its farthest
+  /// vertex).
+  double footprint_radius_m{obstacles::circumscribedRadius()};
   double resolution_m{0.05};
   int window_cells{160};
   /// A region the camera cannot see into (empty: none).
@@ -59,6 +61,9 @@ struct CameraParams
   /// A variant of the view check (not the plugin's): a cell counts as under the footprint only if
   /// its centre lies inside the circle (the plugin: every cell the circle overlaps).
   bool cells_centre_in{false};
+  /// A variant of the view check (not the plugin's): the cells the footprint rectangle itself
+  /// overlaps at the pose's heading (the plugin: its circumscribed circle).
+  bool footprint_cells{false};
 };
 
 /// Distance along the ray (ox, oy) + t (dx, dy), t >= 0, to the rectangle, or +inf.
@@ -237,8 +242,22 @@ public:
   const frenet_pursuit_controller::SeenSpace & seenSpace() const {return seen_;}
 
   /// The view rule's check at time now: the cells under the footprint circle at (x, y) were seen.
-  bool inView(double x, double y, double now) const
+  bool inView(double x, double y, double now, double yaw = 0.0) const
   {
+    if (p_.footprint_cells) {
+      const obstacles::Rect fr = obstacles::footprintRect({x, y, yaw});
+      const double res = p_.resolution_m;
+      const double r = obstacles::circumscribedRadius();
+      for (double cx = (std::floor((x - r) / res) + 0.5) * res; cx <= x + r; cx += res) {
+        for (double cy = (std::floor((y - r) / res) + 0.5) * res; cy <= y + r; cy += res) {
+          const obstacles::Rect cell{cx, cy, 0.0, 0.5 * res, 0.5 * res};
+          if (obstacles::overlap(fr, cell) && !seen_.seen(cx, cy, now, p_.view_memory_s)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
     if (!p_.cells_centre_in) {
       return seen_.circleSeen(x, y, p_.footprint_radius_m, now, p_.view_memory_s);
     }

@@ -19,6 +19,7 @@
 #include "nav2_core/controller.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
+#include "nav2_costmap_2d/footprint.hpp"
 #include "nav2_costmap_2d/footprint_collision_checker.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "pluginlib/class_loader.hpp"
@@ -47,6 +48,32 @@ namespace
 
 // course -> odom: the course frame is turned by 20 degrees and moved.
 constexpr double kYaw = 20.0 * M_PI / 180.0;
+
+/// The local costmap's footprint and footprint_padding as the stack sets them
+/// (ackermann_nav2_bringup/config/nav2_params.yaml).
+struct StackFootprint
+{
+  std::string footprint;
+  double padding{0.0};
+};
+
+StackFootprint stackFootprint(const std::string & costmap = "/local_costmap/local_costmap")
+{
+  StackFootprint out;
+  const auto map = rclcpp::parameter_map_from_yaml_file(NAV2_PARAMS_FILE);
+  const auto it = map.find(costmap);
+  if (it == map.end()) {
+    return out;
+  }
+  for (const auto & p : it->second) {
+    if (p.get_name() == "footprint") {
+      out.footprint = p.as_string();
+    } else if (p.get_name() == "footprint_padding") {
+      out.padding = p.as_double();
+    }
+  }
+  return out;
+}
 constexpr double kTx = 1.5;
 constexpr double kTy = -1.0;
 
@@ -108,12 +135,17 @@ protected:
     costmap_->set_parameter(rclcpp::Parameter("global_frame", "odom"));
     costmap_->set_parameter(rclcpp::Parameter("robot_base_frame", "base_link"));
     costmap_->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
-    costmap_->set_parameter(rclcpp::Parameter("width", 12));
-    costmap_->set_parameter(rclcpp::Parameter("height", 12));
+    // 16 m: Nav2's footprint check counts a vertex outside the costmap as lethal, and with the
+    // footprint's band (0.387 m ahead of base_link) the checked length of the 8 m path's last
+    // poses reached beyond a 12 m costmap (course x 6.8 m, a pass given up there).
+    costmap_->set_parameter(rclcpp::Parameter("width", 16));
+    costmap_->set_parameter(rclcpp::Parameter("height", 16));
     costmap_->set_parameter(rclcpp::Parameter("resolution", 0.05));
     costmap_->set_parameter(rclcpp::Parameter("origin_x", -4.0));
     costmap_->set_parameter(rclcpp::Parameter("origin_y", -6.0));
-    costmap_->set_parameter(rclcpp::Parameter("robot_radius", 0.22));
+    const StackFootprint fp = stackFootprint();
+    costmap_->set_parameter(rclcpp::Parameter("footprint", fp.footprint));
+    costmap_->set_parameter(rclcpp::Parameter("footprint_padding", fp.padding));
     costmap_->on_configure(rclcpp_lifecycle::State());
 
     tf_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
@@ -256,11 +288,16 @@ std::vector<std::pair<unsigned int, unsigned int>> markCourseRect(
   return cells;
 }
 
-/// The costmap's footprint grown as the plugin grows it for the band: a circle's radius by c.
+/// The costmap's footprint grown as the plugin grows it for the band: a polygon padded by c
+/// (padFootprint), a circle's radius by c.
 std::vector<geometry_msgs::msg::Point> grownFootprint(
   nav2_costmap_2d::Costmap2DROS & costmap, double c)
 {
   auto fp = costmap.getRobotFootprint();
+  if (!costmap.getUseRadius()) {
+    nav2_costmap_2d::padFootprint(fp, c);
+    return fp;
+  }
   for (auto & q : fp) {
     const double r = std::hypot(q.x, q.y);
     if (r > 1e-9) {
@@ -317,6 +354,68 @@ TEST_F(PluginDefaultsTest, DocumentedFileMatchesTheDefaults)
       << name << " is not documented in the file";
   }
   EXPECT_EQ(in_file.size(), declared.size());
+}
+
+// One collision shape for the whole stack (2026-12-11): in both parameter files (MPPI and RPP)
+// both costmaps have the footprint and no robot_radius, the footprint is the body outline that
+// FollowLane's corridor uses (follow_lane.yaml outline_*), and the padding is the one the
+// closed-loop tests model (obstacles.hpp). FollowLane, the collision monitor's FootprintApproach
+// and the behaviours all take the local costmap's (published) footprint.
+TEST(StackFootprint, EveryCostmapHasTheOutlineGrownByThePadding)
+{
+  const std::string params = NAV2_PARAMS_FILE;
+  const std::string dir = params.substr(0, params.rfind('/') + 1);
+  const auto outline_map = rclcpp::parameter_map_from_yaml_file(FPC_CONFIG_FILE);
+  double front = 0.0, rear = 0.0, half = 0.0;
+  for (const auto & p : outline_map.at("/controller_server")) {
+    if (p.get_name() == "FollowLane.outline_front_m") {
+      front = p.as_double();
+    } else if (p.get_name() == "FollowLane.outline_rear_m") {
+      rear = p.as_double();
+    } else if (p.get_name() == "FollowLane.outline_half_width_m") {
+      half = p.as_double();
+    }
+  }
+  EXPECT_DOUBLE_EQ(front, obstacles::kFront);
+  EXPECT_DOUBLE_EQ(rear, obstacles::kRear);
+  EXPECT_DOUBLE_EQ(half, obstacles::kHalfWidth);
+  for (const std::string file : {"nav2_params.yaml", "nav2_params_rpp.yaml"}) {
+    const auto map = rclcpp::parameter_map_from_yaml_file(dir + file);
+    for (const std::string costmap : {"/local_costmap/local_costmap",
+        "/global_costmap/global_costmap"})
+    {
+      SCOPED_TRACE(file + " " + costmap);
+      ASSERT_EQ(map.count(costmap), 1u);
+      std::string fp;
+      double padding = -1.0;
+      bool radius = false;
+      for (const auto & p : map.at(costmap)) {
+        if (p.get_name() == "footprint") {
+          fp = p.as_string();
+        } else if (p.get_name() == "footprint_padding") {
+          padding = p.as_double();
+        } else if (p.get_name() == "robot_radius") {
+          radius = true;
+        }
+      }
+      EXPECT_FALSE(radius);
+      std::vector<geometry_msgs::msg::Point> pts;
+      ASSERT_TRUE(nav2_costmap_2d::makeFootprintFromString(fp, pts)) << fp;
+      ASSERT_EQ(pts.size(), 4u);
+      double xmax = -1e9, xmin = 1e9, ymax = -1e9, ymin = 1e9;
+      for (const auto & q : pts) {
+        xmax = std::max(xmax, q.x);
+        xmin = std::min(xmin, q.x);
+        ymax = std::max(ymax, q.y);
+        ymin = std::min(ymin, q.y);
+      }
+      EXPECT_NEAR(xmax, front, 1e-6);   // stored as floats
+      EXPECT_NEAR(-xmin, rear, 1e-6);
+      EXPECT_NEAR(ymax, half, 1e-6);
+      EXPECT_NEAR(-ymin, half, 1e-6);
+      EXPECT_DOUBLE_EQ(padding, obstacles::footprintPadding());
+    }
+  }
 }
 
 TEST_F(PluginTest, DeclaresParametersWithDefaults)
@@ -378,9 +477,15 @@ TEST_F(PluginTest, StopsForAnObstacleInTheCostmap)
     v_cmd = cmd.twist.linear.x;
   }
   EXPECT_DOUBLE_EQ(v_cmd, 0.0);
-  // Stopped with the 0.22 m footprint clear of x = 2.0 (latency 0.2 s at 0.3 m/s ahead).
-  EXPECT_LT(x + 0.2 * 0.3, 2.0 - 0.22);
-  EXPECT_GT(x, 2.0 - 0.22 - 0.4);
+  // Stopped with the footprint's front (0.237 m + the padding) clear of x = 2.0 (latency 0.2 s
+  // at 0.3 m/s ahead).
+  double front = 0.0;
+  for (const auto & q : costmap_->getRobotFootprint()) {
+    front = std::max(front, q.x);
+  }
+  EXPECT_NEAR(front, obstacles::footprint().front, 1e-6);   // the padding is a float
+  EXPECT_LT(x + 0.2 * 0.3, 2.0 - front);
+  EXPECT_GT(x, 2.0 - front - 0.4);
   std::printf("[plugin] obstacle at course x 2.00: stop commanded at x %.2f\n", x);
 }
 
@@ -648,7 +753,7 @@ TEST_F(PluginBorrowTimeTest, PlanningTimeWithTheFullBandCount)
   double cell_x = 0.0;
   double cell_y = 0.0;
   for (double dx = -0.10; dx <= 1e-9 && cell_y == 0.0; dx += 0.025) {
-    for (double y = -0.30; y <= -0.15; y += 0.005) {
+    for (double y = -0.30; y <= -0.10; y += 0.005) {
       const auto cells = markCourseRect(cm, x0 + dx, x0 + dx, y, y,
           nav2_costmap_2d::LETHAL_OBSTACLE);
       bool clear = cost(x0, band) >= lethal;

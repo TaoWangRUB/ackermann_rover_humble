@@ -317,16 +317,21 @@ TEST(LaneCorridor, ChoosesTheSmallestFreeOffsetAwayFromTheOncomingLane)
   EXPECT_NEAR(t.d_end, 0.05, 1e-12);
 
   // A 0.20 m box centred in the lane 1.4 m ahead, inside the checked 2 m: the first offset the
-  // 0.22 m circle clears beside it.
+  // costmap footprint (the outline grown by footprint_padding) clears beside it.
   obstacles::Grid grid(-1.0, -2.0, 13.0, 2.0);
   grid.add(obstacles::box(2.5, 0.0, 0.0, 0.2, 0.2));
-  const CollisionFn circle = [&grid](double x, double y, double) {return grid.circleHits(x, y);};
+  const CollisionFn circle = [&grid](double x, double y, double yaw) {
+      return grid.footprintHits(x, y, yaw);
+    };
   c.build(ref, hallBorrow(), true);
   PlanStats stats;
   t = planner.plan(ref, at(1.0, 0.0), 0.30, ref.length(), circle, &stats, &c);
   EXPECT_FALSE(t.obstacle_stop);
-  // Box cells up to y 0.10; the circle needs base_link at y >= 0.32 beside them: 0.35.
-  EXPECT_NEAR(t.d_end, 0.35, 1e-12);
+  // Box cells up to y 0.10; the footprint's side (0.087 m + the padding) needs base_link at
+  // y > 0.10 + 0.127 = 0.227 beside them: the grid offset 0.25 (with the 0.22 m circle: 0.32,
+  // so 0.35).
+  const double first_grid = 0.05 * std::ceil((0.10 + obstacles::footprint().half_width) / 0.05);
+  EXPECT_NEAR(t.d_end, first_grid, 1e-12);
   std::printf("[choice] box 1.4 m ahead: d_end %.2f m, T %.1f s, S %.2f m; %d candidates, %d "
     "feasible, %d outside the corridor, %d collision checks\n", t.d_end, t.T, t.S, stats.candidates,
     stats.feasible, stats.corridor_rejections, stats.collision_checks);
@@ -345,7 +350,9 @@ TEST(LaneCorridor, BlockedRoadGivesVersionOnesObstacleStop)
   const FrenetPlanner planner(stackPlanner());
   obstacles::Grid grid(-1.0, -2.0, 13.0, 2.0);
   grid.add(obstacles::box(3.0, 0.2, 0.0, 0.2, 1.0));   // across both lanes
-  const CollisionFn circle = [&grid](double x, double y, double) {return grid.circleHits(x, y);};
+  const CollisionFn circle = [&grid](double x, double y, double yaw) {
+      return grid.footprintHits(x, y, yaw);
+    };
   LaneCorridor c;
   c.build(ref, hallBorrow(), true);
   for (const double d0 : {0.0, 0.03, 0.30}) {

@@ -102,7 +102,8 @@ controller_server:
       line_margin_m: 0.02           # the body outline stays this far inside the lines' inner faces
       outline_front_m: 0.237        # body outline from base_link (rear axle centre): front, rear
       outline_rear_m: 0.066         # and half width (the rover's chassis); used for the corridor
-      outline_half_width_m: 0.087   # only, collisions use the costmap footprint
+      outline_half_width_m: 0.087   # only; collisions use the costmap footprint (the same
+                                    # outline grown by footprint_padding, nav2_params.yaml)
       no_borrow_before_path_end_m: 1.0  # never in the oncoming lane on a path's last metres
       borrow_zone_margin_m: 0.30    # the no-borrow zones grow by this along the path, both ends
       borrow_confirm_s: 1.0         # a borrow starts only after every plan for this long (node
@@ -119,10 +120,12 @@ controller_server:
                                     # of the curvature limit (1 / min_turning_radius_m); the rest
                                     # is steering authority to correct the tracking error. A box
                                     # that leaves less room is stopped for in the lane
-      pass_clearance_m: 0.02        # clearance kept beyond the costmap footprint where it can
-                                    # (the footprint grown by this; a circle in radius): the
-                                    # largest tracking error in a pass plus what the footprint
-                                    # can cut between two check poses, see the change's design
+      pass_clearance_m: 0.10        # clearance kept beyond the costmap footprint where it can
+                                    # (the footprint grown by this, as Nav2's padFootprint; a
+                                    # circle in radius): one costmap cell, so a held pass survives
+                                    # the obstacle's picture growing by a cell, plus the largest
+                                    # tracking error in a pass plus what the footprint can cut
+                                    # between two check poses, see the change's design (D12)
       borrow_view_scan_topic: ""    # the view rule (D17); "" = none (the default: unseen space
                                     # counts as free; not on by default because on the forward
                                     # lane's half circles the oncoming lane's inner edge beside
@@ -152,9 +155,10 @@ controller_server:
                                     # world, longer than a wait at the lane edge should last; does
                                     # not cover something that enters seen space from outside the
                                     # camera's view)
-      borrow_view_beyond_contact_m: 0.22  # the stretch that must have been seen ends this far
-                                    # beyond the own lane's first contact (the costmap circle's
-                                    # radius: base_link abreast of the obstacle's near face)
+      borrow_view_beyond_contact_m: 0.29  # the stretch that must have been seen ends this far
+                                    # beyond the own lane's first contact (the costmap footprint's
+                                    # front, 0.237 m + footprint_padding 0.05 m: base_link abreast
+                                    # of the obstacle's near face)
       borrow_view_stop_margin_m: 0.0  # the commit point lies this far before the last station
                                     # with the stopped body inside the own lane
       no_borrow_zones: ""           # polygons [[[x, y], [x, y], ...], ...] where the oncoming lane

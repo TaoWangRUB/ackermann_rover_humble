@@ -71,12 +71,15 @@ struct LaneBorrowParams
   /// while the rover moves out; a box that leaves less room is stopped for in the lane.
   double move_out_curvature_share{0.8};
   /// Clearance the planner keeps where it can: the footprint grown by this is the band whose
-  /// poses rank the candidates free of contact (the caller makes the band check).
-  double pass_clearance_m{0.02};
+  /// poses rank the candidates free of contact (the caller makes the band check). One costmap
+  /// cell (a held pass survives the obstacle's picture growing by a cell) + the largest tracking
+  /// error during a pass + the footprint's cut between check poses, rounded up (design D12).
+  double pass_clearance_m{0.10};
   /// View rule (D17), used when the caller gives a view check (seen space): the stretch of a
   /// move out that must have been seen is every pose of it whose body is outside the own lane,
-  /// from its start up to the own lane's first contact plus this.
-  double view_beyond_contact_m{0.22};
+  /// from its start up to the own lane's first contact plus this (the costmap footprint's front:
+  /// base_link abreast of the obstacle's near face).
+  double view_beyond_contact_m{0.29};
   /// While that stretch has not been seen, the move out's speed profile stops at the commit
   /// point: the last station where the stopped body is still inside the own lane, less this.
   double view_stop_margin_m{0.0};

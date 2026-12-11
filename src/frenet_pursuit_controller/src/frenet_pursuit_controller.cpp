@@ -317,6 +317,33 @@ void FrenetPursuitController::configure(
     }
   }
 
+  // One collision shape (design D6): the costmap's footprint is the body outline the corridor
+  // uses, grown by the costmap's footprint_padding. A footprint that is not that outline (another
+  // rover's file, or the circle) is driven as given, with a warning once.
+  if (costmap_ros_->getUseRadius()) {
+    RCLCPP_WARN(logger_, "%s: the costmap's footprint is a circle (robot_radius), not the body "
+      "outline (%.3f / %.3f / %.3f m): collision checks and the corridor use different shapes",
+      plugin_name_.c_str(), lb.outline_front_m, lb.outline_rear_m, lb.outline_half_width_m);
+  } else {
+    double xmax = -1e9, xmin = 1e9, ymax = -1e9, ymin = 1e9;
+    for (const auto & q : costmap_ros_->getUnpaddedRobotFootprint()) {
+      xmax = std::max(xmax, q.x);
+      xmin = std::min(xmin, q.x);
+      ymax = std::max(ymax, q.y);
+      ymin = std::min(ymin, q.y);
+    }
+    const double tol = 1e-3;
+    if (std::fabs(xmax - lb.outline_front_m) > tol || std::fabs(-xmin - lb.outline_rear_m) > tol ||
+      std::fabs(ymax - lb.outline_half_width_m) > tol ||
+      std::fabs(-ymin - lb.outline_half_width_m) > tol)
+    {
+      RCLCPP_WARN(logger_, "%s: the costmap's footprint (front %.3f, rear %.3f, left %.3f, right "
+        "%.3f m before its padding) is not the body outline the corridor uses (%.3f / %.3f / %.3f "
+        "m)", plugin_name_.c_str(), xmax, -xmin, ymax, -ymin, lb.outline_front_m,
+        lb.outline_rear_m, lb.outline_half_width_m);
+    }
+  }
+
   // The seen space for the view rule, in the local costmap's frame and cell size, as wide as the
   // costmap (all memory allocated here); the scans' subscription only with lane borrowing.
   scan_sub_.reset();

@@ -3,9 +3,12 @@
 //
 // The costmap model: cells of 0.05 m with the origin on a multiple of the resolution (as the
 // local costmap); a cell is lethal when its square overlaps a box. The collision check is the
-// costmaps' footprint, a circle of 0.22 m around base_link: it collides when it overlaps a
-// lethal cell's square (Nav2 checks the outline of a 16-gon on the cells, which agrees to
-// within a cell).
+// costmaps' footprint as the stack sets it (nav2_params.yaml): the body outline grown by
+// footprint_padding on every side, a rectangle around base_link, checked as Nav2 checks it
+// (FootprintCollisionChecker::footprintCost: the cells along each edge from one vertex's cell to
+// the next, nav2_util::LineIterator; the inside is not looked at). The true overlap of that
+// rectangle with the lethal cells' squares is kept apart (footprintClearance) for the checks of
+// the tests. The 0.22 m circle the stack used before (robot_radius) stays as circleHits.
 #ifndef FRENET_PURSUIT_CONTROLLER__TEST__OBSTACLES_HPP_
 #define FRENET_PURSUIT_CONTROLLER__TEST__OBSTACLES_HPP_
 
@@ -13,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -28,8 +32,37 @@ using frenet_pursuit_controller::Pose2;
 constexpr double kFront = 0.237;
 constexpr double kRear = 0.066;
 constexpr double kHalfWidth = 0.087;
-/// The costmaps' footprint radius (nav2_params.yaml robot_radius).
+/// The costmaps' footprint radius before the outline (nav2_params.yaml robot_radius until
+/// 2026-12-11); kept for the comparisons with the circle.
 constexpr double kRobotRadius = 0.22;
+/// The costmaps' footprint_padding (nav2_params.yaml; the plugin test checks the file against it).
+/// FOOTPRINT_PADDING in the environment changes it for runs by hand.
+inline double footprintPadding()
+{
+  static const double v = std::getenv("FOOTPRINT_PADDING") ?
+    std::atof(std::getenv("FOOTPRINT_PADDING")) : 0.05;
+  return v;
+}
+
+/// The footprint: the outline grown by the padding plus extra (the band: extra = the pass
+/// clearance, as the plugin pads the costmap's footprint with padFootprint). Front, rear and half
+/// width from base_link.
+struct Footprint
+{
+  double front{0.0}, rear{0.0}, half_width{0.0};
+};
+
+inline Footprint footprint(double extra = 0.0)
+{
+  const double m = footprintPadding() + extra;
+  return Footprint{kFront + m, kRear + m, kHalfWidth + m};
+}
+
+/// The footprint's circumscribed radius (the plugin's view radius: its farthest vertex).
+inline double circumscribedRadius(const Footprint & f = footprint())
+{
+  return std::hypot(std::max(f.front, f.rear), f.half_width);
+}
 
 /// Oriented rectangle: centre, heading of its length, half length, half width.
 struct Rect
@@ -53,6 +86,76 @@ struct Rect
 inline Rect box(double cx, double cy, double yaw, double length, double width)
 {
   return Rect{cx, cy, yaw, 0.5 * length, 0.5 * width};
+}
+
+/// The footprint as an oriented rectangle with base_link at pose p.
+inline Rect footprintRect(const Pose2 & p, const Footprint & f = footprint())
+{
+  const double off = 0.5 * (f.front - f.rear);
+  return Rect{p.x + off * std::cos(p.yaw), p.y + off * std::sin(p.yaw), p.yaw,
+    0.5 * (f.front + f.rear), f.half_width};
+}
+
+/// The footprint's vertices in the order of the parameter file (front left, front right, rear
+/// right, rear left) with base_link at (x, y, yaw).
+inline std::array<Point2, 4> footprintVertices(
+  double x, double y, double yaw, const Footprint & f = footprint())
+{
+  const double c = std::cos(yaw);
+  const double s = std::sin(yaw);
+  const double px[4] = {f.front, f.front, -f.rear, -f.rear};
+  const double py[4] = {f.half_width, -f.half_width, -f.half_width, f.half_width};
+  std::array<Point2, 4> out;
+  for (int i = 0; i < 4; ++i) {
+    out[i] = {x + c * px[i] - s * py[i], y + s * px[i] + c * py[i]};
+  }
+  return out;
+}
+
+/// nav2_util::LineIterator (Bresenham between two cells), as FootprintCollisionChecker::lineCost
+/// walks an edge: calls visit(i, j) for every cell from (x0, y0) to (x1, y1) inclusive; stops when
+/// visit returns true and returns true then.
+template<typename Visit>
+bool lineCells(int x0, int y0, int x1, int y1, Visit visit)
+{
+  const int dx = std::abs(x1 - x0);
+  const int dy = std::abs(y1 - y0);
+  int xinc1 = x1 >= x0 ? 1 : -1;
+  int xinc2 = xinc1;
+  int yinc1 = y1 >= y0 ? 1 : -1;
+  int yinc2 = yinc1;
+  int den, num, numadd, numpixels;
+  if (dx >= dy) {
+    xinc1 = 0;
+    yinc2 = 0;
+    den = dx;
+    num = dx / 2;
+    numadd = dy;
+    numpixels = dx;
+  } else {
+    xinc2 = 0;
+    yinc1 = 0;
+    den = dy;
+    num = dy / 2;
+    numadd = dx;
+    numpixels = dy;
+  }
+  int x = x0;
+  int y = y0;
+  for (int k = 0; k <= numpixels; ++k) {
+    if (visit(x, y)) {
+      return true;
+    }
+    num += numadd;
+    if (num >= den) {
+      num -= den;
+      x += xinc1;
+      y += yinc1;
+    }
+    x += xinc2;
+    y += yinc2;
+  }
+  return false;
 }
 
 /// The rover's body with base_link at pose p.
@@ -188,11 +291,83 @@ public:
     return best;
   }
 
-  /// The costmaps' circular footprint at (x, y) overlaps a lethal cell.
+  /// The circular footprint the costmaps had before (robot_radius 0.22 m) at (x, y) overlaps a
+  /// lethal cell.
   bool circleHits(double x, double y, double radius = kRobotRadius) const
   {
     return distanceToLethal(x, y, radius) < radius;
   }
+
+  /// The costmaps' footprint at (x, y, yaw) touches a lethal cell as Nav2 checks it: the cells
+  /// along its edges, from each vertex's cell to the next one's (Bresenham), the inside not.
+  bool footprintHits(double x, double y, double yaw, const Footprint & f = footprint()) const
+  {
+    const auto v = footprintVertices(x, y, yaw, f);
+    int ci[4], cj[4];
+    for (int k = 0; k < 4; ++k) {
+      ci[k] = static_cast<int>(std::floor(v[k].x / res_));
+      cj[k] = static_cast<int>(std::floor(v[k].y / res_));
+    }
+    // Nav2's order: vertex k to k + 1, then the closing edge from the first vertex to the last
+    // (FootprintCollisionChecker::footprintCost; Bresenham is not symmetric).
+    const auto lethal_cell = [this](int i, int j) {return lethal(i, j);};
+    for (int k = 0; k < 3; ++k) {
+      if (lineCells(ci[k], cj[k], ci[k + 1], cj[k + 1], lethal_cell)) {
+        return true;
+      }
+    }
+    return lineCells(ci[0], cj[0], ci[3], cj[3], lethal_cell);
+  }
+
+  /// The true distance from the footprint at (x, y, yaw) to the nearest lethal cell's square
+  /// (rectangle against squares), 0 when they overlap; +inf when none lies within reach.
+  double footprintClearance(
+    double x, double y, double yaw, double reach = 0.5, const Footprint & f = footprint()) const
+  {
+    const Rect fr = footprintRect({x, y, yaw}, f);
+    const double r = circumscribedRadius(f) + reach;
+    double best = std::numeric_limits<double>::infinity();
+    const int ia = static_cast<int>(std::floor((x - r) / res_));
+    const int ib = static_cast<int>(std::floor((x + r) / res_));
+    const int ja = static_cast<int>(std::floor((y - r) / res_));
+    const int jb = static_cast<int>(std::floor((y + r) / res_));
+    for (int i = ia; i <= ib; ++i) {
+      for (int j = ja; j <= jb; ++j) {
+        if (!lethal(i, j)) {
+          continue;
+        }
+        const Rect cell{(i + 0.5) * res_, (j + 0.5) * res_, 0.0, 0.5 * res_, 0.5 * res_};
+        best = std::min(best, distance(fr, cell));
+        if (best <= 0.0) {
+          return 0.0;
+        }
+      }
+    }
+    return best;
+  }
+
+  /// The true footprint overlaps a lethal cell's square (touching is not overlapping).
+  bool footprintOverlaps(double x, double y, double yaw, const Footprint & f = footprint()) const
+  {
+    const Rect fr = footprintRect({x, y, yaw}, f);
+    const double r = circumscribedRadius(f);
+    const int ia = static_cast<int>(std::floor((x - r) / res_));
+    const int ib = static_cast<int>(std::floor((x + r) / res_));
+    const int ja = static_cast<int>(std::floor((y - r) / res_));
+    const int jb = static_cast<int>(std::floor((y + r) / res_));
+    for (int i = ia; i <= ib; ++i) {
+      for (int j = ja; j <= jb; ++j) {
+        if (lethal(i, j) &&
+          overlap(fr, Rect{(i + 0.5) * res_, (j + 0.5) * res_, 0.0, 0.5 * res_, 0.5 * res_}))
+        {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  double resolution() const {return res_;}
 
 private:
   bool inside(int i, int j) const

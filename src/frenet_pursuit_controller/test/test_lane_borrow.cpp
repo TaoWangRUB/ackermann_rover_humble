@@ -5,7 +5,8 @@
 // lag 0.105 s with 0.32 rad per unit to the left and 0.39 to the right, speed dead time 0.10 s +
 // lag 0.04 s, 0.30 m/s; the controller as the stack's overlay sets it (steering output 0.36 rad
 // per unit, latencies 0.15 s). Boxes become lethal cells of 0.05 m and collisions are the
-// costmaps' 0.22 m circle (obstacles.hpp); the band is that circle grown by pass_clearance_m.
+// costmaps' footprint, the body outline grown by footprint_padding, checked on the cells as Nav2
+// checks it (obstacles.hpp); the band is that footprint grown by pass_clearance_m.
 // Offsets are true, at base_link across the own lane's true centre, left positive; the body is
 // the rover's outline. With ackermann_nav2_bringup's parameter files beside this package the
 // LaneBorrowSimSpeed cases also run at the simulator's speed profile, the controller as the
@@ -22,6 +23,7 @@
 #include <map>
 #include <limits>
 #include <memory>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,6 +34,9 @@
 #ifdef NAV2_CONFIG_DIR
 #include "rclcpp/rclcpp.hpp"
 #include "sim_speed_params.hpp"
+#include "nav2_costmap_2d/costmap_2d.hpp"
+#include "nav2_costmap_2d/cost_values.hpp"
+#include "nav2_costmap_2d/footprint_collision_checker.hpp"
 #endif
 
 using namespace closed_loop;  // NOLINT
@@ -96,6 +101,15 @@ std::map<std::pair<std::string, double>, double> & passTrackingError()
   return m;
 }
 
+/// The same for the footprint's vertices: the largest distance, across the held trajectory's
+/// heading, between a vertex where the rover is and where the held trajectory puts it at the
+/// same station (base_link's offset and the heading error together).
+std::map<std::pair<std::string, double>, double> & passFootprintTrackingError()
+{
+  static std::map<std::pair<std::string, double>, double> m;
+  return m;
+}
+
 /// A box in the costmap only from t_on to t_off (sim time), like a phantom of the scan.
 struct TimedBox
 {
@@ -141,6 +155,9 @@ struct World
   /// move-out share at 1.0 and without the costmap, and how far the plan taken leaves the own lane.
   bool diagnose_give_up{false};
   std::string label;
+  /// The footprint the stack had before 2026-12-11: the 0.22 m circle (contact, the band its
+  /// radius plus the pass clearance, the clearance check against it), for comparisons.
+  bool circle_footprint{false};
 };
 
 struct Pass
@@ -154,8 +171,16 @@ struct Pass
   double max_corner{-1e9};            // left-most body corner, from the own lane's centre
   double min_corner{1e9};
   double min_body_clearance{1e9};     // rover outline to the boxes
-  double min_circle_clearance{1e9};   // costmap circle to the lethal cells (< 0: overlap)
-  int circle_hits{0};
+  double min_fp_clearance{1e9};       // costmap footprint to the lethal cells (true geometry)
+  // Plant samples where the footprint (the body grown by the margin) at the true pose overlaps a
+  // box itself (fp_hits: the margin breached; with the circle: the circle in a lethal cell, as
+  // before), where it overlaps a lethal cell (fp_cells; the cells are up to one cell larger than
+  // the box), and where Nav2's edge check on the cells finds it in contact there (fp_overlaps:
+  // conservative or late by part of a cell at headings off the grid; obstacles.hpp,
+  // TheCellModelChecksTheFootprintAsNav2).
+  int fp_hits{0};
+  int fp_cells{0};
+  int fp_overlaps{0};
   double back_from_box{kNaN};         // true s after the box's far face where |d| <= 0.02
   double max_d_end{-1e9};
   int replans{0};
@@ -175,13 +200,17 @@ struct Pass
   double stand_x{kNaN};
   double stand_y{kNaN};
   double stand_body{1e9};
-  double stand_circle{1e9};
+  double stand_fp{1e9};
   double max_cmd_v{0.0};
+  // Control cycles whose held trajectory has an obstacle stop (a stop planned for an obstacle).
+  int obstacle_stop_cycles{0};
   // Largest true distance of base_link from the held trajectory (across it), during the pass
   // (from the first plan off the lane centre until back within 2 cm after the box) and over the
   // whole run.
   double max_track_pass{0.0};
   double max_track_all{0.0};
+  // The same for the footprint's vertices (across the held trajectory's heading).
+  double max_fp_track_pass{0.0};
   std::vector<double> plan_us;
   // The view rule and giving up (D15, D16): the controller's s at the first blocked plan, the
   // first confirming plan and the first borrow start (NaN: none); plans whose confirmed move out
@@ -251,13 +280,24 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         world.grid.add(world.jumping[static_cast<std::size_t>(jump_index)]);
       }
     };
-  sc.collides = [&world](double x, double y, double) {return world.grid.circleHits(x, y);};
+  sc.collides = [&world](double x, double y, double yaw) {
+      return world.grid.footprintHits(x, y, yaw);
+    };
   const LaneBorrowParams & lb = cfg.controller.borrow;
-  const double band = obstacles::kRobotRadius + lb.pass_clearance_m;
+  const obstacles::Footprint band = obstacles::footprint(lb.pass_clearance_m);
   if (lb.enabled && lb.pass_clearance_m > 0.0) {
-    sc.in_band = [&world, band](double x, double y, double) {
-        return world.grid.circleHits(x, y, band);
+    sc.in_band = [&world, band](double x, double y, double yaw) {
+        return world.grid.footprintHits(x, y, yaw, band);
       };
+  }
+  if (world.circle_footprint) {
+    sc.collides = [&world](double x, double y, double) {return world.grid.circleHits(x, y);};
+    const double band_r = obstacles::kRobotRadius + lb.pass_clearance_m;
+    if (lb.enabled && lb.pass_clearance_m > 0.0) {
+      sc.in_band = [&world, band_r](double x, double y, double) {
+          return world.grid.circleHits(x, y, band_r);
+        };
+    }
   }
   // The camera model: the controller's costmap is what the camera has seen; scans at the
   // camera's rate (plant samples), costmap updates every second control cycle (5 Hz of wall time
@@ -267,15 +307,17 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
   int cycles = 0;
   if (world.camera) {
     cam = std::make_shared<camera::CameraModel>(world.camera_params);
-    sc.collides = [cam](double x, double y, double) {return cam->costmap().circleHits(x, y);};
+    sc.collides = [cam](double x, double y, double yaw) {
+        return cam->costmap().footprintHits(x, y, yaw);
+      };
     if (lb.enabled && lb.pass_clearance_m > 0.0) {
-      sc.in_band = [cam, band](double x, double y, double) {
-          return cam->costmap().circleHits(x, y, band);
+      sc.in_band = [cam, band](double x, double y, double yaw) {
+          return cam->costmap().footprintHits(x, y, yaw, band);
         };
     }
     if (world.view_rule) {
-      sc.in_view = [cam, &cycle_t](double x, double y, double) {
-          return cam->inView(x, y, cycle_t);
+      sc.in_view = [cam, &cycle_t](double x, double y, double yaw) {
+          return cam->inView(x, y, cycle_t, yaw);
         };
     }
     sc.on_cycle = [cam, &cycle_t, &cycles, &present](double t, const Pose2 & truth) {
@@ -525,6 +567,11 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
           in_pass = true;
         }
       }
+      if (ctrl_seen != nullptr && ctrl_seen->hasTrajectory() &&
+        ctrl_seen->trajectory().obstacle_stop)
+      {
+        ++out.obstacle_stop_cycles;
+      }
       out.held_kept += r.held_kept ? 1 : 0;
       out.held_stops += r.held_stop ? 1 : 0;
       out.way_back_refusals += r.plan_stats.way_back_band_refusals;
@@ -576,9 +623,22 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         body_now = std::min(body_now, obstacles::distance(obstacles::body(p), b));
       }
       out.min_body_clearance = std::min(out.min_body_clearance, body_now);
-      const double cc = world.grid.distanceToLethal(p.x, p.y, 1.0) - obstacles::kRobotRadius;
-      out.min_circle_clearance = std::min(out.min_circle_clearance, cc);
-      out.circle_hits += cc < 0.0 ? 1 : 0;
+      const double cc = world.circle_footprint ?
+        world.grid.distanceToLethal(p.x, p.y, 1.0) - obstacles::kRobotRadius :
+        world.grid.footprintClearance(p.x, p.y, p.yaw, 0.5);
+      out.min_fp_clearance = std::min(out.min_fp_clearance, cc);
+      bool into_box = false;
+      if (!world.circle_footprint) {
+        const obstacles::Rect fr = obstacles::footprintRect(p);
+        for (const auto & b : present) {
+          into_box = into_box || obstacles::overlap(fr, b);
+        }
+      }
+      out.fp_hits += (world.circle_footprint ? cc < 0.0 : into_box) ? 1 : 0;
+      out.fp_cells += (world.circle_footprint ? cc < 0.0 :
+        world.grid.footprintOverlaps(p.x, p.y, p.yaw)) ? 1 : 0;
+      out.fp_overlaps += (world.circle_footprint ? cc < 0.0 :
+        world.grid.footprintHits(p.x, p.y, p.yaw)) ? 1 : 0;
       if (prev_ts >= 0.0 && ts > prev_ts + 1e-9) {
         const double v = std::hypot(p.x - prev_pose.x, p.y - prev_pose.y) / (ts - prev_ts);
         if (borrowing_now && v < 0.01) {
@@ -588,7 +648,7 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
           }
           out.stood_in_borrow_s += ts - prev_ts;
           out.stand_body = std::min(out.stand_body, body_now);
-          out.stand_circle = std::min(out.stand_circle, cc);
+          out.stand_fp = std::min(out.stand_fp, cc);
         }
       }
       prev_pose = p;
@@ -602,6 +662,14 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
         out.max_track_all = std::max(out.max_track_all, e);
         if (in_pass) {
           out.max_track_pass = std::max(out.max_track_pass, e);
+          const CartesianState q = ctrl.trajectory().cartesian(ref, pr.s);
+          const auto vt = obstacles::footprintVertices(p.x, p.y, p.yaw);
+          const auto vp = obstacles::footprintVertices(q.x, q.y, q.theta);
+          for (int k = 0; k < 4; ++k) {
+            const double across = -std::sin(q.theta) * (vt[k].x - vp[k].x) +
+              std::cos(q.theta) * (vt[k].y - vp[k].y);
+            out.max_fp_track_pass = std::max(out.max_fp_track_pass, std::fabs(across));
+          }
         }
       }
       if (std::isnan(out.back_from_box) && tc.s > s_box_far && std::fabs(d) <= 0.02) {
@@ -629,11 +697,11 @@ Pass drive(Scenario sc, const SimConfig & cfg, World world, double s_box_far = 1
   return out;
 }
 
-/// Smallest k * 0.05 m beside the box at which a circle of this radius (the costmap's, or the
-/// band's) clears its cells all along (true geometry, every 5 mm over the box's stretch +-0.6 m).
+/// Smallest k * 0.05 m beside the box at which the footprint grown by extra (0: the costmap's,
+/// the pass clearance: the band's), parallel to the lane, clears its cells all along (true
+/// geometry, every 5 mm over the box's stretch +-0.6 m).
 double firstFreeOffset(
-  const std::vector<hall::Piece> & route, const World & world, double s_box,
-  double radius = obstacles::kRobotRadius)
+  const std::vector<hall::Piece> & route, const World & world, double s_box, double extra = 0.0)
 {
   World w = world;
   for (const auto & b : w.boxes) {
@@ -647,7 +715,9 @@ double firstFreeOffset(
       if (t.s < s_box - 0.6 || t.s > s_box + 0.6) {
         continue;
       }
-      if (w.grid.circleHits(t.x - d * std::sin(t.theta), t.y + d * std::cos(t.theta), radius)) {
+      if (w.grid.footprintOverlaps(t.x - d * std::sin(t.theta), t.y + d * std::cos(t.theta),
+        t.theta, obstacles::footprint(extra)))
+      {
         free = false;
         break;
       }
@@ -673,13 +743,14 @@ std::string clearanceText(double v)
 void printPass(const std::string & label, const Pass & p)
 {
   std::printf("%-30s %s | d max %+.3f (at s %.2f) min %+.3f m | corners %+.3f .. %+.3f m | body "
-    "clearance %s | circle clearance %s (%d hits) | back within 2 cm %.2f m after the "
+    "clearance %s | footprint clearance %s (%d into a box, %d into cells, %d in Nav2's check) | back within 2 cm %.2f m after the "
     "box | d_end max %.2f, %d plans (%d own offsets only, %d band counts), borrows %d/%d | "
     "tracking error pass %.1f mm, run %.1f mm | stop %+.1f/%+.1f cm, end s %.2f | |k| max %.2f "
     "(%d over)\n",
     label.c_str(), p.r.finished ? "goal" : "STOP", p.max_d, p.s_at_max_d, p.min_d, p.min_corner,
     p.max_corner, clearanceText(p.min_body_clearance).c_str(),
-    clearanceText(p.min_circle_clearance).c_str(), p.circle_hits, p.back_from_box,
+    clearanceText(p.min_fp_clearance).c_str(), p.fp_hits, p.fp_cells, p.fp_overlaps,
+    p.back_from_box,
     p.max_d_end, p.replans, p.own_offsets_only, p.band_counted, p.borrow_starts, p.backs,
     1000 * p.max_track_pass, 1000 * p.max_track_all, 100 * p.r.stop_along,
     100 * p.r.stop_lateral, p.end_s, p.r.max_cmd_curvature, p.r.cmd_over_curvature);
@@ -766,6 +837,8 @@ void notePass(const Pass & p, double period_s, const std::string & settings = "r
 {
   double & m = passTrackingError()[{settings, period_s}];
   m = std::max(m, p.max_track_pass);
+  double & f = passFootprintTrackingError()[{settings, period_s}];
+  f = std::max(f, p.max_fp_track_pass);
 }
 
 /// Checks of a pass past a box: reached the goal within version 1's stop error, never
@@ -774,7 +847,7 @@ void expectPass(const Pass & p, double first_band_free)
 {
   EXPECT_TRUE(p.r.finished);
   EXPECT_GT(p.min_body_clearance, 0.0);
-  EXPECT_EQ(p.circle_hits, 0);
+  EXPECT_EQ(p.fp_hits, 0);
   EXPECT_LE(p.max_d, first_band_free + 0.05);
   EXPECT_LE(p.max_corner, kOncomingEdgeFace);
   EXPECT_FALSE(std::isnan(p.back_from_box));
@@ -838,7 +911,7 @@ TEST(LaneBorrow, PassesABoxOnAHalfCircle)
   world.boxes.push_back(obstacles::box(2.5 + 2.2, 0.0, M_PI / 2.0, 0.2, 0.2));
   const double first_free = firstFreeOffset(sc.route, world, kArcBoxS);
   const double first_band_free = firstFreeOffset(sc.route, world, kArcBoxS,
-      obstacles::kRobotRadius + kClearance);
+      kClearance);
   std::printf("[arc] first free offset beside the box: %.2f m, with the band %.2f m\n",
     first_free, first_band_free);
   for (const double period : kPeriods) {
@@ -863,7 +936,7 @@ TEST(LaneBorrow, PassesABoxOnAStraight)
   world.boxes.push_back(obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2));
   const double first_free = firstFreeOffset(sc.route, world, 5.0);
   const double first_band_free = firstFreeOffset(sc.route, world, 5.0,
-      obstacles::kRobotRadius + kClearance);
+      kClearance);
   std::printf("[straight] first free offset beside the box: %.2f m, with the band %.2f m\n",
     first_free, first_band_free);
   for (const double period : kPeriods) {
@@ -900,7 +973,7 @@ BesideCase besideTheLane(const std::string & label, double lane_y, double face_y
   c.world.boxes.push_back(obstacles::box(5.0, face_y - 0.1, 0.0, 0.2, 0.2));
   c.first_free = firstFreeOffset(c.sc.route, c.world, 5.0);
   c.first_band_free = firstFreeOffset(c.sc.route, c.world, 5.0,
-      obstacles::kRobotRadius + kClearance);
+      kClearance);
   std::printf("[%s] lane centre y %+.2f m, box face %.2f m right of it: first free offset "
     "%.2f m, with the band %.2f m\n", label.c_str(), lane_y, lane_y - face_y, c.first_free,
     c.first_band_free);
@@ -909,14 +982,17 @@ BesideCase besideTheLane(const std::string & label, double lane_y, double face_y
 
 }  // namespace
 
-// A box beside the own lane's right edge line that the circle reaches on the lane centre, where
-// an offset inside the own lane keeps the band free: passed in the lane, no borrow.
+// A box beside the own lane's right edge line inside the band from the lane centre (the footprint
+// clears it there), where an offset inside the own lane keeps the band free: passed in the lane,
+// no borrow. (With the 0.22 m circle and its 0.02 m band the cells were 0.21 m right of the
+// centre, touched by the circle from the centre and clear of the band 0.05 m left of it; with the
+// footprint (side 0.137 m) the cells are clear from the centre and inside the band, 0.10 m.)
 TEST(LaneBorrow, PassesABoxBesideTheLaneWithinTheLane)
 {
-  // The lethal cells 0.21 m right of the lane centre: the circle touches them from the centre,
-  // the band is free 0.05 m left of it.
+  // The lethal cells 0.21 m right of the lane centre: the footprint (side 0.137 m) clears them
+  // from the centre, the band (0.237 m) does not; 0.05 m left of the centre the band is free.
   const BesideCase c = besideTheLane("beside", 0.01, -0.21);
-  ASSERT_DOUBLE_EQ(c.first_free, 0.05);
+  ASSERT_DOUBLE_EQ(c.first_free, 0.0);
   ASSERT_DOUBLE_EQ(c.first_band_free, 0.05);
   for (const double period : kPeriods) {
     for (unsigned seed : {1u, 2u, 3u}) {
@@ -929,7 +1005,7 @@ TEST(LaneBorrow, PassesABoxBesideTheLaneWithinTheLane)
       EXPECT_LE(p.max_d, kOwnLaneBase);
       EXPECT_LE(p.max_corner, kCentreLineFace);
       EXPECT_EQ(p.borrow_starts, 0);
-      EXPECT_EQ(p.circle_hits, 0);
+      EXPECT_EQ(p.fp_hits, 0);
       EXPECT_GT(p.min_body_clearance, 0.0);
       expectSafeCommands(p);
     }
@@ -941,8 +1017,9 @@ TEST(LaneBorrow, PassesABoxBesideTheLaneWithinTheLane)
 // free.
 TEST(LaneBorrow, BorrowsWhenTheLaneLeavesNoRoomBesideABox)
 {
-  // The lethal cells 0.16 m right of the lane centre.
-  const BesideCase c = besideTheLane("beside, borrow", 0.01, -0.16);
+  // The lethal cells 0.06 m right of the lane centre: the footprint (side 0.137 m) touches them
+  // from every offset inside the own lane (with the 0.22 m circle: cells 0.16 m right).
+  const BesideCase c = besideTheLane("beside, borrow", 0.01, -0.06);
   ASSERT_GT(c.first_free, kOwnLaneBase);
   for (const double period : kPeriods) {
     for (unsigned seed : {1u, 2u, 3u}) {
@@ -963,9 +1040,10 @@ TEST(LaneBorrow, BorrowsWhenTheLaneLeavesNoRoomBesideABox)
 // band, closer to the box than the clearance. Documents what happens.
 TEST(LaneBorrow, PassesInItsLaneInsideTheBandWhenTheLaneIsNotBlocked)
 {
-  // The lethal cells 0.18 m right of the lane centre: the circle is free 0.05 m left of the
-  // centre, by 0.01 m.
-  const BesideCase c = besideTheLane("inside the band", 0.03, -0.18);
+  // The lethal cells 0.11 m right of the lane centre: the footprint (side 0.137 m) touches them
+  // from the centre and is free 0.05 m left of it, by 0.023 m, inside the band (with the 0.22 m
+  // circle: cells 0.15 m right, lane centre at y 0.03).
+  const BesideCase c = besideTheLane("inside the band", 0.01, -0.11);
   ASSERT_DOUBLE_EQ(c.first_free, 0.05);
   ASSERT_GT(c.first_band_free, kOwnLaneBase);
   for (const double period : kPeriods) {
@@ -994,9 +1072,9 @@ void expectStop(
   const Pass & p, const Pass & v1, double period_s, double v_min = 0.30, double grid = 0.0)
 {
   EXPECT_FALSE(p.r.finished);
-  EXPECT_EQ(p.circle_hits, 0);
+  EXPECT_EQ(p.fp_hits, 0);
   EXPECT_GT(p.min_body_clearance, 0.0);
-  EXPECT_EQ(v1.circle_hits, 0);
+  EXPECT_EQ(v1.fp_hits, 0);
   EXPECT_GT(v1.min_body_clearance, 0.0);
   EXPECT_LE(p.max_d, kOwnLaneBase);
   EXPECT_LE(p.max_corner, kCentreLineFace);
@@ -1015,7 +1093,7 @@ bool offRoad(const Pass & p)
 /// The costmap circle or the body touched a box.
 bool touches(const Pass & p)
 {
-  return p.circle_hits > 0 || p.min_body_clearance <= 0.0;
+  return p.fp_hits > 0 || p.min_body_clearance <= 0.0;
 }
 
 /// A 0.20 m box on the lane centre of a 10 m straight (near face at x 4.9) that appears when
@@ -1071,10 +1149,11 @@ void lateBoxSweep(
           periodLabel(period, seed).c_str());
         // One line per run, to compare runs between versions of the planner.
         std::printf("[late run] %s: %s, end s %.3f, d max %+.3f, corners %+.3f .. %+.3f, body "
-          "%s, circle %s (%d hits), borrows %d/%d, given up %d, band counts %d, held %d/%d, ways "
+          "%s, footprint %s (%d into a box, %d into cells, %d in Nav2's check), borrows %d/%d, given up %d, band counts %d, held %d/%d, ways "
           "back refused %d\n", trace, p.r.finished ? "goal" : "STOP", p.end_s, p.max_d,
           p.min_corner, p.max_corner, clearanceText(p.min_body_clearance).c_str(),
-          clearanceText(p.min_circle_clearance).c_str(), p.circle_hits, p.borrow_starts, p.backs,
+          clearanceText(p.min_fp_clearance).c_str(), p.fp_hits, p.fp_cells, p.fp_overlaps,
+          p.borrow_starts, p.backs,
           p.given_up, p.band_counted, p.held_kept, p.held_stops, p.way_back_refusals);
         SCOPED_TRACE(trace);
         if (offRoad(p) || (touches(p) && !touches(v1))) {
@@ -1098,8 +1177,8 @@ void lateBoxSweep(
 /// Version 1's stop for the log.
 void printVersionOneStop(const Pass & v1)
 {
-  std::printf("      version 1: end s %.3f, body clearance %.3f m, circle clearance %+.3f m (%d "
-    "hits)\n", v1.end_s, v1.min_body_clearance, v1.min_circle_clearance, v1.circle_hits);
+  std::printf("      version 1: end s %.3f, body clearance %.3f m, footprint clearance %+.3f m (%d "
+    "hits)\n", v1.end_s, v1.min_body_clearance, v1.min_fp_clearance, v1.fp_hits);
 }
 
 // Both lanes blocked: stops before the boxes as version 1, never moves out.
@@ -1249,19 +1328,21 @@ TEST(LaneBorrow, LongBoxesAndBoxesBeforeAZone)
 }
 
 // A second box appears in the oncoming lane while the rover moves out around a box in its lane,
-// its near face 0.3 m or 0.8 m beyond the first box's far face. Whenever no candidate is valid
+// its near face 0.2 m or 0.8 m beyond the first box's far face. Whenever no candidate is valid
 // the held trajectory runs into the second box, and the rover stops on it before that box.
-// (1) 0.3 m: no way back ever fits between the boxes; the rover stands in the oncoming lane past
-// the first box, before the second, and with no reverse it stays there. (2) 0.8 m: a way back
-// that fits within the curvature limit but only inside the band is refused; the rover slows
-// on the held trajectory until, further on and slower, a way back that keeps the band free
-// fits, and takes it. In both, neither box is touched (costmap circle and body) and the body
-// stays on the road.
+// (1) 0.2 m: no way back ever fits between the boxes; the rover stands in the oncoming lane past
+// the first box, before the second, and with no reverse it stays there. (2) 0.8 m: ways back
+// that fit within the curvature limit but only inside the band are refused, until one that keeps
+// the band free fits, and is taken. In both, neither box is touched (costmap footprint and body)
+// and the body stays on the road. With the 0.22 m circle the gaps were 0.3 m and 0.8 m, and at
+// 0.8 m the rover also stopped on the held trajectory before the band-free way back fitted; with
+// the footprint a way back fits between the boxes from 0.3 m on and needs no stop at 0.8 m
+// (DISABLED_BoxAheadGapSweep).
 TEST(LaneBorrow, BoxAheadInTheOncomingLaneDuringABorrow)
 {
   Scenario sc = straight(10.0);
   sc.t_max = 40.0;
-  for (const double gap : {0.3, 0.8}) {
+  for (const double gap : {0.2, 0.8}) {
     for (const double period : kPeriods) {
       for (const unsigned seed : {1u, 2u}) {
         World world;
@@ -1277,16 +1358,18 @@ TEST(LaneBorrow, BoxAheadInTheOncomingLaneDuringABorrow)
           "for the band %d; ", p.held_kept, p.held_stops, p.way_back_refusals);
         if (p.stood_in_borrow_s > 0.0) {
           std::printf("stood %.2f s during the borrow, first at x %.2f m, %.3f m left of the lane "
-            "centre (body %s, circle %s from the boxes while standing)\n", p.stood_in_borrow_s,
+            "centre (body %s, footprint %s from the boxes while standing)\n", p.stood_in_borrow_s,
             p.stand_x, p.stand_y, clearanceText(p.stand_body).c_str(),
-            clearanceText(p.stand_circle).c_str());
+            clearanceText(p.stand_fp).c_str());
         } else {
           std::printf("never stood still during the borrow\n");
         }
         SCOPED_TRACE(label);
         EXPECT_EQ(p.borrow_starts, 1);
-        EXPECT_GT(p.held_stops, 0);
-        EXPECT_EQ(p.circle_hits, 0);
+        if (gap < 0.5) {
+          EXPECT_GT(p.held_stops, 0);
+        }
+        EXPECT_EQ(p.fp_hits, 0);
         EXPECT_GT(p.min_body_clearance, 0.0);
         EXPECT_FALSE(offRoad(p));
         expectSafeCommands(p);
@@ -1304,7 +1387,7 @@ TEST(LaneBorrow, BoxAheadInTheOncomingLaneDuringABorrow)
 }
 
 // A rover whose footprint already touches a lethal cell (one beside it, inside the costmap
-// circle but clear of the body) is held by version 1's obstacle stop: every candidate starts in
+// footprint but clear of the body) is held by version 1's obstacle stop: every candidate starts in
 // contact, none is free, and the stop is where the rover stands, also once a borrow is allowed.
 // No special rule: Nav2's progress checker ends the attempt and the lane tree's recovery takes
 // over (not part of this model). Documents what happens.
@@ -1313,8 +1396,11 @@ TEST(LaneBorrow, FootprintAlreadyInContactStaysStopped)
   Scenario sc = straight(8.0);
   sc.t_max = 15.0;
   World world;
-  // The cell x 0.00..0.05, y -0.20..-0.15: 0.15 m from base_link at the start.
-  world.boxes.push_back(obstacles::box(0.025, -0.175, 0.0, 0.04, 0.04));
+  // The cell x 0.00..0.05, y -0.15..-0.10: the footprint's right side (0.087 m + the padding)
+  // lies in it, the body 0.013 m clear of it (with the 0.22 m circle the cell was y -0.20..-0.15).
+  ASSERT_GT(obstacles::footprint().half_width, 0.10);
+  ASSERT_LT(obstacles::footprint().half_width, 0.15);
+  world.boxes.push_back(obstacles::box(0.025, -0.125, 0.0, 0.04, 0.04));
   for (const double period : kPeriods) {
     const Pass p = drive(sc, withBorrow(measuredPlant(1, period), {}), world);
     printPass("[in contact] " + periodLabel(period, 1), p);
@@ -1423,7 +1509,7 @@ struct PlannerBench
   LaneCorridor corridor;
   FrenetPlanner planner;
   obstacles::Grid grid{-1.0, -2.0, 13.0, 2.0};
-  CollisionFn circle;
+  CollisionFn contact;
   CollisionFn band;
 
   explicit PlannerBench(const SimConfig & cfg, double lane_y = 0.0)
@@ -1435,10 +1521,11 @@ struct PlannerBench
     }
     EXPECT_EQ(ref.build(pts, ReferenceLineParams{}), "");
     corridor.build(ref, cfg.controller.borrow, true);
-    const double band_radius = obstacles::kRobotRadius + cfg.controller.borrow.pass_clearance_m;
-    circle = [this](double x, double y, double) {return grid.circleHits(x, y);};
-    band = [this, band_radius](double x, double y, double) {
-        return grid.circleHits(x, y, band_radius);
+    const obstacles::Footprint band_fp =
+      obstacles::footprint(cfg.controller.borrow.pass_clearance_m);
+    contact = [this](double x, double y, double yaw) {return grid.footprintHits(x, y, yaw);};
+    band = [this, band_fp](double x, double y, double yaw) {
+        return grid.footprintHits(x, y, yaw, band_fp);
       };
   }
 };
@@ -1455,12 +1542,13 @@ TEST(LaneBorrow, BlockedLaneSlowsToTheBorrowSpeed)
   FrenetState start;
   start.s = 1.0;
   start.v = 2.0;
-  // The box's near face 2.0 m ahead of base_link: first contact 1.78 m ahead, in the window.
+  // The box's near face 2.0 m ahead of base_link: first contact about 1.7 m ahead (the
+  // footprint's front), in the window.
   b.grid.add(obstacles::box(start.s + 2.1, 0.0, 0.0, 0.2, 0.2));
   PlanStats st;
-  const Trajectory t = b.planner.plan(b.ref, start, 2.0, b.ref.length(), b.circle, &st,
+  const Trajectory t = b.planner.plan(b.ref, start, 2.0, b.ref.length(), b.contact, &st,
       &b.corridor, false, b.band);
-  const Trajectory v1 = b.planner.plan(b.ref, start, 2.0, b.ref.length(), b.circle);
+  const Trajectory v1 = b.planner.plan(b.ref, start, 2.0, b.ref.length(), b.contact);
   ASSERT_TRUE(st.own_lane_blocked);
   ASSERT_TRUE(t.obstacle_stop);
   ASSERT_TRUE(v1.obstacle_stop);
@@ -1487,24 +1575,28 @@ TEST(LaneBorrow, BlockedLaneSlowsToTheBorrowSpeed)
   EXPECT_GT(v1.profile.speedAt(start.s + 1.0), 1.0);
 }
 
-// The band ranks the candidates free of contact: lethal cells beside the lane that the 0.22 m
-// circle clears on the lane centre (by 0.01 m) but the band does not move the plan to the next
-// end offset that keeps the band free, +0.05 m inside the own lane; without the band the lane
-// centre wins (the smallest end offset).
+// The band ranks the candidates free of contact: lethal cells beside the lane that the footprint
+// clears on the lane centre but the band does not move the plan to the next end offset that keeps
+// the band free, +0.05 m inside the own lane; without the band the lane centre wins (the smallest
+// end offset).
 TEST(LaneBorrow, BandRanksTheCandidatesFreeOfContact)
 {
   const SimConfig cfg = withBorrow(measuredPlant(1, 0.1), {});
-  // Lane centre at y 0.03, the cells' left edge at y -0.20.
-  PlannerBench b(cfg, 0.03);
+  // The cells' left edge at y -0.20; the lane centre so that the footprint's side clears it and
+  // the band's side reaches half the clearance beyond it (with the circle: y 0.03).
+  const double hw = obstacles::footprint().half_width;
+  const double lane_y = -0.20 + hw + kClearance - 0.025;
+  ASSERT_GT(lane_y + 0.05 - hw - kClearance, -0.20);   // +0.05 m keeps the band free
+  PlannerBench b(cfg, lane_y);
   b.grid.add(obstacles::box(5.0, -0.31, 0.0, 0.2, 0.2));
   FrenetState start;
   start.s = 3.0;
   start.v = 0.30;
   PlanStats with_band;
   PlanStats without;
-  const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, &with_band,
+  const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.contact, &with_band,
       &b.corridor, false, b.band);
-  const Trajectory u = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, &without,
+  const Trajectory u = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.contact, &without,
       &b.corridor, false);
   std::printf("[band] with the band: d_end %+.2f m (%d band checks, counted %d); without: "
     "d_end %+.2f m\n", t.d_end, with_band.band_checks, with_band.band_counted, u.d_end);
@@ -1543,13 +1635,13 @@ TEST(LaneBorrow, WayBackDuringABorrowKeepsTheBandFree)
   PlanStats centre_in;
   PlanStats no_band;
   PlanStats in_lane;
-  const Trajectory t_all = b.planner.plan(b.ref, out_lane, 0.30, b.ref.length(), b.circle,
+  const Trajectory t_all = b.planner.plan(b.ref, out_lane, 0.30, b.ref.length(), b.contact,
       &all_in, &b.corridor, true, band_below(0.18));
-  const Trajectory t_centre = b.planner.plan(b.ref, out_lane, 0.30, b.ref.length(), b.circle,
+  const Trajectory t_centre = b.planner.plan(b.ref, out_lane, 0.30, b.ref.length(), b.contact,
       &centre_in, &b.corridor, true, band_below(0.03));
-  const Trajectory t_none = b.planner.plan(b.ref, out_lane, 0.30, b.ref.length(), b.circle,
+  const Trajectory t_none = b.planner.plan(b.ref, out_lane, 0.30, b.ref.length(), b.contact,
       &no_band, &b.corridor, true);
-  const Trajectory t_own = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.circle, &in_lane,
+  const Trajectory t_own = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.contact, &in_lane,
       &b.corridor, false, band_below(0.18));
   std::printf("[way back] band below 0.18 m: d_end %+.2f m (%d refused); below 0.03 m: d_end "
     "%+.2f m (%d refused); no band: d_end %+.2f m; in its own lane, band below 0.18 m: d_end "
@@ -1572,9 +1664,10 @@ TEST(LaneBorrow, WayBackDuringABorrowKeepsTheBandFree)
 
 // A move out of the own lane keeps the band free, as the way back does (R3 of the give-up fix,
 // design D16): the rover in its lane, a box on the lane centre 1.6 m ahead. With the band of the
-// costmap's circle the move out is taken (band free); with a band every move out reaches (beyond
-// 0.15 m left of the lane centre) every move out is refused and the plan is the own lane's
-// obstacle stop; without a band the move out is taken as before.
+// costmap's footprint the move out is taken (band free); with a band every move out reaches
+// (beyond 0.15 m left of the lane centre) every move out is refused and the plan is the own lane's
+// obstacle stop; without a band the move out is taken, to the first offset the footprint clears
+// (0.25 m; 0.35 m with the 0.22 m circle).
 TEST(LaneBorrow, MoveOutKeepsTheBandFree)
 {
   const SimConfig cfg = withBorrow(measuredPlant(1, 0.1), {});
@@ -1589,13 +1682,13 @@ TEST(LaneBorrow, MoveOutKeepsTheBandFree)
   PlanStats real_band;
   PlanStats all_out;
   PlanStats no_band;
-  const Trajectory t_real = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.circle,
+  const Trajectory t_real = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.contact,
       &real_band, &b.corridor, true, b.band);
-  const Trajectory t_all = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.circle, &all_out,
+  const Trajectory t_all = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.contact, &all_out,
       &b.corridor, true, band_above(0.15));
-  const Trajectory t_none = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.circle, &no_band,
+  const Trajectory t_none = b.planner.plan(b.ref, own, 0.30, b.ref.length(), b.contact, &no_band,
       &b.corridor, true);
-  std::printf("[move out band] the circle's band: d_end %+.2f m (%d refused); a band beyond 0.15 m: "
+  std::printf("[move out band] the footprint's band: d_end %+.2f m (%d refused); a band beyond 0.15 m: "
     "d_end %+.2f m, obstacle stop %d (%d refused); no band: d_end %+.2f m\n", t_real.d_end,
     real_band.move_out_band_refusals, t_all.d_end, t_all.obstacle_stop,
     all_out.move_out_band_refusals, t_none.d_end);
@@ -1607,7 +1700,8 @@ TEST(LaneBorrow, MoveOutKeepsTheBandFree)
   EXPECT_TRUE(t_all.obstacle_stop);
   EXPECT_NEAR(t_all.d_end, 0.0, 1e-9);
   EXPECT_EQ(no_band.move_out_band_refusals, 0);
-  EXPECT_GE(t_none.d_end, 0.30);
+  EXPECT_NEAR(t_none.d_end, 0.05 * std::ceil((0.10 + obstacles::footprint().half_width) / 0.05),
+    1e-9);
 }
 
 // The road check of the plan on the own end offsets: a rover outside its lane without
@@ -1630,9 +1724,9 @@ TEST(LaneBorrow, FallbackStopsBeforeTheRoadsEdge)
   ASSERT_GT(at_start, 0.02);
   ASSERT_LT(at_start, 0.05);
   PlanStats st;
-  const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, &st,
+  const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.contact, &st,
       &b.corridor, false, b.band);
-  const Trajectory v1 = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle);
+  const Trajectory v1 = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.contact);
   const double check_to = start.s + cfg.controller.planner.collision_check_length_m;
   double v1_out = 0.0;
   for (double s = start.s; s <= check_to + 1e-9; s += 0.05) {
@@ -1653,7 +1747,7 @@ TEST(LaneBorrow, FallbackStopsBeforeTheRoadsEdge)
 // From standstill (the rover held at its obstacle stop, or after the lane tree's back-up), how
 // far before the box's near face base_link must be for a move out within the share of the
 // curvature limit, at the rover's settings, with the borrow allowed. At the obstacle stop
-// (obstacle_stop_margin_m before the costmap circle's contact) none fits, so a held rover never
+// (obstacle_stop_margin_m before the costmap footprint's contact) none fits, so a held rover never
 // gets a pass plan there; after back-ups of 0.30 m the result is printed.
 TEST(LaneBorrow, MoveOutNeedsRoomBeforeTheBox)
 {
@@ -1667,7 +1761,7 @@ TEST(LaneBorrow, MoveOutNeedsRoomBeforeTheBox)
       start.s = 1.0;
       start.v = 0.0;
       b.grid.add(obstacles::box(start.s + gap + 0.1, 0.0, 0.0, 0.2, 0.2));
-      const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, nullptr,
+      const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.contact, nullptr,
           &b.corridor, true, b.band);
       *k = t.max_abs_kappa;
       return !t.obstacle_stop && !b.corridor.contains(b.ref, start.s, t.d_end, 0.0, false);
@@ -1686,7 +1780,9 @@ TEST(LaneBorrow, MoveOutNeedsRoomBeforeTheBox)
       "%.2f m before the near face (|k| %.2f = %.0f %% of the limit)\n", 100 * share, needed, k,
       100 * k / kmax);
   }
-  const double stop_gap = obstacles::kRobotRadius + cfg.controller.planner.obstacle_stop_margin_m;
+  // The stop: obstacle_stop_margin_m before the footprint's front reaches the box's cells (the
+  // near face here lies on a cell edge).
+  const double stop_gap = obstacles::footprint().front + cfg.controller.planner.obstacle_stop_margin_m;
   for (int backups = 0; backups <= 3; ++backups) {
     double k = 0.0;
     const double gap = stop_gap + 0.30 * backups;
@@ -1766,16 +1862,15 @@ TEST(LaneBorrow, MoveOutLimitsAtThePassSpeed)
   EXPECT_EQ(newly_refused, 0);
 }
 
-// Planning time of one re-plan with 143 candidates and both footprints (the circle and the
+// Planning time of one re-plan with 143 candidates and both footprints (the costmap's and the
 // band), worst cases. (1) Both lanes blocked after a borrow was confirmed: the own lane is
 // planned, then all candidates and the version-1 fallback; the wall, one cell deep across both
 // lanes, where these two plans need the most collision checks within the checked length.
 // (2) The full band count while a borrow goes on: every candidate is free of contact and has a
 // pose in the band, so the band poses of every one are counted; (a) the same wall just beyond
-// the circle's reach at the end of the checked length but within the band's, (b) a cell beside
-// the rover inside the band but clear of the circle. Collision checks on the cell model of
-// obstacles.hpp (it scans every cell within the radius, slower than the costmap's outline check
-// of test_plugin). Wall time and the thread's CPU time. The full count is reported, not held
+// the footprint's reach at the end of the checked length but within the band's, (b) a cell beside
+// the rover inside the band but clear of the footprint. Collision checks on the cell model of
+// obstacles.hpp (the cells along the footprint's edges, as Nav2's check). Wall time and the thread's CPU time. The full count is reported, not held
 // to a limit.
 TEST(LaneBorrow, PlanningTimeWorstCase)
 {
@@ -1785,7 +1880,8 @@ TEST(LaneBorrow, PlanningTimeWorstCase)
   const LaneCorridor & corridor = bench.corridor;
   const FrenetPlanner & planner = bench.planner;
   obstacles::Grid & grid = bench.grid;
-  const CollisionFn & circle = bench.circle;
+  const CollisionFn & circle = bench.contact;
+  const obstacles::Footprint fp = obstacles::footprint();
   const CollisionFn & band = bench.band;
   const auto wall = [&grid](double x) {
       grid.clear();
@@ -1798,11 +1894,12 @@ TEST(LaneBorrow, PlanningTimeWorstCase)
   FrenetState start;
   start.s = 1.0;
   start.v = 0.30;
-  // (1): the wall's near face up to 2.15 m ahead, so the circle reaches it within the checked
-  // length (2.0 m) from every start below.
+  // (1): the wall's near face up to the checked length (2.0 m) plus the footprint's front less
+  // 0.07 m ahead, so the footprint reaches it within the checked length from every start below.
   double worst_ahead = 0.0;
   int worst_checks = -1;
-  for (double ahead = 0.25; ahead <= 2.15 + 1e-9; ahead += 0.01) {
+  const double ahead_max = 2.0 + fp.front - 0.07;
+  for (double ahead = 0.25; ahead <= ahead_max + 1e-9; ahead += 0.01) {
     wall(start.s + ahead);
     PlanStats a, b;
     both(start, &a, &b);
@@ -1811,9 +1908,12 @@ TEST(LaneBorrow, PlanningTimeWorstCase)
       worst_ahead = ahead;
     }
   }
-  // (2a): the wall's near face on a cell edge 2.23 m ahead: 0.23 m from the last checked pose,
-  // clear of the circle, inside the band.
-  const double band_wall = 2.23;
+  // (2a): the wall's near face on a cell edge beyond the last checked pose (2.0 m) by more than
+  // the footprint's front and less than the band's: clear of the footprint, inside the band (the
+  // starts below lie 0.02 m past a cell edge).
+  const double band_wall = 2.03 + 0.05 * std::round((fp.front + 0.5 * kClearance - 0.03) / 0.05);
+  ASSERT_GT(band_wall - 2.0, fp.front);
+  ASSERT_LT(band_wall - 2.0, fp.front + kClearance);
   std::vector<double> blocked_us, blocked_cpu_us, free_us, v1_us;
   std::vector<double> wall_band_cpu_us, beside_cpu_us;
   int checks = 0;
@@ -1859,9 +1959,10 @@ TEST(LaneBorrow, PlanningTimeWorstCase)
     EXPECT_FALSE(w.own_offsets_only);
     wall_band_checks = w.collision_checks + w.band_checks;
 
-    // (2b) A cell 0.23 m right of base_link, a borrow going on.
+    // (2b) A cell beside the rover (its left edge at y -0.20) inside the band, clear of the
+    // footprint, a borrow going on.
     FrenetState beside = start;
-    beside.d = 0.03;
+    beside.d = -0.20 + fp.half_width + 0.5 * kClearance;
     grid.clear();
     grid.add(obstacles::box(beside.s, -0.225, 0.0, 0.01, 0.01));
     PlanStats c;
@@ -1893,6 +1994,313 @@ TEST(LaneBorrow, PlanningTimeWorstCase)
   std::printf("[time] version 1 (13 candidates), all blocked: mean %.0f us, p95 %.0f us, max "
     "%.0f us\n", v.mean, v.p95, v.max);
   EXPECT_LT(bc.max, 10000.0);
+}
+
+
+namespace
+{
+
+// --- The footprint's own cases (2026-12-11): the parked car beside the lane (G3), the box's
+// picture growing by one cell during a pass (G4). ---
+
+/// A parked car (0.30 x 0.20 m box, its long side along the lane) beside the own lane's right
+/// edge, its near side `side` metres from the lane centre; the lane centre at y lane_y on a
+/// straight along x (lane_y moves the box and the lane together against the costmap's cells).
+/// Borrowing as given. Returns the run.
+Pass parkedCar(
+  const SimConfig & cfg, double side, double lane_y, bool borrow, bool circle = false)
+{
+  Scenario sc = straight(8.0, lane_y);
+  sc.t_max = 60.0;
+  World world;
+  world.boxes.push_back(obstacles::box(4.0, lane_y - side - 0.10, 0.0, 0.30, 0.20));
+  world.circle_footprint = circle;
+  SimConfig c = borrow ? withBorrow(cfg, {}) : cfg;
+  if (circle) {
+    c.controller.borrow.pass_clearance_m = 0.02;
+  }
+  return drive(sc, c, world, 4.15);
+}
+
+struct ParkedTally
+{
+  int runs{0};
+  int by{0};          // reached the goal without ever planning an obstacle stop
+  int stopped{0};     // planned an obstacle stop at some cycle
+  int not_finished{0};
+  int touching{0};
+  int borrows{0};
+  double min_fp{1e9};
+  double min_body{1e9};
+};
+
+/// Every alignment (lane_y 0.00 .. 0.04 m in steps of 0.01 m), period and seed at one side
+/// distance.
+ParkedTally parkedSweep(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  double side, bool borrow, const std::vector<unsigned> & seeds, bool circle = false,
+  bool print_runs = false)
+{
+  ParkedTally t;
+  for (int a = 0; a <= 4; ++a) {
+    const double lane_y = 0.01 * a;
+    for (const double period : kPeriods) {
+      for (const unsigned seed : seeds) {
+        const Pass p = parkedCar(config(seed, period), side, lane_y, borrow, circle);
+        ++t.runs;
+        const bool by = p.r.finished && p.obstacle_stop_cycles == 0;
+        t.by += by ? 1 : 0;
+        t.stopped += p.obstacle_stop_cycles > 0 ? 1 : 0;
+        t.not_finished += p.r.finished ? 0 : 1;
+        t.touching += touches(p) ? 1 : 0;
+        t.borrows += p.borrow_starts > 0 ? 1 : 0;
+        t.min_fp = std::min(t.min_fp, p.min_fp_clearance);
+        t.min_body = std::min(t.min_body, p.min_body_clearance);
+        if (print_runs || !by) {
+          std::printf("[parked run] %s side %.2f m, lane y %+.2f, %s: %s, obstacle-stop cycles %d, "
+            "d min %+.3f max %+.3f, footprint %s, body %s, borrows %d, end s %.2f\n", tag.c_str(),
+            side, lane_y, periodLabel(period, seed).c_str(), p.r.finished ? "goal" : "STOP",
+            p.obstacle_stop_cycles, p.min_d, p.max_d, clearanceText(p.min_fp_clearance).c_str(),
+            clearanceText(p.min_body_clearance).c_str(), p.borrow_starts, p.end_s);
+        }
+      }
+    }
+  }
+  std::printf("[parked] %s side %.2f m, borrowing %s, %s: %d runs, by without a stop %d, a stop "
+    "planned %d, goal not reached %d, touching %d, borrows %d | footprint clearance %s, body %s\n",
+    tag.c_str(), side, borrow ? "on" : "off", circle ? "the 0.22 m circle" : "the footprint",
+    t.runs, t.by, t.stopped, t.not_finished, t.touching, t.borrows,
+    clearanceText(t.min_fp).c_str(), clearanceText(t.min_body).c_str());
+  return t;
+}
+
+/// The smallest side distance (0.01 m steps from `from` down) at which every run still drives by.
+void smallestSide(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  bool circle, double from, double to)
+{
+  double smallest = kNaN;
+  for (double side = from; side >= to - 1e-9; side -= 0.01) {
+    bool all = true;
+    for (const bool borrow : {false, true}) {
+      const ParkedTally t = parkedSweep(tag, config, side, borrow, {1u, 2u, 3u}, circle);
+      all = all && t.by == t.runs && t.touching == 0;
+    }
+    if (!all) {
+      break;
+    }
+    smallest = side;
+  }
+  std::printf("[parked smallest] %s, %s: every run drives by down to a side distance of %.2f m\n",
+    tag.c_str(), circle ? "the 0.22 m circle" : "the footprint", smallest);
+}
+
+/// G4: the box's picture grows by one cell on every side `delay` seconds after the borrow started
+/// (the simulator's give-up of tasks 5.9: the costmap's box grew by a cell into the held pass).
+Pass grownDuringPass(
+  const SimConfig & cfg, const std::string & where, double delay, bool circle = false)
+{
+  const bool arc = where == "forward half circle";
+  Scenario sc = arc ? halfCircle() : straight(10.0);
+  sc.t_max = 60.0;
+  World world;
+  const obstacles::Rect b = arc ? obstacles::box(2.5 + 2.2, 0.0, M_PI / 2.0, 0.2, 0.2) :
+    obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2);
+  world.boxes.push_back(b);
+  world.late_box = obstacles::Rect{b.cx, b.cy, b.yaw, b.hl + 0.05, b.hw + 0.05};
+  world.appear_on_borrow_start = true;
+  world.appear_after_borrow_start_s = delay;
+  world.circle_footprint = circle;
+  SimConfig c = withBorrow(cfg, arc ? hall::noBorrowZones() : std::vector<std::vector<Point2>>{});
+  if (circle) {
+    c.controller.borrow.pass_clearance_m = 0.02;
+  }
+  return drive(sc, c, world, arc ? kArcBoxS + 0.1 : 5.1);
+}
+
+/// One line and the tally of the G4 runs of one case.
+int grownSweep(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  const std::string & where, bool circle, const std::vector<unsigned> & seeds)
+{
+  int ok = 0;
+  int runs = 0;
+  for (const double delay : {0.0, 0.3, 0.6, 1.0, 1.5, 2.0}) {
+    int passed = 0;
+    int given_up = 0;
+    int touching = 0;
+    int off = 0;
+    int held_stops = 0;
+    double min_fp = 1e9;
+    for (const double period : kPeriods) {
+      for (const unsigned seed : seeds) {
+        const Pass p = grownDuringPass(config(seed, period), where, delay, circle);
+        const bool pass = p.r.finished && p.given_up == 0 && p.borrow_starts >= 1 &&
+          p.borrow_starts == p.backs && !touches(p) && !offRoad(p);
+        ++runs;
+        ok += pass ? 1 : 0;
+        passed += pass ? 1 : 0;
+        given_up += p.given_up > 0 ? 1 : 0;
+        touching += touches(p) ? 1 : 0;
+        off += offRoad(p) ? 1 : 0;
+        held_stops += p.held_stops > 0 ? 1 : 0;
+        min_fp = std::min(min_fp, p.min_fp_clearance);
+        if (!pass) {
+          std::printf("[grown run] %s %s %s delay %.1f s, %s: %s, given up %d, held stops %d, "
+            "footprint %s, body %s, corners up to %+.3f, end s %.2f\n", tag.c_str(),
+            where.c_str(), circle ? "circle" : "footprint", delay,
+            periodLabel(period, seed).c_str(), p.r.finished ? "goal" : "STOP", p.given_up,
+            p.held_stops, clearanceText(p.min_fp_clearance).c_str(),
+            clearanceText(p.min_body_clearance).c_str(), p.max_corner, p.end_s);
+        }
+      }
+    }
+    std::printf("[grown] %s %s, %s, the picture grows by a cell %.1f s after the borrow start: "
+      "%d of %d pass | given up %d, stopped on the held pass %d, touching %d, off the road %d | "
+      "footprint clearance to the grown picture %s\n", tag.c_str(), where.c_str(),
+      circle ? "the 0.22 m circle, band 0.02 m" : "the footprint", delay, passed,
+      4 * static_cast<int>(seeds.size()), given_up, held_stops, touching, off,
+      clearanceText(min_fp).c_str());
+  }
+  return runs - ok;
+}
+
+}  // namespace
+
+// G3: a parked car beside the lane, its side 0.26 m from the lane centre (the simulator's bay P1,
+// where the 0.22 m circle stood beside it for 24 s): the rover drives by without planning a stop
+// at every alignment of the car against the costmap's cells (1 cm steps over one cell), with
+// borrowing off and on, rover settings.
+TEST(LaneBorrowFootprint, ParkedCarBesideTheLaneIsDrivenBy)
+{
+  for (const bool borrow : {false, true}) {
+    const ParkedTally t = parkedSweep("rover",
+        [](unsigned seed, double period) {return measuredPlant(seed, period);}, 0.26, borrow,
+        {1u, 2u, 3u});
+    EXPECT_EQ(t.by, t.runs);
+    EXPECT_EQ(t.touching, 0);
+    EXPECT_EQ(t.borrows, 0);
+  }
+}
+
+// G3 by hand: the smallest side distance at which every run still drives by, the footprint and
+// the 0.22 m circle, rover settings (PARKED_FROM, PARKED_TO change the range).
+TEST(LaneBorrowFootprint, DISABLED_ParkedCarSmallestSide)
+{
+  const double from = std::getenv("PARKED_FROM") ? std::atof(std::getenv("PARKED_FROM")) : 0.26;
+  const double to = std::getenv("PARKED_TO") ? std::atof(std::getenv("PARKED_TO")) : 0.10;
+  const auto cfg = [](unsigned seed, double period) {return measuredPlant(seed, period);};
+  smallestSide("rover", cfg, false, from, to);
+  smallestSide("rover", cfg, true, std::max(from, 0.30), 0.20);
+}
+
+// G4: a pass survives the box's picture growing by one cell (0.05 m on every side) during the
+// pass, on the straight and the forward lane's half circle, rover settings; with the 0.22 m circle
+// and its 0.02 m band (before) it is printed for comparison.
+TEST(LaneBorrowFootprint, PassSurvivesTheBoxGrowingByACell)
+{
+  const auto cfg = [](unsigned seed, double period) {return measuredPlant(seed, period);};
+  for (const std::string where : {"straight", "forward half circle"}) {
+    EXPECT_EQ(grownSweep("rover", cfg, where, false, {1u, 2u, 3u}), 0) << where;
+    grownSweep("rover", cfg, where, true, {1u});
+  }
+}
+
+
+namespace
+{
+
+/// From standstill: the rover starts at rest on a straight with a 0.20 m box on its lane centre
+/// whose near face is `gap` metres ahead of base_link (known from the start). For every gap from
+/// gap_from to gap_to (0.05 m apart), period and seed: does it pass (borrow, back, goal, nothing
+/// touched, on the road) or stop in its lane? Prints the smallest gap from which every run passes.
+void roomFromStandstill(
+  const std::string & tag, const std::function<SimConfig(unsigned, double)> & config,
+  double gap_from, double gap_to, const std::vector<unsigned> & seeds)
+{
+  for (const double period : kPeriods) {
+    double all_from = kNaN;
+    for (int g = static_cast<int>(std::round((gap_to - gap_from) / 0.05)); g >= 0; --g) {
+      const double gap = gap_from + 0.05 * g;
+      int pass = 0;
+      int bad = 0;
+      for (const unsigned seed : seeds) {
+        Scenario sc = straight(8.0);
+        sc.t_max = 40.0;
+        World world;
+        world.boxes.push_back(obstacles::box(gap + 0.1, 0.0, 0.0, 0.2, 0.2));
+        const Pass p = drive(sc, withBorrow(config(seed, period), {}), world, gap + 0.2);
+        const bool ok = p.r.finished && p.borrow_starts >= 1 && p.borrow_starts == p.backs &&
+          !touches(p) && !offRoad(p);
+        pass += ok ? 1 : 0;
+        bad += (touches(p) || offRoad(p)) ? 1 : 0;
+      }
+      std::printf("[standstill] %s %.3f s, near face %.2f m ahead: %d of %zu pass, %d touching or off "
+        "the road\n", tag.c_str(), period, gap, pass, seeds.size(), bad);
+      if (pass == static_cast<int>(seeds.size())) {
+        all_from = gap;
+      } else {
+        break;
+      }
+    }
+    std::printf("[standstill] %s %.3f s: every run passes from %.2f m before the near face\n",
+      tag.c_str(), period, all_from);
+  }
+}
+
+/// The second box in the oncoming lane (BoxAheadInTheOncomingLaneDuringABorrow) at gaps from
+/// 0.0 to 0.8 m beyond the first box's far face: how each run ends.
+void boxAheadGapSweep(const std::string & tag,
+  const std::function<SimConfig(unsigned, double)> & config)
+{
+  Scenario sc = straight(10.0);
+  sc.t_max = 40.0;
+  for (int g = 0; g <= 8; ++g) {
+    const double gap = 0.1 * g;
+    int finished = 0, stood = 0, held_stops = 0, refusals = 0, touching = 0, off = 0, out = 0;
+    double body = 1e9;
+    double fp = 1e9;
+    int overlapping = 0;
+    for (const double period : kPeriods) {
+      for (const unsigned seed : {1u, 2u}) {
+        World world;
+        world.boxes.push_back(obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2));
+        world.late_box = obstacles::box(5.2 + gap, 0.4, 0.0, 0.2, 0.2);
+        world.appear_at_s = 4.3;
+        const Pass p = drive(sc, withBorrow(config(seed, period), {}), world);
+        finished += p.r.finished ? 1 : 0;
+        stood += p.stood_in_borrow_s > 0.0 ? 1 : 0;
+        held_stops += p.held_stops > 0 ? 1 : 0;
+        refusals += p.way_back_refusals > 0 ? 1 : 0;
+        touching += touches(p) ? 1 : 0;
+        off += offRoad(p) ? 1 : 0;
+        out += (!p.r.finished && p.end.y > kOwnLaneBase) ? 1 : 0;
+        body = std::min(body, p.min_body_clearance);
+        fp = std::min(fp, p.min_fp_clearance);
+        overlapping += p.fp_cells > 0 ? 1 : 0;
+      }
+    }
+    std::printf("[box ahead gap] %s %.1f m: of 8 runs goal %d, stood in the borrow %d, stopped on "
+      "the held trajectory %d, ways back refused %d, standing in the oncoming lane at the end %d, "
+      "touching %d (footprint into cells %d), off the road %d | body clearance %s, "
+      "footprint %s\n", tag.c_str(), gap, finished, stood, held_stops, refusals, out, touching,
+      overlapping, off, clearanceText(body).c_str(), clearanceText(fp).c_str());
+  }
+}
+
+}  // namespace
+
+// By hand: the room a move out needs from standstill, closed loop, per control period.
+TEST(LaneBorrowFootprint, DISABLED_RoomFromStandstill)
+{
+  roomFromStandstill("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);},
+    0.30, 1.50, {1u, 2u, 3u});
+}
+
+// By hand: where the second box in the oncoming lane stops the rover, and where a way back fits.
+TEST(LaneBorrowFootprint, DISABLED_BoxAheadGapSweep)
+{
+  boxAheadGapSweep("rover", [](unsigned seed, double period) {return measuredPlant(seed, period);});
 }
 
 #ifdef NAV2_CONFIG_DIR
@@ -2152,7 +2560,7 @@ void printViewRun(const std::string & label, const Pass & p, double s_near)
   std::printf("%-46s %s | gap to the near face: first blocked %s, confirmed %s, borrow start %s, "
     "commit point %s m | view missing %d cycles, max corner then %s m, stood %.2f s (creep %.4f "
     "m), cleared %d (at d %s m, heading %s deg) | %d given up | borrows %d/%d | d max %+.3f m, "
-    "corners %+.3f .. %+.3f m | body %s, circle %s (%d hits) | v 0 in the pass %d | end s %.2f\n",
+    "corners %+.3f .. %+.3f m | body %s, footprint %s (%d hits) | v 0 in the pass %d | end s %.2f\n",
     label.c_str(), p.r.finished ? "goal" : "STOP",
     num(gapTo(s_near, p.s_first_blocked)).c_str(), num(gapTo(s_near, p.s_confirmed)).c_str(),
     num(gapTo(s_near, p.s_borrow_start)).c_str(), num(gapTo(s_near, p.s_commit)).c_str(),
@@ -2160,8 +2568,8 @@ void printViewRun(const std::string & label, const Pass & p, double s_near)
     "%+.3f").c_str(), p.stood_for_view_s, p.creep_m, p.view_cleared,
     num(p.cleared_d, "%+.3f").c_str(), num(p.cleared_heading_deg, "%+.1f").c_str(), p.given_up,
     p.borrow_starts, p.backs, p.max_d, p.min_corner, p.max_corner,
-    clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_circle_clearance).c_str(),
-    p.circle_hits, p.zero_v_in_pass, p.end_s);
+    clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_fp_clearance).c_str(),
+    p.fp_hits, p.zero_v_in_pass, p.end_s);
 }
 
 /// Which rule ended a run that did not reach the goal.
@@ -2337,7 +2745,13 @@ void viewPasses(
           start_min = std::min(start_min, gs);
           start_max = std::max(start_max, gs);
         }
-        if (c.always_seen) {
+        // The stretch is seen in these cases with the view checked on a 0.234 m circle (the
+        // stack's circle before 2026-12-11) or on the footprint's own cells; with the plugin's
+        // rule for a polygon, its circumscribed circle (0.318 m), it is never seen and the rover
+        // waits at the commit point in every case (design Findings 19).
+        const bool seen_case = c.always_seen &&
+          (cam.footprint_cells || cam.footprint_radius_m <= 0.25);
+        if (seen_case) {
           EXPECT_TRUE(p.r.finished);
         }
         EXPECT_FALSE(touches(p));
@@ -2427,7 +2841,11 @@ void viewMissing(
           // The whole oncoming lane cut until then: the first poses of the move out, beside the
           // rover by now, were never in the scan and cannot be seen from the commit point.
           ok += !p.r.finished && p.view_cleared == 0 ? 1 : 0;
-        } else if (late > 0.0 && !c.always_seen && !p.r.finished) {
+        } else if (late > 0.0 && (!c.always_seen || obstacles::circumscribedRadius() > 0.25) &&
+          !p.r.finished)
+        {
+          // With the footprint's circumscribed circle (0.318 m) the view never clears, also on the
+          // straight and the backward lane's half circle (design Findings 19).
           // The forward lane's half circle: the stretch's cells at the oncoming lane's inner edge
           // stay outside the scan from the commit point (Findings 16): the rover keeps waiting.
           EXPECT_EQ(p.view_cleared, 0);
@@ -2553,10 +2971,10 @@ TEST(LaneBorrowView, CommitPointOfAMoveOut)
   start.v = 0.30;
   b.grid.add(obstacles::box(start.s + 1.5 + 0.1, 0.0, 0.0, 0.2, 0.2));
   PlanStats own;
-  b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, &own, &b.corridor, false, b.band);
+  b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.contact, &own, &b.corridor, false, b.band);
   ASSERT_TRUE(own.own_lane_blocked);
   const double view_to = own.first_contact_s + cfg.controller.borrow.view_beyond_contact_m;
-  const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.circle, nullptr,
+  const Trajectory t = b.planner.plan(b.ref, start, 0.30, b.ref.length(), b.contact, nullptr,
       &b.corridor, true, b.band);
   ASSERT_FALSE(b.corridor.contains(b.ref, start.s, t.d_end, 0.0, false));
   const double edge = b.planner.ownLaneEnd(b.ref, t, start.s, view_to, b.corridor);
@@ -2582,7 +3000,7 @@ TEST(LaneBorrowView, CommitPointOfAMoveOut)
   // A plan that stays in its own lane.
   FrenetState free_start = start;
   free_start.s = 6.0;
-  const Trajectory in_lane = b.planner.plan(b.ref, free_start, 0.30, b.ref.length(), b.circle,
+  const Trajectory in_lane = b.planner.plan(b.ref, free_start, 0.30, b.ref.length(), b.contact,
       nullptr, &b.corridor, true, b.band);
   EXPECT_TRUE(std::isinf(b.planner.ownLaneEnd(b.ref, in_lane, free_start.s, free_start.s + 2.0,
     b.corridor)));
@@ -2849,14 +3267,15 @@ void tallyRun(
   }
   std::printf("[giveup run] %s: %s | first blocked %s, confirmed %s, borrow start %s (gap to the "
     "near face; d_end %s, %d band poses) | given up %d at gap %s, held pass free then %d | corners up to %+.3f, after the "
-    "give-up %s, at the end %+.3f | body %s, circle %s (%d hits) | held kept %d, stopped on %d, "
+    "give-up %s, at the end %+.3f | body %s, footprint %s (%d into a box, %d into cells, %d in Nav2's check) | held kept %d, stopped on %d, "
     "moves out refused for the band %d | end s %.2f\n", trace.c_str(), outcomeName(o), num(p.s_first_blocked).c_str(),
     num(p.s_confirmed).c_str(), num(p.s_borrow_start).c_str(),
     num(p.d_end_at_borrow_start, "%+.2f").c_str(), p.band_poses_at_borrow_start, p.given_up,
     num(p.s_given_up).c_str(), p.held_free_at_give_up, p.max_corner,
     num(p.given_up > 0 ? p.max_corner_after_given_up : kNaN, "%+.3f").c_str(), p.end_corner,
-    clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_circle_clearance).c_str(),
-    p.circle_hits, p.held_kept, p.held_stops, p.move_out_band_refusals, p.end_s);
+    clearanceText(p.min_body_clearance).c_str(), clearanceText(p.min_fp_clearance).c_str(),
+    p.fp_hits, p.fp_cells, p.fp_overlaps, p.held_kept, p.held_stops, p.move_out_band_refusals,
+    p.end_s);
 }
 
 std::string tallyText(const std::map<Outcome, int> & n)
@@ -3229,6 +3648,22 @@ TEST_F(LaneBorrowSimSpeed, DISABLED_ViewVariants)
     {1u}, 3.0, true);
   viewMissing("sim", simSpeed, {1u}, 3.0, true);
 }
+// The view rule with the footprint (G6, by hand): the plugin's rule (the footprint's circumscribed
+// circle, 0.318 m) is the regular test; here two variants: the cells of the footprint rectangle
+// itself, and the circle of the stack's footprint before 2026-12-11 (0.234 m).
+TEST_F(LaneBorrowSimSpeed, DISABLED_ViewWithTheFootprint)
+{
+  camera::CameraParams rect;
+  rect.footprint_cells = true;
+  camera::CameraParams old_circle;
+  old_circle.footprint_radius_m = 0.234;
+  const auto rover = [](unsigned seed, double period) {return measuredPlant(seed, period);};
+  viewPasses("rover, footprint cells", rover, {1u, 2u, 3u}, rect);
+  viewPasses("sim, footprint cells", simSpeed, {1u, 2u, 3u}, rect);
+  viewPasses("rover, circle 0.234 m", rover, {1u, 2u, 3u}, old_circle);
+  viewPasses("sim, circle 0.234 m", simSpeed, {1u, 2u, 3u}, old_circle);
+}
+
 // Diagnostics (run by hand): where the stretch of the held move out is not seen while the rover
 // waits at the commit point (VIEW_CASE, VIEW_PERIOD, VIEW_SEED, VIEW_AT, VIEW_SIM set): the poses outside the own lane up to the box's near face that are
 // not in view, and their unseen cells, from base_link (ahead, left) and from the lane (s, d).
@@ -3264,7 +3699,7 @@ TEST_F(LaneBorrowSimSpeed, DISABLED_WhereTheStretchIsNotSeen)
         }
         std::string cells;
         int n = 0;
-        const double r = obstacles::kRobotRadius;
+        const double r = obstacles::circumscribedRadius();
         for (double x = std::floor((q.x - r) / 0.05) * 0.05; x <= q.x + r; x += 0.05) {
           for (double y = std::floor((q.y - r) / 0.05) * 0.05; y <= q.y + r; y += 0.05) {
             const double cx = x + 0.025;
@@ -3333,27 +3768,381 @@ TEST_F(LaneBorrowSimSpeed, LatePassPassesOrStopsInTheLane)
   }
 }
 
+
+// Diagnostic by hand: one late-box run at the simulator's profile (DIAG_GAP, DIAG_PERIOD,
+// DIAG_SEED), every plant sample where the true footprint overlaps the box's cells or the body
+// comes within 0.10 m of the box, with the controller's state.
+TEST_F(LaneBorrowSimSpeed, DISABLED_LateBoxDiag)
+{
+  const double gap = std::getenv("DIAG_GAP") ? std::atof(std::getenv("DIAG_GAP")) : 1.2;
+  const double period = std::getenv("DIAG_PERIOD") ? std::atof(std::getenv("DIAG_PERIOD")) :
+    0.025;
+  const unsigned seed = std::getenv("DIAG_SEED") ? std::atoi(std::getenv("DIAG_SEED")) : 1;
+  const bool sim = std::getenv("DIAG_ROVER") == nullptr;
+  Scenario sc = straight(10.0);
+  sc.t_max = 40.0;
+  World world;
+  world.late_box = obstacles::box(5.0, 0.0, 0.0, 0.2, 0.2);
+  world.appear_at_s = 4.9 - gap;
+  int printed = 0;
+  obstacles::Grid cells(-6.0, -6.0, 18.0, 6.0);
+  cells.add(world.late_box);
+  world.inspect = [&](double t, const Pose2 & p, const FrenetPursuit & ctrl,
+      const camera::CameraModel *) {
+      const double body = obstacles::distance(obstacles::body(p), world.late_box);
+      const bool ov = cells.footprintOverlaps(p.x, p.y, p.yaw);
+      const bool hit = cells.footprintHits(p.x, p.y, p.yaw);
+      static double last_t = -1.0;
+      const bool trace = std::getenv("DIAG_TRACE") != nullptr && t >= last_t + 0.05 && t > 1.0;
+      if (trace && ctrl.hasTrajectory()) {
+        last_t = t;
+        const Trajectory & h = ctrl.trajectory();
+        const ReferenceLine & ref = ctrl.reference();
+        double first_hit = -1.0;
+        for (double s = h.s0; s <= h.s0 + 2.2; s += 0.05) {
+          const CartesianState c = h.cartesian(ref, s);
+          if (cells.footprintHits(c.x, c.y, c.theta)) {
+            first_hit = s;
+            break;
+          }
+        }
+        std::printf("[trace] t %.3f x %.3f y %+.3f yaw %+.1f | held d_end %+.2f s0 %.2f S %.2f "
+          "T %.1f obstacle_stop %d stop %.2f | held in contact (model) from s %.2f | borrowing %d\n",
+          t, p.x, p.y, p.yaw * 180.0 / M_PI, h.d_end, h.s0, h.S, h.T, h.obstacle_stop,
+          h.profile.sStop(), first_hit, ctrl.borrowing());
+      }
+      if ((ov || body < 0.10) && printed < 400 && p.x > 4.0) {
+        ++printed;
+        const Trajectory & h = ctrl.trajectory();
+        std::printf("[diag] t %.3f x %.3f y %+.3f yaw %+.2f deg | body %.3f, overlap %d, nav2 %d | "
+          "held d_end %+.2f s0 %.2f S %.2f obstacle_stop %d stop %.2f | borrowing %d\n", t, p.x,
+          p.y, p.yaw * 180.0 / M_PI, body, ov, hit, h.d_end, h.s0, h.S, h.obstacle_stop,
+          h.profile.sStop(), ctrl.borrowing());
+      }
+    };
+  const SimConfig cfg = sim ? simSpeed(seed, period) : measuredPlant(seed, period);
+  const Pass p = drive(sc, withBorrow(cfg, {}), world, 5.1);
+  printPass("[diag]", p);
+  std::printf("[diag] first blocked s %.2f, confirmed s %.2f, borrow start s %.2f (box near face "
+    "4.90)\n", p.s_first_blocked, p.s_confirmed, p.s_borrow_start);
+}
+
+// G3 at the simulator's profile (2.0 m/s, the bay P1 case of follow_slow_box is driven there).
+TEST_F(LaneBorrowSimSpeed, ParkedCarBesideTheLaneIsDrivenBy)
+{
+  for (const bool borrow : {false, true}) {
+    const ParkedTally t = parkedSweep("sim", simSpeed, 0.26, borrow, {1u, 2u, 3u});
+    EXPECT_EQ(t.by, t.runs);
+    EXPECT_EQ(t.touching, 0);
+    EXPECT_EQ(t.borrows, 0);
+  }
+}
+
+TEST_F(LaneBorrowSimSpeed, DISABLED_ParkedCarSmallestSide)
+{
+  const double from = std::getenv("PARKED_FROM") ? std::atof(std::getenv("PARKED_FROM")) : 0.26;
+  const double to = std::getenv("PARKED_TO") ? std::atof(std::getenv("PARKED_TO")) : 0.10;
+  smallestSide("sim", simSpeed, false, from, to);
+  smallestSide("sim", simSpeed, true, std::max(from, 0.30), 0.20);
+}
+
+TEST_F(LaneBorrowSimSpeed, DISABLED_RoomFromStandstill)
+{
+  roomFromStandstill("sim", simSpeed, 0.30, 1.50, {1u, 2u, 3u});
+}
+
+// G4 at the simulator's profile.
+TEST_F(LaneBorrowSimSpeed, PassSurvivesTheBoxGrowingByACell)
+{
+  for (const std::string where : {"straight", "forward half circle"}) {
+    EXPECT_EQ(grownSweep("sim", simSpeed, where, false, {1u, 2u, 3u}), 0) << where;
+    grownSweep("sim", simSpeed, where, true, {1u});
+  }
+}
+
+// The cell model of the tests checks the footprint as Nav2 does: obstacles::Grid::footprintHits
+// against nav2_costmap_2d::FootprintCollisionChecker on a Costmap2D with the same lethal cells,
+// random poses and cells, the footprint and the band. Then how deep a lethal cell can reach into
+// the true footprint while that check misses it: cells the footprint's outline crosses but the
+// edge cells (Bresenham between the vertices' cells) do not include, and cells wholly inside
+// (Nav2 does not look inside). Printed for the margin (design D6).
+TEST(LaneBorrowFootprint, TheCellModelChecksTheFootprintAsNav2)
+{
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  const double res = 0.05;
+  int disagree = 0;
+  int checks = 0;
+  for (int trial = 0; trial < 200; ++trial) {
+    nav2_costmap_2d::Costmap2D cm(80, 80, res, 0.0, 0.0);
+    obstacles::Grid grid(0.0, 0.0, 4.0, 4.0);
+    for (int k = 0; k < 60; ++k) {
+      const unsigned i = static_cast<unsigned>(u(rng) * 80) % 80;
+      const unsigned j = static_cast<unsigned>(u(rng) * 80) % 80;
+      cm.setCost(i, j, nav2_costmap_2d::LETHAL_OBSTACLE);
+      grid.markPoint((i + 0.5) * res, (j + 0.5) * res);
+    }
+    nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *> checker(&cm);
+    for (const double extra : {0.0, kClearance}) {
+      const obstacles::Footprint f = obstacles::footprint(extra);
+      std::vector<geometry_msgs::msg::Point> fp;
+      for (const auto & v : obstacles::footprintVertices(0.0, 0.0, 0.0, f)) {
+        geometry_msgs::msg::Point q;
+        q.x = v.x;
+        q.y = v.y;
+        fp.push_back(q);
+      }
+      for (int k = 0; k < 50; ++k) {
+        const double x = 0.5 + 3.0 * u(rng);
+        const double y = 0.5 + 3.0 * u(rng);
+        const double yaw = 2.0 * M_PI * u(rng);
+        const bool nav2 = checker.footprintCostAtPose(x, y, yaw, fp) >=
+          static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE);
+        const bool mine = grid.footprintHits(x, y, yaw, f);
+        if (nav2 != mine && disagree < 5) {
+          std::printf("[nav2 check] disagree at (%.6f, %.6f, %.6f) extra %.2f: nav2 %d model %d\n",
+            x, y, yaw, extra, nav2, mine);
+          for (const auto & v : obstacles::footprintVertices(x, y, yaw, f)) {
+            unsigned int mx = 0, my = 0;
+            cm.worldToMap(v.x, v.y, mx, my);
+            std::printf("    vertex (%.6f, %.6f): nav2 cell (%u, %u), model (%d, %d)\n", v.x, v.y,
+              mx, my, static_cast<int>(std::floor(v.x / res)),
+              static_cast<int>(std::floor(v.y / res)));
+          }
+        }
+        disagree += nav2 != mine ? 1 : 0;
+        ++checks;
+      }
+    }
+  }
+  std::printf("[nav2 check] %d of %d poses disagree between the cell model and Nav2's check\n",
+    disagree, checks);
+  EXPECT_EQ(disagree, 0);
+
+  // How far the true footprint overlaps a missed cell: the penetration depth, the smallest
+  // overlap of the two along the four axes of the rectangle and the cell (separating axes): the
+  // footprint would have to be that much smaller to clear the cell.
+  const obstacles::Footprint f = obstacles::footprint();
+  const auto penetration = [](const obstacles::Rect & a, const obstacles::Rect & b) {
+      const auto ca = a.corners();
+      const auto cb = b.corners();
+      double depth = 1e9;
+      for (const obstacles::Rect * r : {&a, &b}) {
+        for (int k = 0; k < 2; ++k) {
+          const double ang = r->yaw + k * M_PI / 2.0;
+          const double ux = std::cos(ang);
+          const double uy = std::sin(ang);
+          double a0 = 1e18, a1 = -1e18, b0 = 1e18, b1 = -1e18;
+          for (int i = 0; i < 4; ++i) {
+            a0 = std::min(a0, ca[i].x * ux + ca[i].y * uy);
+            a1 = std::max(a1, ca[i].x * ux + ca[i].y * uy);
+            b0 = std::min(b0, cb[i].x * ux + cb[i].y * uy);
+            b1 = std::max(b1, cb[i].x * ux + cb[i].y * uy);
+          }
+          depth = std::min(depth, std::min(a1, b1) - std::max(a0, b0));
+        }
+      }
+      return depth;
+    };
+  for (const double yaw_deg : {0.0, 5.0, 15.0, 30.0, 45.0, -1.0}) {
+    double deepest_edge = 0.0;
+    double deepest_inside = 0.0;
+    int missed_edge = 0;
+    int poses = 0;
+    for (int k = 0; k < 2000; ++k) {
+      const Pose2 p{1.0 + u(rng), 1.0 + u(rng),
+        yaw_deg < 0.0 ? 2.0 * M_PI * u(rng) : yaw_deg * M_PI / 180.0};
+      ++poses;
+      const obstacles::Rect fr = obstacles::footprintRect(p, f);
+      const double r = obstacles::circumscribedRadius(f);
+      for (int i = static_cast<int>(std::floor((p.x - r) / res));
+        i <= static_cast<int>(std::floor((p.x + r) / res)); ++i)
+      {
+        for (int j = static_cast<int>(std::floor((p.y - r) / res));
+          j <= static_cast<int>(std::floor((p.y + r) / res)); ++j)
+        {
+          const obstacles::Rect cell{(i + 0.5) * res, (j + 0.5) * res, 0.0, 0.5 * res, 0.5 * res};
+          if (!obstacles::overlap(fr, cell)) {
+            continue;
+          }
+          bool outside = false;
+          for (const auto & q : cell.corners()) {
+            const double c = std::cos(p.yaw);
+            const double s = std::sin(p.yaw);
+            const double lx = c * (q.x - p.x) + s * (q.y - p.y);
+            const double ly = -s * (q.x - p.x) + c * (q.y - p.y);
+            outside = outside || lx > f.front || lx < -f.rear || std::fabs(ly) > f.half_width;
+          }
+          const double depth = penetration(fr, cell);
+          obstacles::Grid one(p.x - 1.0, p.y - 1.0, p.x + 1.0, p.y + 1.0);
+          one.markPoint((i + 0.5) * res, (j + 0.5) * res);
+          if (one.footprintHits(p.x, p.y, p.yaw, f)) {
+            continue;
+          }
+          if (outside) {
+            ++missed_edge;
+            deepest_edge = std::max(deepest_edge, depth);
+          } else {
+            deepest_inside = std::max(deepest_inside, depth);
+          }
+        }
+      }
+    }
+    std::printf("[nav2 check] heading %s: %d poses; cells the outline crosses that the edge check "
+      "misses %d, the footprint overlapping such a cell by up to %.1f mm; cells wholly inside "
+      "overlapped by up to %.1f mm (padding %.3f m)\n", yaw_deg < 0.0 ? "random" : (std::to_string(yaw_deg) + " deg").c_str(),
+      poses, missed_edge, 1000 * deepest_edge, 1000 * deepest_inside, obstacles::footprintPadding());
+  }
+
+  // What that means for a box (every cell it overlaps lethal, as the costmap marks a 0.20 m box):
+  // the footprint moves towards the box in 1 mm steps, along its heading (the front) or across it
+  // (the side), from 0.6 m away; how far it has moved into the box's cells (true overlap) when
+  // Nav2's check first finds it in contact. Box and rover heading at random or along the grid.
+  for (const bool side : {false, true}) {
+    for (const bool aligned : {true, false}) {
+      double latest = 0.0;
+      double earliest = 0.0;
+      double latest_box = 0.0;
+      int trials = 0;
+      for (int k = 0; k < 1000; ++k) {
+        obstacles::Grid g(0.0, 0.0, 3.0, 3.0);
+        const obstacles::Rect bx = obstacles::box(1.5 + 0.05 * u(rng), 1.5 + 0.05 * u(rng),
+            aligned ? 0.0 : M_PI * u(rng), 0.2, 0.2);
+        g.add(bx);
+        const double yaw = aligned ? 0.5 * M_PI * std::floor(4.0 * u(rng)) : 2.0 * M_PI * u(rng);
+        const double dir = side ? yaw - 0.5 * M_PI : yaw;
+        // Offset across the approach so that the footprint meets the box somewhere along its face.
+        const double across = (side ? f.front + f.rear : 2.0 * f.half_width) * (u(rng) - 0.5) +
+          (side ? 0.5 * (f.front - f.rear) : 0.0);
+        const double back = (side ? f.half_width : f.front) + 0.6;
+        const double ox = bx.cx - back * std::cos(dir) - across * std::sin(dir);
+        const double oy = bx.cy - back * std::sin(dir) + across * std::cos(dir);
+        double s_true = -1.0;
+        double s_nav2 = -1.0;
+        double s_box = -1.0;
+        for (int m = 0; m <= 900 && s_nav2 < 0.0; ++m) {
+          const double t = 0.001 * m;
+          const double x = ox + t * std::cos(dir);
+          const double y = oy + t * std::sin(dir);
+          if (s_true < 0.0 && g.footprintOverlaps(x, y, yaw, f)) {
+            s_true = t;
+          }
+          if (s_box < 0.0 && obstacles::overlap(obstacles::footprintRect({x, y, yaw}, f), bx)) {
+            s_box = t;
+          }
+          if (g.footprintHits(x, y, yaw, f)) {
+            s_nav2 = t;
+          }
+        }
+        if (s_true < 0.0 || s_nav2 < 0.0) {
+          continue;
+        }
+        ++trials;
+        latest = std::max(latest, s_nav2 - s_true);
+        if (s_box >= 0.0) {
+          latest_box = std::max(latest_box, s_nav2 - s_box);
+        }
+        earliest = std::min(earliest, s_nav2 - s_true);
+      }
+      std::printf("[nav2 check] a 0.20 m box met by the footprint's %s, %s: %d approaches; Nav2's "
+        "check finds the contact up to %.1f mm after the true footprint first overlaps the box's "
+        "cells (up to %.1f mm before it); against the box itself up to %.1f mm after\n",
+        side ? "side" : "front",
+        aligned ? "box and rover along the grid" : "box and rover at any heading", trials,
+        1000 * latest, -1000 * earliest, 1000 * latest_box);
+    }
+  }
+}
+
 #endif  // NAV2_CONFIG_DIR
 
-// The default pass_clearance_m covers the largest tracking error measured during the passes
-// above (both settings), plus the 1.4 mm the circle can cut between two check poses 0.05 m apart,
-// rounded up to a full centimetre, and is at least 0.02 m. Its own test suite, defined last, so
-// it runs after the pass tests of both suites (skipped alone).
+namespace
+{
+
+/// Distance from a point to an oriented rectangle, 0 inside it.
+double pointRectDistance(const Point2 & q, const obstacles::Rect & r)
+{
+  const double c = std::cos(r.yaw);
+  const double s = std::sin(r.yaw);
+  const double lx = c * (q.x - r.cx) + s * (q.y - r.cy);
+  const double ly = -s * (q.x - r.cx) + c * (q.y - r.cy);
+  const double dx = std::max(std::fabs(lx) - r.hl, 0.0);
+  const double dy = std::max(std::fabs(ly) - r.hw, 0.0);
+  return std::hypot(dx, dy);
+}
+
+}  // namespace
+
+// How far the footprint can cut into a cell between two check poses 0.05 m apart (the circle's
+// 1.4 mm before): the largest distance of a footprint vertex, moving with the rover along a path
+// of constant curvature, from the two footprints at the check poses either side of it (the
+// vertices sweep the outermost points). Curvatures from the straight to the planner's limit.
+double footprintCutAt(double k, double step = 0.05, double extra = 0.0)
+{
+  const obstacles::Footprint f = obstacles::footprint(extra);
+  double worst = 0.0;
+  {
+    const auto pose = [k](double s) {
+        if (k == 0.0) {
+          return Pose2{s, 0.0, 0.0};
+        }
+        return Pose2{std::sin(k * s) / k, (1.0 - std::cos(k * s)) / k, k * s};
+      };
+    const obstacles::Rect r0 = obstacles::footprintRect(pose(0.0), f);
+    const obstacles::Rect r1 = obstacles::footprintRect(pose(step), f);
+    for (int i = 1; i < 100; ++i) {
+      const Pose2 p = pose(step * i / 100.0);
+      for (const auto & v : obstacles::footprintVertices(p.x, p.y, p.yaw, f)) {
+        worst = std::max(worst, std::min(pointRectDistance(v, r0), pointRectDistance(v, r1)));
+      }
+    }
+  }
+  return worst;
+}
+
+double footprintCut(double step = 0.05, double extra = 0.0)
+{
+  const double kmax = PlannerParams{}.max_curvature;
+  double worst = 0.0;
+  for (const double k : {0.0, 1.0 / 2.2, 1.0 / 1.8, 0.5 * kmax, 0.8 * kmax, kmax}) {
+    worst = std::max(worst, footprintCutAt(k, step, extra));
+  }
+  return worst;
+}
+
+// The default pass_clearance_m by the lead's rule for the footprint (2026-12-11): a held pass must
+// survive the obstacle's picture growing by one costmap cell, so the band is one cell (0.05 m) +
+// the largest tracking error during a pass in the closed loop + what the footprint can cut between
+// two check poses, rounded up to a full centimetre. The tracking error is the footprint's (its
+// vertices across the held trajectory, which includes base_link's offset and the heading error);
+// base_link's alone is printed beside it. Its own test suite, defined last, so it runs after the
+// pass tests of both suites (skipped alone).
 TEST(LaneBorrowClearance, DefaultClearanceCoversTheTrackingError)
 {
   if (passTrackingError().empty()) {
     GTEST_SKIP() << "no pass test ran before";
   }
-  const double r = obstacles::kRobotRadius;
-  const double cut = r - std::sqrt(r * r - 0.025 * 0.025);
-  double worst = 0.0;
-  for (const auto & [key, err] : passTrackingError()) {
-    std::printf("[clearance] %s settings, control period %.3f s: largest tracking error during "
-      "a pass %.1f mm\n", key.first.c_str(), key.second, 1000 * err);
-    worst = std::max(worst, err);
+  // The band is what the plan checks at the poses: what it can cut between two of them.
+  const double cut = footprintCut(0.05, kClearance);
+  const double cell = 0.05;
+  for (const double k : {0.0, 1.0 / 2.2, 1.0 / 1.8, 1.0, 0.8 / 0.45, 1.0 / 0.45}) {
+    std::printf("[clearance] cut between check poses 0.05 m apart at curvature %.2f 1/m: %.2f mm "
+      "(the footprint), %.2f mm (the band)\n", k, 1000 * footprintCutAt(k),
+      1000 * footprintCutAt(k, 0.05, kClearance));
   }
-  const double needed = std::max(0.02, std::ceil(100.0 * (worst + cut) - 1e-9) / 100.0);
-  std::printf("[clearance] largest %.1f mm + %.1f mm cut = %.1f mm: needed %.2f m, default "
-    "%.2f m\n", 1000 * worst, 1000 * cut, 1000 * (worst + cut), needed, kClearance);
+  double worst = 0.0;
+  double worst_base = 0.0;
+  for (const auto & [key, err] : passTrackingError()) {
+    const double fp = passFootprintTrackingError()[key];
+    std::printf("[clearance] %s settings, control period %.3f s: largest tracking error during "
+      "a pass: base_link %.1f mm, footprint vertices %.1f mm\n", key.first.c_str(), key.second,
+      1000 * err, 1000 * fp);
+    worst = std::max(worst, fp);
+    worst_base = std::max(worst_base, err);
+  }
+  const double needed = std::ceil(100.0 * (cell + worst + cut) - 1e-9) / 100.0;
+  std::printf("[clearance] one cell %.0f mm + largest footprint tracking error %.1f mm (base_link "
+    "%.1f mm) + %.2f mm cut of the band = %.1f mm: needed %.2f m, default %.2f m\n", 1000 * cell,
+    1000 * worst, 1000 * worst_base, 1000 * cut, 1000 * (cell + worst + cut), needed, kClearance);
   EXPECT_GE(kClearance + 1e-9, needed);
 }

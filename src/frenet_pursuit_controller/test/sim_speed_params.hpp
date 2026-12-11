@@ -58,7 +58,10 @@ inline FrenetPursuitParams pluginParams(
   costmap->set_parameter(rclcpp::Parameter("global_frame", "odom"));
   costmap->set_parameter(rclcpp::Parameter("robot_base_frame", "base_link"));
   costmap->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
-  costmap->set_parameter(rclcpp::Parameter("robot_radius", 0.22));
+  // The footprint does not change the parameters read here (the stack's: nav2_params.yaml).
+  costmap->set_parameter(rclcpp::Parameter("footprint",
+    "[[0.237, 0.087], [0.237, -0.087], [-0.066, -0.087], [-0.066, 0.087]]"));
+  costmap->set_parameter(rclcpp::Parameter("footprint_padding", 0.05));
   costmap->on_configure(rclcpp_lifecycle::State());
   auto tf = std::make_shared<tf2_ros::Buffer>(node->get_clock());
   frenet_pursuit_controller::FrenetPursuitController plugin;

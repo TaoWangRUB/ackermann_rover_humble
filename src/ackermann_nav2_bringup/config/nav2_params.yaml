@@ -193,7 +193,18 @@ local_costmap:
       width: 8
       height: 8
       resolution: 0.05
-      robot_radius: 0.22
+      # The footprint of every collision check (both costmaps, FollowLane, the collision monitor's
+      # FootprintApproach and the behaviours through published_footprint): the body's outline from
+      # base_link (the rear axle's centre; course_map/geometry.py from the URDF: front 0.237 m,
+      # rear 0.066 m, half width 0.087 m to the wheels' outer faces), grown by footprint_padding on
+      # every side (Nav2's padFootprint). The padding covers the tracking error at the footprint's
+      # corners, the steered front wheels standing out of the side (up to 0.017 m at the curvature
+      # limit) and what Nav2's edge check can miss on the cells (openspec change
+      # add-lane-borrow-pass, design D6). Before 2026-12-11: robot_radius 0.22 with Nav2's default
+      # padding 0.01 (a 16-gon reaching 0.23 m ahead and to the sides, 0.143 m wider than the body).
+      # The same outline and padding in the global costmap below.
+      footprint: "[[0.237, 0.087], [0.237, -0.087], [-0.066, -0.087], [-0.066, 0.087]]"
+      footprint_padding: 0.05
       plugins: ["obstacle_layer", "inflation_layer"]
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
@@ -244,7 +255,9 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: ackermann/base_link
-      robot_radius: 0.22
+      # The outline and padding of the local costmap (see there).
+      footprint: "[[0.237, 0.087], [0.237, -0.087], [-0.066, -0.087], [-0.066, 0.087]]"
+      footprint_padding: 0.05
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]

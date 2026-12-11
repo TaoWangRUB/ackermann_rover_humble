@@ -109,8 +109,10 @@ if(BUILD_TESTING)
     APPEND_ENV AMENT_PREFIX_PATH=${CMAKE_INSTALL_PREFIX})
   if(TARGET test_plugin)
     target_link_libraries(test_plugin ${PROJECT_NAME})
+    target_include_directories(test_plugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
     target_compile_definitions(test_plugin PRIVATE
-      FPC_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/follow_lane.yaml")
+      FPC_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/follow_lane.yaml"
+      NAV2_PARAMS_FILE="${NAV2_CONFIG_DIR}/nav2_params.yaml")
     ament_target_dependencies(test_plugin
       rclcpp rclcpp_lifecycle pluginlib nav2_core nav2_costmap_2d nav_msgs tf2_ros)
   endif()
