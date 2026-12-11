@@ -451,7 +451,39 @@
     </plugin>
 
     <!-- =============== PX4 SITL joint plugins =============== -->
-    <!-- Wheel velocity controllers (PX4 gz_bridge sends actuator commands here) -->
+    <!-- Wheel drive. PX4's gz_bridge sends one wheel speed command for all
+         four wheels (actuator 0), throttle x the wheel range, +-100 rad/s
+         with start_px4_sitl.sh fast wheels (3.85 m/s on 38.5 mm wheels).
+         Each wheel is driven by a motor line of its own in the
+         JointController's force mode, torque = p_gain x (command - wheel
+         speed) capped at cmd_max, which is stall torque x (throttle - wheel
+         speed / no-load speed) with the no-load speed = the wheel range and
+         p_gain = stall torque / no-load speed = 0.28 N m / 100 rad/s. A
+         throttle step ramps the wheels at what that torque allows. The speed
+         follows the throttle with a time constant of about 0.5 s (3.7 kg
+         rover) and settles at throttle x 3.85 m/s, a straight line through
+         zero (the simulator has no rolling resistance). A speed difference
+         of 1 rad/s between two wheels changes their torques by 0.0028 N m
+         only, so the wheels take the speeds a turn needs, across each axle as
+         open differentials let them and between the axles too (the yaw
+         moment left against a turn is about 0.06 N m per rad/s of yaw rate,
+         some 3 % of what the front tyres hold).
+         Estimates, nothing of the rover's drive is measured (motor, gearing,
+         differentials, top speed). 0.28 N m per wheel (1.12 N m in all) with
+         3.85 m/s at full throttle is the size of a Mabuchi RS-540SH at 7.2 V
+         (catalogue 17500 rpm and 230 mN m at 12 V) geared about 11 to 1, 1.2
+         N m at the wheels with an assumed efficiency of 0.8. A 1/16 4WD truck
+         of the rover's size (Traxxas 1/16 Slash 4X4, 1 kg, 550 motor, 7.32 to
+         1, 30 mph) has a front and a rear differential and a solid centre
+         shaft. 3.85 m/s is the most the PX4 SITL wheel output gives
+         (SIM_GZ_WH range 0 to 200 around 100). The 2 m/s profile then runs at
+         about half throttle, with 3.7 m/s2 left at 2 m/s on full throttle and
+         about 4 m/s2 of motor braking at throttle 0 from 2 m/s. Before
+         2026-12-11 the four controllers ran in velocity mode (Gazebo imposed
+         the command on all four wheels within one step, 60 rad/s at full
+         throttle), which slid all four tyres at every throttle step and
+         scrubbed in every turn. No colons in comments here, because launch
+         reads the expanded model text as YAML. -->
     <xacro:if value="$(arg enable_px4_sitl)">
     <plugin filename="gz-sim-joint-controller-system"
             name="gz::sim::systems::JointController">
@@ -459,7 +491,12 @@
       <sub_topic>command/motor_speed</sub_topic>
       <use_actuator_msg>true</use_actuator_msg>
       <actuator_number>0</actuator_number>
-      <p_gain>10.0</p_gain>
+      <use_force_commands>true</use_force_commands>
+      <p_gain>0.0028</p_gain>
+      <i_gain>0</i_gain>
+      <d_gain>0</d_gain>
+      <cmd_max>0.28</cmd_max>
+      <cmd_min>-0.28</cmd_min>
     </plugin>
     <plugin filename="gz-sim-joint-controller-system"
             name="gz::sim::systems::JointController">
@@ -467,7 +504,12 @@
       <sub_topic>command/motor_speed</sub_topic>
       <use_actuator_msg>true</use_actuator_msg>
       <actuator_number>0</actuator_number>
-      <p_gain>10.0</p_gain>
+      <use_force_commands>true</use_force_commands>
+      <p_gain>0.0028</p_gain>
+      <i_gain>0</i_gain>
+      <d_gain>0</d_gain>
+      <cmd_max>0.28</cmd_max>
+      <cmd_min>-0.28</cmd_min>
     </plugin>
     <plugin filename="gz-sim-joint-controller-system"
             name="gz::sim::systems::JointController">
@@ -475,7 +517,12 @@
       <sub_topic>command/motor_speed</sub_topic>
       <use_actuator_msg>true</use_actuator_msg>
       <actuator_number>0</actuator_number>
-      <p_gain>10.0</p_gain>
+      <use_force_commands>true</use_force_commands>
+      <p_gain>0.0028</p_gain>
+      <i_gain>0</i_gain>
+      <d_gain>0</d_gain>
+      <cmd_max>0.28</cmd_max>
+      <cmd_min>-0.28</cmd_min>
     </plugin>
     <plugin filename="gz-sim-joint-controller-system"
             name="gz::sim::systems::JointController">
@@ -483,7 +530,12 @@
       <sub_topic>command/motor_speed</sub_topic>
       <use_actuator_msg>true</use_actuator_msg>
       <actuator_number>0</actuator_number>
-      <p_gain>10.0</p_gain>
+      <use_force_commands>true</use_force_commands>
+      <p_gain>0.0028</p_gain>
+      <i_gain>0</i_gain>
+      <d_gain>0</d_gain>
+      <cmd_max>0.28</cmd_max>
+      <cmd_min>-0.28</cmd_min>
     </plugin>
 
     <!-- Steering position controllers (PX4 gz_bridge sends servo commands here).

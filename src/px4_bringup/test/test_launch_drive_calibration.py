@@ -92,10 +92,10 @@ def test_a_blank_calibration_is_none():
 def test_sim_calibration_comes_after_the_bridge_file():
     files, params = manual_mode(dict(ROVER, drive_calibration=SIM_CALIBRATION))
     assert files == ['px4_bridge.yaml', 'sim_drive_calibration.yaml']
-    assert params['max_speed'] == 2.31
-    assert params['reversible_esc.min_throttle'] == 0.13
+    assert params['max_speed'] == 3.85
+    assert params['reversible_esc.min_throttle'] == 0.0779
     assert params['reversible_esc.max_throttle_forward'] == 1.0
-    assert params['reversible_esc.max_throttle_reverse'] == 0.13
+    assert params['reversible_esc.max_throttle_reverse'] == 0.0779
     assert params['reversible_esc.speed_deadband'] == 0.05
     # The launch arguments still decide these.
     assert params['bidirectional_esc'] is True

@@ -138,7 +138,7 @@
 # Speed: the simulator drives the lanes at up to 2.0 m/s (0.30 m/s at least
 # while moving, 3.0 m/s^2 speeding up and braking, 1.0 m/s^2 across):
 # robot_bringup nav2_speed_params:=ackermann_nav2_bringup
-# config/nav2_params_sim_speed.yaml, start_px4_sitl.sh --fast-wheels (2.31 m/s
+# config/nav2_params_sim_speed.yaml, start_px4_sitl.sh --fast-wheels (3.85 m/s
 # at full throttle, which PX4's RO_MAX_THR_SPEED follows) and, in manual
 # mode only, px4_bringup drive_calibration:=config/sim_drive_calibration.yaml
 # (RoverManual's own full-throttle speed). --rover-speed leaves them out: the
@@ -524,7 +524,7 @@ DRIVE_CALIBRATION_FILE="/workspace/install/px4_bringup/share/px4_bringup/config/
 PX4_SITL_SPEED_ARGS=()
 if [[ "${SPEED_PROFILE}" == "sim" ]]; then
     PX4_SITL_SPEED_ARGS=(--fast-wheels)
-    SPEED_LABEL="simulator profile: lanes up to 2.0 m/s (0.30 m/s at least), 2.31 m/s at full throttle"
+    SPEED_LABEL="simulator profile: lanes up to 2.0 m/s (0.30 m/s at least), 3.85 m/s at full throttle"
 else
     SPEED_LABEL="rover profile (--rover-speed): lanes 0.30 m/s, 1.155 m/s at full throttle"
 fi

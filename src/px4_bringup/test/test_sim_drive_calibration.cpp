@@ -1,6 +1,6 @@
 // RoverManual's cmd_vel -> throttle mapping with the parameter files the launch file loads:
 // px4_bridge.yaml alone (the rover) and px4_bridge.yaml + sim_drive_calibration.yaml (the
-// simulator with start_px4_sitl.sh --fast-wheels, 2.31 m/s at full throttle). The mode is open
+// simulator with start_px4_sitl.sh --fast-wheels, 3.85 m/s at full throttle). The mode is open
 // loop, so the speed the drive makes is throttle x the full-throttle speed.
 #include <cmath>
 #include <string>
@@ -52,8 +52,8 @@ RoverManualMapping fromFiles(const std::vector<std::string> & files)
 RoverManualMapping rover() {return fromFiles({"px4_bridge.yaml"});}
 RoverManualMapping sim() {return fromFiles({"px4_bridge.yaml", "sim_drive_calibration.yaml"});}
 
-// Speed the simulated drive makes for a command: throttle x 2.31 m/s (60 rad/s x 0.0385 m).
-double simDriven(double cmd) {return map_cmd_vel(cmd, 0.0, sim()).throttle * 2.31;}
+// Speed the simulated drive settles at for a command: throttle x 3.85 m/s (100 rad/s x 0.0385 m).
+double simDriven(double cmd) {return map_cmd_vel(cmd, 0.0, sim()).throttle * 3.85;}
 }  // namespace
 
 TEST(SimDriveCalibration, RoverKeepsItsValues)
@@ -69,16 +69,16 @@ TEST(SimDriveCalibration, RoverKeepsItsValues)
 TEST(SimDriveCalibration, SimulatorValues)
 {
   const RoverManualMapping m = sim();
-  EXPECT_FLOAT_EQ(m.max_speed, 2.31f);
-  EXPECT_FLOAT_EQ(m.min_throttle, 0.13f);
+  EXPECT_FLOAT_EQ(m.max_speed, 3.85f);
+  EXPECT_FLOAT_EQ(m.min_throttle, 0.0779f);
   EXPECT_FLOAT_EQ(m.max_throttle_forward, 1.0f);
-  EXPECT_FLOAT_EQ(m.max_throttle_reverse, 0.13f);
+  EXPECT_FLOAT_EQ(m.max_throttle_reverse, 0.0779f);
   EXPECT_FLOAT_EQ(m.speed_deadband, 0.05f);
 }
 
-TEST(SimDriveCalibration, DrivesTheCommandedSpeedFrom030To231)
+TEST(SimDriveCalibration, DrivesTheCommandedSpeedFrom030To385)
 {
-  for (double v = 0.30; v <= 2.31 + 1e-9; v += 0.01) {
+  for (double v = 0.30; v <= 3.85 + 1e-9; v += 0.01) {
     EXPECT_NEAR(simDriven(v), v, 0.002) << v;
   }
   EXPECT_NEAR(simDriven(2.0), 2.0, 0.002);
@@ -96,8 +96,8 @@ TEST(SimDriveCalibration, SlowCommandsDriveTheLowestSpeed)
 
 TEST(SimDriveCalibration, FullThrottleAboveTheTopSpeed)
 {
-  EXPECT_FLOAT_EQ(map_cmd_vel(2.31, 0.0, sim()).throttle, 1.0f);
-  EXPECT_FLOAT_EQ(map_cmd_vel(3.0, 0.0, sim()).throttle, 1.0f);
+  EXPECT_FLOAT_EQ(map_cmd_vel(3.85, 0.0, sim()).throttle, 1.0f);
+  EXPECT_FLOAT_EQ(map_cmd_vel(4.5, 0.0, sim()).throttle, 1.0f);
 }
 
 TEST(SimDriveCalibration, ReverseStaysAtTheStacksReverseLimit)
