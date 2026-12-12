@@ -108,7 +108,9 @@ controller_server:
                                     # (the measured speed moved toward the command by the speed
                                     # response: v + (v_cmd - v)(1 - exp(-latency_s /
                                     # speed_latency_s)))
-      # The ff_ and fb_ values can be changed at run time too.
+      # The ff_ and fb_ values can be changed at run time too, and so can steering_law itself
+      # (ros2 param set ... FollowLane.steering_law feedforward_feedback; from the next cycle,
+      # another value is refused with the reason).
 
       # --- Angular command ---------------------------------------------------------------------
       angular_output: "yaw_rate"    # "yaw_rate": v * curvature (Nav2's convention);

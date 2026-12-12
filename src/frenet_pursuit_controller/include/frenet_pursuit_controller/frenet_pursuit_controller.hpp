@@ -90,6 +90,9 @@ public:
 
   /// The parameters as read in configure, with the run-time changes (for tests).
   const FrenetPursuitParams & params() const {return params_;}
+  /// The control period the tracking uses: measured from the calls (control_period.hpp), the
+  /// nominal 1 / controller_frequency until then (for tests).
+  double controlPeriod() const {return core_.params().control_period_s;}
 
   /// The tracking and speed-profile parameters that can be changed at run time (ros2 param set,
   /// for tuning): pure pursuit (look-ahead, latencies, speed hold, stop_run_on_s) and the speed
@@ -100,7 +103,9 @@ public:
 
 private:
   void loadParameters(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node);
-  /// The node's parameter callback: runtimeParameters() of this plugin (doubles) are applied.
+  /// The node's parameter callback: runtimeParameters() of this plugin (doubles) are applied,
+  /// and the string steering_law ("pure_pursuit" / "feedforward_feedback"; anything else is
+  /// refused with the reason), from the next cycle on.
   rcl_interfaces::msg::SetParametersResult onParameters(
     const std::vector<rclcpp::Parameter> & parameters);
   void publishTrajectory(const StepResult & result, const rclcpp::Time & stamp);

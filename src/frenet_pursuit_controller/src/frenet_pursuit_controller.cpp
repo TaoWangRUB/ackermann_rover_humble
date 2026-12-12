@@ -574,6 +574,30 @@ rcl_interfaces::msg::SetParametersResult FrenetPursuitController::onParameters(
       continue;
     }
     const std::string name = full.substr(prefix.size());
+    if (name == "steering_law") {
+      // The law can change between cycles (the two laws keep no state of their own): the
+      // simulator's comparison alternates them in one session.
+      if (param.get_type() != rclcpp::ParameterType::PARAMETER_STRING) {
+        result.successful = false;
+        result.reason = full + " must be a string: 'pure_pursuit' or 'feedforward_feedback'";
+        return result;
+      }
+      const std::string law = param.as_string();
+      if (law == "pure_pursuit") {
+        p.steering_law = SteeringLaw::kPurePursuit;
+      } else if (law == "feedforward_feedback") {
+        p.steering_law = SteeringLaw::kFeedforwardFeedback;
+      } else {
+        result.successful = false;
+        result.reason = full + " must be 'pure_pursuit' or 'feedforward_feedback', not '" + law +
+          "'";
+        return result;
+      }
+      changed = true;
+      RCLCPP_INFO(logger_, "%s: steering_law set to %s at run time (from the next cycle)",
+        plugin_name_.c_str(), law.c_str());
+      continue;
+    }
     const auto & names = runtimeParameters();
     if (std::find(names.begin(), names.end(), name) == names.end()) {
       continue;
@@ -611,6 +635,11 @@ rcl_interfaces::msg::SetParametersResult FrenetPursuitController::onParameters(
   if (changed) {
     params_ = p;
     core_.setParams(params_);
+    // params_ holds the nominal control period (1 / controller_frequency, from configure); the
+    // core runs on the measured one, which the estimator gives back only when its estimate
+    // changes: put it back now (fffb_sim 2026-12-12: at a capped real-time factor the estimate
+    // stays constant and a run-time set left the core on 0.5 s instead of 0.1 s of sim time).
+    core_.setControlPeriod(period_estimator_.period());
   }
   return result;
 }

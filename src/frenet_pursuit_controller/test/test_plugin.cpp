@@ -472,6 +472,75 @@ TEST_F(PluginTest, TuningParametersChangeAtRunTime)
   EXPECT_GE(cmd.twist.linear.x, 0.30 - 1e-9);
 }
 
+TEST_F(PluginTest, SteeringLawChangesAtRunTime)
+{
+  // fffb_sim (2026-12-12): the steering law can be switched while the controller runs, so the
+  // simulator's comparison alternates the two laws in one session; a wrong value or type is
+  // refused with the reason and leaves the law as it was.
+  using frenet_pursuit_controller::SteeringLaw;
+  const auto * fpc =
+    dynamic_cast<const frenet_pursuit_controller::FrenetPursuitController *>(ctrl_.get());
+  ASSERT_NE(fpc, nullptr);
+  EXPECT_EQ(fpc->params().steering_law, SteeringLaw::kPurePursuit);
+  ctrl_->setPlan(straightPath(4.0));
+  // 3 cm left of the path at 0.3 m/s: pure pursuit turns right, toward the path. (Standing, the
+  // feed-forward plus feedback law gives 0: the held trajectory starts at the vehicle's pose with
+  // the curvature 0, and with no speed its feed-forward window is that point.)
+  const auto pose = odomPose(0.2, 0.03, 0.0);
+  geometry_msgs::msg::Twist v;
+  v.linear.x = 0.3;
+  const auto pp = ctrl_->computeVelocityCommands(pose, v, nullptr);
+  EXPECT_LT(pp.twist.angular.z, 0.0);
+  auto r = node_->set_parameter(rclcpp::Parameter("FollowLane.steering_law",
+      std::string("feedforward_feedback")));
+  ASSERT_TRUE(r.successful) << r.reason;
+  EXPECT_EQ(fpc->params().steering_law, SteeringLaw::kFeedforwardFeedback);
+  const auto ff = ctrl_->computeVelocityCommands(pose, v, nullptr);
+  EXPECT_GE(ff.twist.linear.x, 0.30 - 1e-9);
+  EXPECT_LE(ff.twist.angular.z, 0.0);                        // never away from the path
+  EXPECT_DOUBLE_EQ(ff.twist.linear.x, pp.twist.linear.x);   // the speed is the same for both
+  EXPECT_NE(ff.twist.angular.z, pp.twist.angular.z);         // the law in use changed
+  // A wrong value and a wrong type are refused, with the reason; the law stays.
+  r = node_->set_parameter(rclcpp::Parameter("FollowLane.steering_law", std::string("stanley")));
+  EXPECT_FALSE(r.successful);
+  EXPECT_NE(r.reason.find("stanley"), std::string::npos) << r.reason;
+  EXPECT_EQ(fpc->params().steering_law, SteeringLaw::kFeedforwardFeedback);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("FollowLane.steering_law", 1.0)).successful);
+  EXPECT_EQ(fpc->params().steering_law, SteeringLaw::kFeedforwardFeedback);
+  // Back to pure pursuit: the same command as before the switch.
+  r = node_->set_parameter(rclcpp::Parameter("FollowLane.steering_law",
+      std::string("pure_pursuit")));
+  ASSERT_TRUE(r.successful) << r.reason;
+  EXPECT_EQ(fpc->params().steering_law, SteeringLaw::kPurePursuit);
+  const auto pp2 = ctrl_->computeVelocityCommands(pose, v, nullptr);
+  EXPECT_LT(pp2.twist.angular.z, 0.0);
+  EXPECT_NEAR(pp2.twist.angular.z, pp.twist.angular.z, 1e-9);
+}
+
+TEST_F(PluginTest, RunTimeSetKeepsTheMeasuredControlPeriod)
+{
+  // fffb_sim (2026-12-12): a run-time set must not put the nominal period (1 /
+  // controller_frequency) back into the tracking: the measured one stays (the feed-forward's lead
+  // and the speed hold are in periods).
+  const auto * fpc =
+    dynamic_cast<const frenet_pursuit_controller::FrenetPursuitController *>(ctrl_.get());
+  ASSERT_NE(fpc, nullptr);
+  ctrl_->setPlan(straightPath(4.0));
+  const auto pose = odomPose(0.2, 0.0, 0.0);
+  for (int i = 0; i < 4; ++i) {
+    (void)ctrl_->computeVelocityCommands(pose, geometry_msgs::msg::Twist(), nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  const double nominal = fpc->params().control_period_s;
+  const double measured = fpc->controlPeriod();
+  ASSERT_LT(measured, 0.5 * nominal) << "nominal " << nominal;   // about 0.02 s against 0.1 s
+  ASSERT_TRUE(node_->set_parameter(rclcpp::Parameter("FollowLane.steering_law",
+      std::string("feedforward_feedback"))).successful);
+  EXPECT_DOUBLE_EQ(fpc->controlPeriod(), measured);
+  ASSERT_TRUE(node_->set_parameter(rclcpp::Parameter("FollowLane.latency_s", 0.1)).successful);
+  EXPECT_DOUBLE_EQ(fpc->controlPeriod(), measured);
+}
+
 TEST_F(PluginTest, DrivesForwardAndSteersBackToThePath)
 {
   ctrl_->setPlan(straightPath(4.0));
