@@ -404,6 +404,128 @@ junction zone, though, the lane controller now commands 0.9 rad/s (median) and t
 earlier attempts did not start: their lane goal from standstill, just before the west half
 circle, left the lanes by 0.30-0.31 m (limit 0.3). This is planning-side work (task 5.2).
 
+### D10. The planning side for PX4's speed and rate mode on the D8 drive (simulator only)
+
+Task 5.2, 2026-12-12, in PX4's speed and rate mode (Rover Speed Rate) with D9's values, the 2 m/s
+profile, lane borrowing off. Evidence `log/scenario_checks/plan1/` (notes `NOTES.md`; tools
+`p1_chain.py` (the command chain per section), `p1_share.py` (curvature errors per speed state),
+`p1_zone.py` (a zone's time series), `p1_scn.sh`, `pt_probe.py` with `/cmd_vel_nav` and the
+controller's odometry). Labels: measured, code, model (the closed-loop model of the package's
+tests), reading.
+
+**Baseline after the merge of `wip/wait-hold` (measured, session S1, two laps).** FAIL / FAIL:
+lane deviation max 0.077 / 0.058 m, p95 0.052 / 0.053 (limit 0.05), junction 0.054 / 0.053, a
+stop 0.117 m long. D9's laps (LAP3 / LAP4) gave 0.165 / 0.149 m. The difference is scatter of one
+mechanism, not the merge (its changes act only with lane borrowing, code): braking from 2.0 to
+1.0 m/s into the J1 left turn, the lane controller asks 0.4-0.6 rad/s, PX4's wheel angle goes to
+0.15-0.48 rad where atan(L k) is 0.06-0.10, the true yaw rate peaks at 1.95 (S1) / 2.5 (LAP3) /
+3.4 (LAP4) rad/s; the heading jump then cuts the corner (+0.054, +0.149 m) or swings out after it
+(-0.165 m). A lane goal from standstill 0.3 m before the west half circle (s 16.0) stayed within
+0.031 m, one from 0.6 m inside it (s 16.9) 0.075 m; the return to the top place ended 2.6 deg off
+the lane heading.
+
+**Diagnosis (measured, two baseline laps and the start in the curve; `share_baseline.md`).** Per
+sample: k_nav = the lane controller's yaw rate / speed (0.10 s earlier), k_true = Gazebo's yaw
+rate / speed, k_servo = tan(PX4's wheel angle) / L. Mean |k_true - k_nav| in 1/m:
+
+| zone | largest lateral error (m) | braking: total / PX4's wheel angle (H6) / H1 part | steady | accelerating | carried by |
+|---|---|---|---|---|---|
+| J1 entry (junction) | 0.054 / 0.053 (0.15-0.16 in D9's laps) | 0.24-0.26 / 0.25-0.35 / 0.05-0.08 | 0.08-0.10 | 0.03-0.07 | H6 (PX4 limit 1 while braking 2 -> 1 m/s); the stairs (H3) add the servo's sawtooth; H2 clips the turn-in for ~0.1 s |
+| top straight after J2, bays stop | 0.077 / 0.058 | 0.27-0.28 / 0.32-0.33 / 0.04 | 0.04 | 0.02-0.03 | H6: braking 1.75 -> 0.3 m/s, PX4 steers the wrong way (wheel +0.18 rad for -0.06 asked, throttle < 0 for 21-43 % of the braking samples); the wide J2 exit while accelerating |
+| curves (west half circle into the start place) | 0.021 / 0.058; 0.075 from inside the curve | 0.44-1.14 / 0.45-1.12 / 0.07-0.21 | 0.02-0.04 | 0.09 | H6: the braking toward the stop 0.2 m after the curve |
+| stops | 0.073-0.117 long | | | | H4: the goal checker ends the goal 0.10 m before the place, then the motor's run-on (PX4 limit 2) |
+
+H1 (the yaw rate for the commanded speed) is 4-6 times smaller than PX4's wheel-angle error in
+every zone, and while braking a yaw rate for the true (higher) speed would grow PX4's over-steer;
+in the model (a drive that closes the yaw rate at its true speed) it did not help (junction A max
+5.9 cm against 4.5 cm). Not implemented. H2: the smoother's 3.2 rad/s^2 is at its limit in 4-11 %
+of its steps in the junction, at the turn-ins only. H3: the servo's 16-18 reversals a second in the
+junction are a sawtooth on the command's stairs (every ~0.04 s sim): each stair steps PX4's
+feed-forward, its I term (1.0) then ramps the wheel back ~1 mrad per 10 ms; 5-10 mrad each, not an
+overshoot per stair. H5 (latencies, look-ahead): swept last (below). The controller's speed input
+(`/t265/odom_base`) is 0.02 s behind Gazebo with an rms of 0.01-0.04 m/s; the speed follows the
+command 0.16 s late on the laps (unchanged by everything below).
+
+**Remedies, one at a time (measured, two laps each, values set at run time in one session).**
+
+| step | change | lane max (m) | p95 (m) | junction max (m) | stops along (m) | verdicts |
+|---|---|---|---|---|---|---|
+| baseline | - | 0.077 / 0.058 | 0.052 / 0.053 | 0.054 / 0.053 | 0.073, 0.078 / 0.117, - | FAIL / FAIL |
+| E1 | `max_decel_mps2` 3.0 -> 1.5 | 0.038 / 0.040 | 0.033 / 0.034 | 0.038 / 0.040 | 0.089, 0.060 / 0.080, 0.061 | PASS / PASS |
+| E2 | the same at 2.0 | 0.057 / 0.115 | 0.048 / 0.058 | 0.057 / 0.100 | 0.120, 0.074 / 0.102, 0.075 | FAIL / FAIL |
+| E3 | 1.5 + `stop_run_on_s` 0.25 | 0.064 / 0.059 | 0.052 / 0.048 | 0.045 / 0.044 | 0.053, 0.057 / 0.064, 0.047 | FAIL / PASS |
+| E4 | 1.5 + `stop_run_on_s` 0.45 | 0.058 / 0.057 | 0.043 / 0.042 | 0.044 / 0.045 | 0.028, 0.006 / 0.019, -0.005 | PASS / PASS |
+| E5 | E4 + `max_accel_mps2` 1.5 | 0.059 / 0.042 | 0.045 / 0.038 | 0.046 / 0.042 | 0.009, 0.001 / 0.020, 0.016 | PASS / PASS (lap +0.7 s) |
+| E6 | E4 + PX4 `RO_YAW_ACCEL_LIM` 300 deg/s^2 (800) | 0.050 / 0.050 | 0.041 / 0.043 | 0.046 / 0.050 | 0.013, 0.002 / 0.020, 0.019 | PASS / PASS |
+| F0 | E4 from the files (new session) | 0.053 / 0.041 | 0.044 / 0.032 | 0.050 / 0.041 | 0.002, -0.017 / 0.019, -0.011 | PASS / PASS |
+| F1 | F0 + `latency_s` 0.15 | 0.059 / 0.058 | 0.055 / 0.048 | 0.058 / 0.058 | 0.023, 0.005 / -0.002, -0.012 | FAIL / PASS |
+| F3 | F0 + `lookahead_max_m` 0.8 | 0.069 / 0.074 | 0.061 / 0.065 | 0.069 / 0.074 | 0.013, -0.020 / 0.028, 0.012 | FAIL / FAIL |
+| F2 | F0 + `latency_s` 0.05 (four laps) | 0.032 / 0.052 / 0.027 / 0.062 | 0.024 / 0.042 / 0.025 / 0.051 | 0.032 / 0.028 / 0.027 / 0.031 | -0.011..+0.023 | PASS / PASS / PASS / FAIL |
+
+Taken: E4 with `latency_s` 0.05 (F2). E5 is within the lap-to-lap scatter and costs lap time; E6
+cut the servo's reversals in the junction by about 12 % (14.0 / 13.4 a second against 15.2 /
+16.0), not enough to change a PX4 parameter; restored to 800. With 0.05 the junction maximum was
+below 0.033 m in all four laps (0.041-0.050 m in the four laps at 0.10); the laps' largest errors
+then sit in the last metre of the west half circle before the start place, 0.05-0.06 m outward
+at 0.23-0.25 m/s: the stop's zero comes at the curve's end, PX4's throttle is 0, so its steering
+is 0 (limit 1) and the rover coasts straight (0.043 m there at 0.10). The look-ahead and
+`speed_latency_s` stay. The lap-to-lap scatter is large (the same setting gave 0.041-0.058 m):
+two laps per setting are an indication, four for the value taken.
+
+**Why 1.5 m/s^2 (measured + code).** PX4's feed-forward wheel angle is atan(yaw rate x L / v_thr)
+with v_thr = throttle x 3.85 = v_cmd + 3.85 x `RO_SPEED_P` x (v_cmd - v) (+ the I): while braking
+the true speed v trails the command by the speed loop's lag x the deceleration, so v_thr reads
+about 1.9 x 0.16 s x a below the command: 0.9 m/s at 3.0 m/s^2 (the wheels turn 2-5 times the
+angle asked, or the wrong way once v_thr is negative), 0.46 m/s at 1.5. Lower is not
+proven better (E5). A lower deceleration for obstacles would break the check length's budget
+(2.75 m + the footprint > the camera's 2.70 m), so obstacle stops keep 3.0
+(`max_obstacle_decel_mps2`; in the model a box seen 2.2 m ahead at 2 m/s is touched with 1.5 and
+cleared with 3.0).
+
+**Why the run-on (measured + code).** After a zero command PX4's speed loop is off and the motor
+brakes alone (0.485 s, D9): from the approach's 0.30 m/s about 0.15 m; and the lane goal checker
+ends the goal 0.10 m before the place, after which the server's zero runs on the same way. The
+controller's own zero therefore has to come more than 0.10 m early to matter: 0.25 s moved the
+stops by 0.01-0.03 m, 0.45 s (0.135 m at 0.30 m/s) by 0.06-0.09 m. The run-on is taken at the
+measured speed but at most `min_speed_mps`: in the model a rover still braking from speed near the
+stop got its zero 0.79 m early and stopped 0.11 m short.
+
+**Code (lane controller, defaults keep the earlier behaviour; the rover's files set neither).**
+`max_obstacle_decel_mps2` (0: `max_decel_mps2`), `stop_run_on_s` (0), the tracking and profile
+values settable at run time (tuning). The tests' model of the simulator's drive (`simPlant`) is now
+this drive: the yaw rate closed at the true speed, speed 0.05 s + 0.16 s, 0.485 s after a zero
+command, steering 0.05 s + 0.03 s; PX4's throttle feed-forward is not modelled.
+
+**Confirmation (measured, 2026-12-12 02:32-02:43, session S4 started with the repo's script,
+everything from the files, nothing set at run time; PX4's parameters read back as D9's).** Three
+rounds of a lap, a lane goal from standstill 0.3 m before the west half circle (s 16.0) to the
+start place, and the return to the top place (`log/scenario_checks/plan1/table_confirm_laps.md`,
+`table_confirm_starts.md`). Baseline = session S1 after the merge, the stack as committed.
+
+| lap | verdict | lane max / p95 (m) | straight / junction / curve max (m) | stops along (m): bays, start | speed lag (s) | yaw-rate error mean / p95 (rad/s) | servo reversals / s, junction | story (s) | RTF |
+|---|---|---|---|---|---|---|---|---|---|
+| baseline 1 | FAIL | 0.077 / 0.052 | 0.077 / 0.054 / 0.021 | 0.073, 0.078 | 0.16 | -0.003 / 0.33 | 17.0 | 20.3 | 0.41 |
+| baseline 2 | FAIL | 0.058 / 0.053 | 0.058 / 0.053 / 0.058 | 0.117, 0.057 | 0.16 | -0.008 / 0.44 | 16.0 | 20.8 | 0.44 |
+| 1 | PASS | 0.035 / 0.027 | 0.028 / 0.035 / 0.018 | 0.006, -0.006 | 0.16 | 0.004 / 0.23 | 17.0 | 20.6 | 0.42 |
+| 2 | PASS | 0.035 / 0.029 | 0.030 / 0.031 / 0.035 | 0.009, 0.002 | 0.16 | -0.022 / 0.29 | 19.0 | 20.9 | 0.41 |
+| 3 | PASS | 0.033 / 0.025 | 0.028 / 0.033 / 0.011 | 0.021, -0.020 | 0.16 | -0.002 / 0.24 | 15.8 | 20.7 | 0.46 |
+
+Lane goals from standstill before the west half circle: lane deviation max 0.032 / 0.013 / 0.023 m
+(baseline 0.031), stops 0.008 / 0.004 / -0.021 m along. Returns to the top place: along 0.011 /
+0.007 / 0.005 m, across -0.010 / -0.007 / -0.009 m, yaw 0.5 / -4.4 / -3.7 deg (tolerance 0.2 m,
+0.06 m, 10 deg; baseline 0.097 m, -0.014 m, 2.6 deg). Every lap passes with the aims (max 0.06 m,
+p95 0.04 m) met; the lap takes 0.3-0.6 s longer than before (20.6-20.9 s against 20.3-20.8 s).
+
+**What the planning side does not fix (measured).** The servo still reverses 15.8-19.0 times a
+second in the junction (16-17 before): the sawtooth of PX4's I term between the command stairs;
+`RO_YAW_ACCEL_LIM` 300 deg/s^2 took about 12 % off (E6), a smoother command would need PX4 to
+interpolate the setpoint. PX4's limit 1 is still there: braking at 1.5 m/s^2 leaves the throttle's
+speed about 0.46 m/s below the command, and at a zero speed the steering is 0: in two of the four
+F2 laps 0.052-0.062 m outward in the last metre of the west half circle before the start place,
+where the stop's zero comes at the curve's end (curve maxima 0.011-0.035 m in the confirmation).
+Taking the rate controller's speed from `vehicle_local_position` and keeping the PID while braking
+(5.1a) is expected to let the profile brake at 3.0 m/s^2 again (not measured yet).
+
 ## Baseline of PX4's loops and the laps (measured 2026-12-11, before any tuning)
 
 Measured with the velocity-mode drive of before D8 (2.31 m/s at full throttle): its under-steer,
