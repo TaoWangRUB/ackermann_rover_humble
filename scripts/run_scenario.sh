@@ -362,7 +362,7 @@ run_runner() {
     # The compose client runs in a session of its own: Ctrl-C in the terminal
     # reaches this script (which passes it on to the runner) but not the
     # client, which keeps showing the runner's output until the runner ends.
-    setsid -w "${DC_CMD[@]}" -f "${COMPOSE_FILE}" "${_dc_args[@]}" &
+    setsid -w "${DC_CMD[@]}" "${DC_FILES[@]}" "${_dc_args[@]}" &
     bg=$!
     while :; do
         code=0
@@ -464,7 +464,7 @@ session_px4_pid() {
 # gdb's backtrace of every thread of process $1, as the container's root.
 root_gdb_bt() {
     dc_exec_args exec -T -u root ackermann_slam gdb -p "$1" -batch -ex 'thread apply all bt'
-    timeout 120 "${DC_CMD[@]}" -f "${COMPOSE_FILE}" "${_dc_args[@]}"
+    timeout 120 "${DC_CMD[@]}" "${DC_FILES[@]}" "${_dc_args[@]}"
 }
 code_of() {
     case "$1" in
