@@ -146,6 +146,10 @@ ROVER_STACK_START_DELAY_S=20
 #ROVER_REVERSIBLE_DRIVE=true
 #ROVER_NAV2_CONTROLLER=mppi
 #ROVER_RTABMAP_DELETE_DB=true
+# PX4 link port: empty (default) = the tty of USB id ROVER_XRCE_USB_ID
+# (default 1a86:7523, CH340), whatever its number. A path here is the port
+# instead, but rover-xrce still waits for adapter ROVER_XRCE_USB_ID and resets
+# it first: the path should name that adapter (e.g. its udev name).
 #ROVER_XRCE_DEVICE=/dev/ttyUSB0
 #ROVER_MAVLINK_DEVICE=/dev/ttyACM0
 #ROVER_T265_HW_RESET=false

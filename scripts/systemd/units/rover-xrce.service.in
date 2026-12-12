@@ -13,13 +13,25 @@ StartLimitBurst=4
 User=@USER@
 Group=@GROUP@
 WorkingDirectory=@REPO@
-Environment=ROVER_XRCE_DEVICE=/dev/ttyUSB0 ROVER_XRCE_BAUD=921600 ROVER_XRCE_USB_ID=1a86:7523
+# The agent's port is the tty of the USB adapter ROVER_XRCE_USB_ID, looked up
+# after usb_reset.sh by serial_port.sh, whatever ttyUSB/ttyACM number it got:
+# with a second USB serial adapter on the board (the Nano's RPLidar CP2102)
+# the numbers follow the enumeration order. More than one port of that USB id
+# fails the start (both named) instead of guessing. ROVER_XRCE_DEVICE empty =
+# look it up. A path set in /etc/default/rover-stack is the port instead (not
+# looked up), but the unit still waits for the adapter ROVER_XRCE_USB_ID and
+# resets it (ExecStartPre) before it uses the path: right when the path names
+# that adapter, as the Nano's udev name /dev/rover-px4 names its CH340; for a
+# path on another adapter set ROVER_XRCE_USB_ID to that adapter too.
+Environment=ROVER_XRCE_DEVICE= ROVER_XRCE_BAUD=921600 ROVER_XRCE_USB_ID=1a86:7523
 EnvironmentFile=-/etc/default/rover-stack
 ExecStartPre=@REPO@/scripts/rover_units/wait_for.sh usb xrce_serial=${ROVER_XRCE_USB_ID} --timeout 0
 # Root (+): re-enumerate the CH340 so a wedged adapter starts clean.
 ExecStartPre=+@REPO@/scripts/rover_units/usb_reset.sh ${ROVER_XRCE_USB_ID}
-ExecStartPre=@REPO@/scripts/rover_units/wait_for.sh dev ${ROVER_XRCE_DEVICE} --timeout 20
-ExecStart=@REPO@/scripts/rover_units/unit_exec.sh xrce -- env LD_LIBRARY_PATH=/opt/microxrce/lib /opt/microxrce/bin/MicroXRCEAgent serial --dev ${ROVER_XRCE_DEVICE} -b ${ROVER_XRCE_BAUD}
+# serial_port.sh waits up to 20 s for the re-enumerated port (or the path of
+# ROVER_XRCE_DEVICE) to exist and open to this user, then runs the agent with
+# that node appended as the value of --dev.
+ExecStart=@REPO@/scripts/rover_units/serial_port.sh ${ROVER_XRCE_USB_ID} --device=${ROVER_XRCE_DEVICE} --timeout 20 -- @REPO@/scripts/rover_units/unit_exec.sh xrce -- env LD_LIBRARY_PATH=/opt/microxrce/lib /opt/microxrce/bin/MicroXRCEAgent serial -b ${ROVER_XRCE_BAUD} --dev
 ExecStartPost=@REPO@/scripts/rover_units/wait_for.sh topic /fmu/out/vehicle_status_v2 px4_msgs/msg/VehicleStatus --timeout 120
 # ExecStopPost also runs when the start failed (ExecStop= does not).
 ExecStop=@REPO@/scripts/rover_units/unit_stop.sh xrce 10
