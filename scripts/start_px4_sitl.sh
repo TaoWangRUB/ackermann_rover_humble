@@ -158,26 +158,46 @@ fi
 # RO_YAW_RATE_TH 0.5 deg/s: the gyro's noise on the straights is below
 # 0.002 rad/s peak to peak; with 3 deg/s PX4 read 0 for the lane
 # controller's small corrections. RO_YAW_RATE_CORR 1: turns reach 100-105 %.
+# RA_RATE_SPD_SRC 1, RA_RATE_SPD_MIN 0.3 (PX4 patch on the branch
+# fix/rover-rate-measured-speed; PX4 without it ignores both): the yaw-rate
+# controller steers with PX4's measured forward speed, at least 0.3 m/s
+# (the lane controller's lowest driven speed), instead of throttle x
+# RO_MAX_THR_SPEED. Measured in the sim on 2026-12-12
+# (log/scenario_checks/px4patch/), Rover Speed Rate, 0.5 rad/s held while
+# the speed ramps at 3 m/s^2: 2 -> 1 m/s 100 % of the yaw rate (110 % with
+# the throttle figure), 1 -> 0 and 2 -> 0.3 m/s no wrong-way feed-forward
+# (27-51 % of the ramp before) and the rate loop's share of the path error
+# 0.001-0.007 m (0.007-0.115); standing armed with a yaw-rate command the
+# steering stays 0; a kick at 2 m/s stays quiet. Laps of lane_keep_lap at
+# 2 m/s: lane max 0.023-0.025 m (0.033-0.035 before), yaw-rate error p95
+# 0.06 rad/s (0.32), servo reversals in the junction 4 per s (16-19).
 if [[ "${FAST_WHEELS}" == "1" ]]; then
     SPEED_P=0.5
     SPEED_I=0.05
     YAW_RATE_P=0.05
     YAW_RATE_I=1.0
     YAW_RATE_TH=0.5
+    RATE_SPD_SRC=1
+    RATE_SPD_MIN=0.3
 else
-    # The airframe's yaw-rate values and the 2026-12-05 speed loop.
+    # The airframe's yaw-rate values and the 2026-12-05 speed loop; PX4's
+    # default speed source (the throttle) for the yaw-rate controller.
     SPEED_P=0.1
     SPEED_I=0.01
     YAW_RATE_P=0.25
     YAW_RATE_I=0.01
     YAW_RATE_TH=3.0
+    RATE_SPD_SRC=0
+    RATE_SPD_MIN=0.2
 fi
 if [[ "${OFFICIAL_MODEL}" == "1" ]]; then
     ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.5
       export PX4_PARAM_RO_MAX_THR_SPEED=3.1
       export PX4_PARAM_RO_SPEED_P=1.0
       export PX4_PARAM_RO_SPEED_I=0.01
-      export PX4_PARAM_RO_SPEED_TH=0.1"
+      export PX4_PARAM_RO_SPEED_TH=0.1
+      export PX4_PARAM_RA_RATE_SPD_SRC=0
+      export PX4_PARAM_RA_RATE_SPD_MIN=0.2"
 else
     ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.174
       export PX4_PARAM_RO_MAX_THR_SPEED=${WHEEL_FULL_SPEED}
@@ -187,7 +207,9 @@ else
       export PX4_PARAM_RO_YAW_RATE_P=${YAW_RATE_P}
       export PX4_PARAM_RO_YAW_RATE_I=${YAW_RATE_I}
       export PX4_PARAM_RO_YAW_RATE_TH=${YAW_RATE_TH}
-      export PX4_PARAM_RO_YAW_RATE_CORR=1.0"
+      export PX4_PARAM_RO_YAW_RATE_CORR=1.0
+      export PX4_PARAM_RA_RATE_SPD_SRC=${RATE_SPD_SRC}
+      export PX4_PARAM_RA_RATE_SPD_MIN=${RATE_SPD_MIN}"
 fi
 SITL_PARAM_EXPORTS="export PX4_PARAM_SIM_GZ_WH_MIN1=${WHEEL_MIN1}
       export PX4_PARAM_SIM_GZ_WH_MAX1=${WHEEL_MAX1}
