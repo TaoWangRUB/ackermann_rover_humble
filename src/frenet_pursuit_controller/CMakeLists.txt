@@ -36,6 +36,7 @@ add_library(${PROJECT_NAME}_core STATIC
   src/frenet_planner.cpp
   src/lane_corridor.cpp
   src/pure_pursuit.cpp
+  src/feedforward_feedback.cpp
   src/frenet_pursuit.cpp
   src/control_period.cpp
   src/seen_space.cpp
@@ -105,6 +106,14 @@ if(BUILD_TESTING)
       target_include_directories(test_sim_speed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
       target_compile_definitions(test_sim_speed PRIVATE NAV2_CONFIG_DIR="${NAV2_CONFIG_DIR}")
       ament_target_dependencies(test_sim_speed rclcpp rclcpp_lifecycle nav2_costmap_2d tf2_ros)
+    endif()
+    # The two steering laws compared on the simulator's drive and command chain.
+    ament_add_gtest(test_steering_law test/test_steering_law.cpp TIMEOUT 600)
+    if(TARGET test_steering_law)
+      target_link_libraries(test_steering_law ${PROJECT_NAME})
+      target_include_directories(test_steering_law PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+      target_compile_definitions(test_steering_law PRIVATE NAV2_CONFIG_DIR="${NAV2_CONFIG_DIR}")
+      ament_target_dependencies(test_steering_law rclcpp rclcpp_lifecycle nav2_costmap_2d tf2_ros)
     endif()
   endif()
 

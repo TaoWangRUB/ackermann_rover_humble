@@ -53,6 +53,8 @@ struct PursuitResult
   Point2 target;
   double curvature{0.0};       ///< limited
   double raw_curvature{0.0};   ///< before the limit
+  /// The feed-forward law only (feedforward_feedback.hpp): its feed-forward curvature.
+  double feedforward{0.0};
 };
 
 /// Pose after time dt on a circular arc with speed v and yaw rate w.

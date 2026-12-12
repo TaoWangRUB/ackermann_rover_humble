@@ -2719,6 +2719,44 @@ TEST_F(LaneBorrowSimSpeed, PassesABox)
   }
 }
 
+// Not run by default (report only, step 18): the same passes on the simulator's drive as it is
+// now (simPlant(): PX4's speed and rate mode, the files' braking and latency, yaw-rate output)
+// with each steering law (pure pursuit, feed-forward plus feedback with the model's chosen
+// values); no command chain (closed_loop::run). Body and footprint clearance and the tracking
+// error during the pass.
+TEST_F(LaneBorrowSimSpeed, DISABLED_PassesABoxOnTheRateDrivePerSteeringLaw)
+{
+  const FrenetPursuitParams rate = simController(pluginParams(kSimFiles, "lane_borrow_rate"));
+  for (const bool ff : {false, true}) {
+    for (const auto & c : passCases()) {
+      for (const double period : {0.025, 0.05, 0.1}) {
+        for (unsigned seed : {1u, 2u, 3u}) {
+          SimConfig cfg = simSpeed(seed, period);
+          cfg.vehicle = simPlant();
+          cfg.controller = rate;
+          if (ff) {
+            cfg.controller.steering_law = SteeringLaw::kFeedforwardFeedback;
+            FeedforwardFeedbackParams & f = cfg.controller.fffb;
+            f.lead_s = 0.05;
+            f.lead_periods = 1.0;
+            f.window_s = 0.30;
+            f.length_time_s = 0.5;
+            f.length_min_m = 0.25;
+            f.length_max_m = 0.6;
+            f.damping = 0.8;
+            f.max_approach_rad = 0.35;
+          }
+          World world;
+          world.boxes.push_back(c.box);
+          const Pass p = drive(c.sc, withBorrow(cfg, c.zones), world, c.s_far);
+          printPass(std::string("[rate pass] ") + (ff ? "ff " : "pp ") + c.name + " " +
+            periodLabel(period, seed), p);
+        }
+      }
+    }
+  }
+}
+
 // Both lanes blocked at the simulator's speed profile: the stop of version 1 (with the sim
 // file's approach and margin), no move out, nothing touched. Lane borrowing slows the rover from
 // the first blocked plan on, so its plans start at other stations than version 1's and the

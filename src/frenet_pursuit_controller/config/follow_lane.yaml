@@ -84,6 +84,32 @@ controller_server:
       # stop_run_on_s, the accelerations and decelerations, stop_approach_m) can be changed at
       # run time with ros2 param set (tuning); the files stay the record.
 
+      # --- Steering law ------------------------------------------------------------------------
+      steering_law: "pure_pursuit"  # "pure_pursuit": the look-ahead above; "feedforward_feedback":
+                                    # the held trajectory's curvature fed forward where the
+                                    # command acts plus feedback on the lateral and heading error
+                                    # of the predicted pose (latency_s) against the trajectory
+                                    # (feedforward_feedback.hpp); the look-ahead values are then
+                                    # unused. The speed command and the stop are the same for both
+      ff_lead_s: 0.05               # feed-forward window centred this far (s of travel) ...
+      ff_lead_periods: 1.0          # ... plus this many control periods beyond the predicted
+                                    # station (the hold and the velocity smoother's tick)
+      ff_window_s: 0.30             # mean curvature over this much travel (s): a lane's curvature
+                                    # step becomes a ramp, the reference line's ripple between the
+                                    # route's nodes averages out
+      fb_length_time_s: 0.5         # feedback response length l = clamp(v * time, min, max):
+      fb_length_min_m: 0.25         # k_lateral = 1 / l^2, k_heading = 2 fb_damping / l (pure
+      fb_length_max_m: 0.6          # pursuit with look-ahead L: l = L / 1.41, damping 0.71)
+      fb_damping: 0.8
+      fb_max_approach_rad: 0.35     # largest heading the feedback aims at against the trajectory
+                                    # (large lateral errors approach at this angle)
+      yaw_rate_speed: "command"     # the speed the yaw rate is made for (yaw rate = speed x
+                                    # curvature): "command" (Nav2's convention) or "predicted"
+                                    # (the measured speed moved toward the command by the speed
+                                    # response: v + (v_cmd - v)(1 - exp(-latency_s /
+                                    # speed_latency_s)))
+      # The ff_ and fb_ values can be changed at run time too.
+
       # --- Angular command ---------------------------------------------------------------------
       angular_output: "yaw_rate"    # "yaw_rate": v * curvature (Nav2's convention);
                                     # "steering": atan(wheel_base_m * curvature) /

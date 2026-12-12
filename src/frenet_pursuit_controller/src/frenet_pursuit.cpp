@@ -610,7 +610,10 @@ StepResult FrenetPursuit::step(
   }
 
   // Track the held trajectory.
-  r.pursuit = purePursuit(ref_, held_, pose, v, yaw_rate, proj.s, params_.pursuit);
+  r.pursuit = params_.steering_law == SteeringLaw::kFeedforwardFeedback ?
+    feedforwardFeedback(ref_, held_, pose, v, yaw_rate, proj.s, params_.pursuit, params_.fffb,
+      dt) :
+    purePursuit(ref_, held_, pose, v, yaw_rate, proj.s, params_.pursuit);
   const double v_min = params_.planner.speed.v_min;
   const double s_stop = held_.profile.sStop();
   // Where the vehicle is when a speed command takes effect.
@@ -700,7 +703,17 @@ StepResult FrenetPursuit::step(
     r.blocked_total_s = now - blocked_since_s_;
   }
   r.curvature = r.pursuit.curvature;
-  r.yaw_rate = v_cmd * r.curvature;
+  double v_yaw = v_cmd;
+  if (params_.yaw_rate_speed == YawRateSpeed::kPredicted && v_cmd > 0.0) {
+    // The speed when the command acts: the measured one moved toward the command by the drive's
+    // speed response (speed_latency_s as its time constant; latency_s when it is not set).
+    const double lat = std::max(0.0, params_.pursuit.latency_s);
+    const double tau = params_.pursuit.speed_latency_s >= 0.0 ?
+      params_.pursuit.speed_latency_s : lat;
+    const double f = tau > 1e-6 ? 1.0 - std::exp(-lat / tau) : 1.0;
+    v_yaw = std::max(0.0, v) + (v_cmd - std::max(0.0, v)) * f;
+  }
+  r.yaw_rate = v_yaw * r.curvature;
   if (params_.angular_output == AngularOutput::kSteering &&
     params_.steering_per_angular_command > 0.0)
   {

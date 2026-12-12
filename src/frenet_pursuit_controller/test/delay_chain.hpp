@@ -99,13 +99,47 @@ struct LapResult
   /// (time, speed, curvature = yaw rate / speed, steering angle).
   std::vector<std::array<double, 3>> cmd_vel_log;
   std::vector<std::array<double, 4>> drive_log;
+  /// With SimConfig::record, per control cycle: time, the controller's s, speed command,
+  /// curvature command, its feed-forward part (the feed-forward law), the lateral and heading
+  /// error against the held trajectory, re-plan (0 none, 1 from the held state, 2 from the
+  /// measured state), the true lateral error.
+  std::vector<std::array<double, 9>> cycle_log;
+  /// The largest |lateral error| (after the capture, while moving): its signed value, the leg,
+  /// the true station on that leg and the section there.
+  double worst_e{0.0};
+  int worst_leg{0};
+  double worst_s{0.0};
+  int worst_section{0};
+  /// The curvature command's activity over the cycles with a speed command > 0: sign changes of
+  /// its change (|change| > 1e-4) per second, and the mean |change| per second; the same over the
+  /// cycles with the rover in a junction turn.
+  double kappa_reversals_per_s{0.0};
+  double kappa_rate_mean{0.0};
+  double junction_kappa_reversals_per_s{0.0};
+  double junction_kappa_rate_mean{0.0};
+  /// First leg: driven until |e| < 0.02 m the first time, and the largest error on the other
+  /// side within 3 m after that (a start beside the lane).
+  double capture_distance{0.0};
+  double overshoot{0.0};
+  /// The last leg's stop: true s minus the leg's length (negative: short), and across.
+  double stop_along{0.0};
+  double stop_lateral{0.0};
+};
+
+/// Where the first leg starts, against its true centre's first point (left, counter-clockwise
+/// positive).
+struct LapStart
+{
+  double lateral{0.0};
+  double heading{0.0};
 };
 
 /// A lap of one or more legs (lane goals one after the other; the next leg starts once the
 /// rover has stood at the previous one's end for 1 s, as closed_loop::run finishes).
 inline LapResult runLap(
   const std::vector<std::vector<hall::Piece>> & legs, const SimConfig & cfg,
-  const ChainSettings & ch = ChainSettings(), double t_max_per_leg = 150.0)
+  const ChainSettings & ch = ChainSettings(), double t_max_per_leg = 150.0,
+  const LapStart & start = LapStart())
 {
   LapResult out;
   const bool chain = ch.active();
@@ -117,7 +151,8 @@ inline LapResult runLap(
   const auto & first_truth = hall::trueCentre(legs.front());
   const auto & t0 = first_truth.front();
   VehicleModel veh(cfg.vehicle);
-  veh.reset(Pose2{t0.x, t0.y, t0.theta});
+  veh.reset(Pose2{t0.x - start.lateral * std::sin(t0.theta),
+      t0.y + start.lateral * std::cos(t0.theta), t0.theta + start.heading});
 
   std::mt19937 rng(cfg.seed);
   std::normal_distribution<double> n01(0.0, 1.0);
@@ -157,6 +192,13 @@ inline LapResult runLap(
 
   std::vector<double> e_all, e_straight, e_curve, e_junction, s_junction, s_curve, v_junction;
   std::vector<double> u_seq;
+  // Curvature command activity: (change, in a junction) between consecutive moving cycles.
+  std::vector<std::pair<double, bool>> dk_seq;
+  int moving_cycles = 0;
+  int junction_cycles = 0;
+  double capture_sign = 0.0;
+  bool first_captured = false;
+  double worst_abs = -1.0;
   double driven = 0.0;
   Pose2 last = veh.pose();
   bool all_finished = true;
@@ -202,6 +244,8 @@ inline LapResult runLap(
     }
     std::size_t hint = 0;
     bool captured = false;
+    bool have_k = false;
+    double last_k = 0.0;
     double stopped_since = -1.0;
     bool finished = false;
     const double t_leg_end = t + t_max_per_leg;
@@ -232,6 +276,26 @@ inline LapResult runLap(
       }
       ++out.cycles;
       u_seq.push_back(r.angular);
+      if (cfg.record) {
+        const Pose2 tp = veh.pose();
+        const std::size_t h = nearestTrue(truth, tp.x, tp.y, hint);
+        out.cycle_log.push_back({t, r.s, r.v, r.curvature, r.pursuit.feedforward, r.lateral_error,
+            r.heading_error,
+            r.replan == ReplanReason::kNone ? 0.0 : (r.start_from_held ? 1.0 : 2.0),
+            signedOffset(truth[h], tp.x, tp.y)});
+      }
+      if (r.v > 0.0) {
+        const bool in_junction = truth[hint].section == hall::kJunction;
+        ++moving_cycles;
+        junction_cycles += in_junction ? 1 : 0;
+        if (have_k) {
+          dk_seq.push_back({r.curvature - last_k, in_junction});
+        }
+        last_k = r.curvature;
+        have_k = true;
+      } else {
+        have_k = false;
+      }
       if (!chain) {
         veh.command(t, r.v, r.angular);
         if (cfg.record) {
@@ -341,8 +405,19 @@ inline LapResult runLap(
           hint = nearestTrue(truth, p.x, p.y, hint);
           const auto & tc = truth[hint];
           const double e = signedOffset(tc, p.x, p.y);
+          if (leg == 0 && capture_sign == 0.0 && std::fabs(e) > 1e-6) {
+            capture_sign = e > 0.0 ? 1.0 : -1.0;
+          }
           if (!captured && std::fabs(e) < 0.02) {
             captured = true;
+            if (leg == 0 && !first_captured) {
+              first_captured = true;
+              out.capture_distance = driven;
+            }
+          } else if (leg == 0 && first_captured && (start.lateral != 0.0 || start.heading != 0.0) &&
+            e * capture_sign < 0.0 && driven < out.capture_distance + 3.0)
+          {
+            out.overshoot = std::max(out.overshoot, std::fabs(e));
           }
           if (cfg.record) {
             out.samples.push_back({ts, tc.s, e, veh.speed(), r.v > 0 ? r.curvature : 0.0,
@@ -352,6 +427,13 @@ inline LapResult runLap(
           }
           if (captured && veh.speed() > 0.05) {
             const double a = std::fabs(e);
+            if (a > worst_abs) {
+              worst_abs = a;
+              out.worst_e = e;
+              out.worst_leg = static_cast<int>(leg);
+              out.worst_s = tc.s;
+              out.worst_section = tc.section;
+            }
             e_all.push_back(a);
             if (tc.section == hall::kStraight) {
               e_straight.push_back(a);
@@ -382,6 +464,19 @@ inline LapResult runLap(
         }
       } else {
         stopped_since = -1.0;
+      }
+    }
+    {
+      // The leg's stop, as closed_loop::run measures it.
+      const Pose2 p = veh.pose();
+      hint = nearestTrue(truth, p.x, p.y, hint);
+      const auto & tc = truth[hint];
+      const auto & te = truth.back();
+      out.stop_lateral = signedOffset(tc, p.x, p.y);
+      out.stop_along = (p.x - te.x) * std::cos(te.theta) + (p.y - te.y) * std::sin(te.theta);
+      if (hint + 1 < truth.size()) {
+        out.stop_along = tc.s - te.s +
+          (p.x - tc.x) * std::cos(tc.theta) + (p.y - tc.y) * std::sin(tc.theta);
       }
     }
     all_finished = all_finished && finished;
@@ -420,6 +515,31 @@ inline LapResult runLap(
   }
   out.driven_m = driven;
   out.reversals_per_m = driven > 0.0 ? rev / driven : 0.0;
+  {
+    const double dt_k = dt;
+    int krev = 0;
+    int jrev = 0;
+    double ksum = 0.0;
+    double jsum = 0.0;
+    double prev = 0.0;
+    for (const auto & [d, junction] : dk_seq) {
+      ksum += std::fabs(d);
+      jsum += junction ? std::fabs(d) : 0.0;
+      if (std::fabs(d) > 1e-4) {
+        if (prev * d < 0.0) {
+          ++krev;
+          jrev += junction ? 1 : 0;
+        }
+        prev = d;
+      }
+    }
+    const double t_moving = moving_cycles * dt_k;
+    const double t_junction = junction_cycles * dt_k;
+    out.kappa_reversals_per_s = t_moving > 0.0 ? krev / t_moving : 0.0;
+    out.kappa_rate_mean = t_moving > 0.0 ? ksum / t_moving : 0.0;
+    out.junction_kappa_reversals_per_s = t_junction > 0.0 ? jrev / t_junction : 0.0;
+    out.junction_kappa_rate_mean = t_junction > 0.0 ? jsum / t_junction : 0.0;
+  }
   out.chain_s = summarise(chain_s);
   out.chain_lost = static_cast<int>(issued.size());
   out.pose_age_s = summarise(ages);

@@ -120,8 +120,9 @@ inline VehicleModelParams roverManualSimPlant()
   return v;
 }
 
-// The simulator's drive from /cmd_vel on (not from the controller's output), as measured on
-// 2026-12-11 (step 12, lane_keep_lap at 2.0 m/s, real-time factors 0.12 and 0.20, 22 laps):
+// The simulator's RoverManual drive (before 2026-12-12) from /cmd_vel on (not from the
+// controller's output), as measured on 2026-12-11 (step 12, lane_keep_lap at 2.0 m/s, real-time
+// factors 0.12 and 0.20, 22 laps):
 // /cmd_vel -> true curvature dead time 0-10 ms + lag 130-170 ms (fit, median about 145 ms),
 // 2.35-2.41 1/m per unit to the left, i.e. 0.41 rad of steering per unit for small angles
 // (2.38 x wheel base 0.174 m; the same fit on this model's own lap gives 2.28 1/m at 0.395 rad;
@@ -132,7 +133,7 @@ inline VehicleModelParams roverManualSimPlant()
 // (an estimate), lag 0.05 s.
 inline VehicleModelParams simDriveFromCmdVel()
 {
-  VehicleModelParams v = simPlant();
+  VehicleModelParams v = roverManualSimPlant();
   v.steer_per_yaw_rate = 0.41;
   v.steer_per_yaw_rate_right = 0.41;
   v.steer_delay_s = 0.005;

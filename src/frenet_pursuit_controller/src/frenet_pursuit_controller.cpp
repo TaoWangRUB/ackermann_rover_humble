@@ -127,6 +127,35 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
     declareAndGet(node, p + "speed_hold_periods", fp.pursuit.speed_hold_periods);
   fp.pursuit.stop_run_on_s = declareAndGet(node, p + "stop_run_on_s", fp.pursuit.stop_run_on_s);
 
+  // Steering law: pure pursuit (default) or feed-forward plus feedback (feedforward_feedback.hpp).
+  const std::string law = declareAndGet(node, p + "steering_law", std::string("pure_pursuit"));
+  if (law == "pure_pursuit") {
+    fp.steering_law = SteeringLaw::kPurePursuit;
+  } else if (law == "feedforward_feedback") {
+    fp.steering_law = SteeringLaw::kFeedforwardFeedback;
+  } else {
+    throw std::runtime_error("FrenetPursuitController: " + p + "steering_law must be "
+            "'pure_pursuit' or 'feedforward_feedback', not '" + law + "'");
+  }
+  FeedforwardFeedbackParams & ff = fp.fffb;
+  ff.lead_s = declareAndGet(node, p + "ff_lead_s", ff.lead_s);
+  ff.lead_periods = declareAndGet(node, p + "ff_lead_periods", ff.lead_periods);
+  ff.window_s = declareAndGet(node, p + "ff_window_s", ff.window_s);
+  ff.length_time_s = declareAndGet(node, p + "fb_length_time_s", ff.length_time_s);
+  ff.length_min_m = declareAndGet(node, p + "fb_length_min_m", ff.length_min_m);
+  ff.length_max_m = declareAndGet(node, p + "fb_length_max_m", ff.length_max_m);
+  ff.damping = declareAndGet(node, p + "fb_damping", ff.damping);
+  ff.max_approach_rad = declareAndGet(node, p + "fb_max_approach_rad", ff.max_approach_rad);
+  const std::string yaw_speed = declareAndGet(node, p + "yaw_rate_speed", std::string("command"));
+  if (yaw_speed == "command") {
+    fp.yaw_rate_speed = YawRateSpeed::kCommand;
+  } else if (yaw_speed == "predicted") {
+    fp.yaw_rate_speed = YawRateSpeed::kPredicted;
+  } else {
+    throw std::runtime_error("FrenetPursuitController: " + p + "yaw_rate_speed must be "
+            "'command' or 'predicted', not '" + yaw_speed + "'");
+  }
+
   // Angular command: yaw rate, or a steering command for a drive that maps the angular
   // command to a fixed steering angle per unit whatever the speed.
   const std::string angular = declareAndGet(node, p + "angular_output", std::string("yaw_rate"));
@@ -321,6 +350,19 @@ void FrenetPursuitController::configure(
     params_.pursuit.speed_latency_s < 0.0 ? params_.pursuit.latency_s :
     params_.pursuit.speed_latency_s,
     1.0 / params_.planner.max_curvature, angular);
+  if (params_.steering_law == SteeringLaw::kFeedforwardFeedback) {
+    const FeedforwardFeedbackParams & ff = params_.fffb;
+    RCLCPP_INFO(logger_,
+      "%s: steering law feedforward_feedback (instead of pure pursuit's look-ahead): feed-forward "
+      "lead %.3f s + %.2f periods, window %.3f s; feedback length %.2f s in [%.2f, %.2f] m, "
+      "damping %.2f, "
+      "approach at most %.2f rad", plugin_name_.c_str(), ff.lead_s, ff.lead_periods, ff.window_s,
+      ff.length_time_s, ff.length_min_m, ff.length_max_m, ff.damping, ff.max_approach_rad);
+  }
+  if (params_.yaw_rate_speed == YawRateSpeed::kPredicted) {
+    RCLCPP_INFO(logger_, "%s: yaw rate made for the predicted speed, not the speed command",
+      plugin_name_.c_str());
+  }
 
   const LaneBorrowParams & lb = params_.borrow;
   if (lb.enabled) {
@@ -508,7 +550,10 @@ const std::vector<std::string> & FrenetPursuitController::runtimeParameters()
   static const std::vector<std::string> names = {
     "lookahead_time_s", "lookahead_min_m", "lookahead_max_m", "latency_s", "speed_latency_s",
     "speed_hold_periods", "stop_run_on_s", "max_accel_mps2",
-    "max_decel_mps2", "max_obstacle_decel_mps2", "max_lateral_accel_mps2", "stop_approach_m"};
+    "max_decel_mps2", "max_obstacle_decel_mps2", "max_lateral_accel_mps2", "stop_approach_m",
+    "ff_lead_s", "ff_lead_periods", "ff_window_s", "fb_length_time_s", "fb_length_min_m",
+    "fb_length_max_m",
+    "fb_damping", "fb_max_approach_rad"};
   return names;
 }
 
@@ -550,7 +595,15 @@ rcl_interfaces::msg::SetParametersResult FrenetPursuitController::onParameters(
       name == "max_accel_mps2" ? &sp.accel_max :
       name == "max_decel_mps2" ? &sp.decel_max :
       name == "max_obstacle_decel_mps2" ? &sp.obstacle_decel_max :
-      name == "max_lateral_accel_mps2" ? &sp.lateral_accel_max : &sp.stop_approach_m;
+      name == "max_lateral_accel_mps2" ? &sp.lateral_accel_max :
+      name == "stop_approach_m" ? &sp.stop_approach_m :
+      name == "ff_lead_s" ? &p.fffb.lead_s :
+      name == "ff_lead_periods" ? &p.fffb.lead_periods :
+      name == "ff_window_s" ? &p.fffb.window_s :
+      name == "fb_length_time_s" ? &p.fffb.length_time_s :
+      name == "fb_length_min_m" ? &p.fffb.length_min_m :
+      name == "fb_length_max_m" ? &p.fffb.length_max_m :
+      name == "fb_damping" ? &p.fffb.damping : &p.fffb.max_approach_rad;
     *target = v;
     changed = true;
     RCLCPP_INFO(logger_, "%s: %s set to %.4f at run time", plugin_name_.c_str(), name.c_str(), v);

@@ -71,7 +71,8 @@ void VehicleModel::advanceTo(double t)
       steer_queue_.pop_front();
     }
     if (params_.yaw_rate_closed && v_ > 0.05) {
-      steer_target_ = std::clamp(std::atan(params_.wheel_base_m * yaw_rate_target_ / v_),
+      steer_target_ = std::clamp(
+          std::atan(params_.wheel_base_m * params_.yaw_rate_gain * yaw_rate_target_ / v_),
           -params_.max_steer_rad, params_.max_steer_rad);
     }
     // First-order lags (exact for a constant target over the step).

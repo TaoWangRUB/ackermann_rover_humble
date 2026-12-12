@@ -40,6 +40,9 @@ struct VehicleModelParams
   /// > 0: the speed lag after a zero speed command (PX4's speed loop is off at a zero setpoint and
   /// the motor brakes with its own time constant); 0: speed_lag_s.
   double speed_lag_at_zero_s{0.0};
+  /// With yaw_rate_closed: the yaw rate the drive realises per unit of yaw-rate command (a gain
+  /// error of the drive's yaw-rate loop; 1: none).
+  double yaw_rate_gain{1.0};
 };
 
 class VehicleModel

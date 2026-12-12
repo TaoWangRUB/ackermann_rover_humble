@@ -110,6 +110,7 @@
 #include <string>
 #include <vector>
 
+#include "frenet_pursuit_controller/feedforward_feedback.hpp"
 #include "frenet_pursuit_controller/frenet_planner.hpp"
 #include "frenet_pursuit_controller/lane_corridor.hpp"
 #include "frenet_pursuit_controller/pure_pursuit.hpp"
@@ -127,11 +128,25 @@ enum class AngularOutput
                ///< unit whatever the speed (PX4 RoverManual through px4_bringup)
 };
 
+/// The speed the yaw-rate command is made for (yaw rate = that speed x curvature).
+enum class YawRateSpeed
+{
+  kCommand,     ///< the speed command (Nav2's convention; default)
+  kPredicted,   ///< the speed the rover will have when the command acts: the measured speed
+                ///< moved toward the command by the speed response,
+                ///< v + (v_cmd - v) (1 - exp(-latency_s / speed_latency_s))
+};
+
 struct FrenetPursuitParams
 {
   ReferenceLineParams reference;
   PlannerParams planner;
   PurePursuitParams pursuit;
+  /// Which law tracks the held trajectory (pure pursuit by default); the feed-forward law's
+  /// values. Both use pursuit.latency_s for the pose prediction and pursuit.max_curvature.
+  SteeringLaw steering_law{SteeringLaw::kPurePursuit};
+  FeedforwardFeedbackParams fffb;
+  YawRateSpeed yaw_rate_speed{YawRateSpeed::kCommand};
   /// Passing a blocked lane through the oncoming lane; off by default.
   LaneBorrowParams borrow;
   /// Control period: 1 / controller_frequency until the plugin has measured it.
@@ -187,7 +202,7 @@ struct StepResult
 {
   StepStatus status{StepStatus::kNoPath};
   double v{0.0};          ///< commanded speed: 0 or in [v_min, v_max]
-  double yaw_rate{0.0};   ///< v * curvature
+  double yaw_rate{0.0};   ///< v * curvature (v: the speed of yaw_rate_speed)
   double curvature{0.0};
   double angular{0.0};    ///< the angular command sent (yaw_rate, or the steering command)
   ReplanReason replan{ReplanReason::kNone};

@@ -536,9 +536,10 @@ TEST_F(SimSpeed, DISABLED_Trace)
 
 // ---------------------------------------------------------------------------------------------
 // The simulator's lane_keep_lap with the command chain measured in the simulator (step 12,
-// 2026-12-11): odometry at 25 Hz, the velocity smoother's and the collision monitor's
-// sample-and-hold, the chain's dead time and the drive from /cmd_vel (delay_chain.hpp,
-// simDriveFromCmdVel).
+// 2026-12-11, RoverManual on the velocity-mode drive, before PX4's speed and rate drive):
+// odometry at 25 Hz, the velocity smoother's and the collision monitor's sample-and-hold, the
+// chain's dead time and the drive from /cmd_vel (delay_chain.hpp, simDriveFromCmdVel). The
+// controller sends a steering command there (the files' angular_output): roverManualConfig.
 
 namespace
 {
@@ -548,6 +549,15 @@ namespace
 // through J1/through_left, cross/F0 and J2/side_left to goal_bays (-1.17, 2.20) on loop/F4
 // (9.41 m); then on round loop/F4's half circle back to the start (8.36 m). Every junction turn
 // is a left turn (r 1.10 m), the half circle too (r 2.2 m).
+// The controller and drive of the step-12 measurements: RoverManual, steering output.
+SimConfig roverManualConfig(const FrenetPursuitParams & params, double period_s, unsigned seed)
+{
+  SimConfig c = simConfig(params, period_s, seed);
+  c.vehicle = roverManualSimPlant();
+  c.controller = params;
+  return c;
+}
+
 std::vector<std::vector<hall::Piece>> simLapLegs()
 {
   const double pi = 3.141593;
@@ -599,7 +609,8 @@ struct ModelVariant
 };
 
 const std::vector<ModelVariant> kModelVariants = {
-  {"today", "today's model: simPlant() (dead 0.08 + lag 0.14 from the controller), no chain"},
+  {"today", "the model of step 12: roverManualSimPlant() (dead 0.08 + lag 0.14 from the "
+    "controller), no chain"},
   {"chain", "as measured: odometry 25 Hz, smoother + monitor holds, chain dead time to the "
     "measured median, drive from /cmd_vel dead 0.005 + lag 0.145, 0.41 rad per unit, heading "
     "0.022 s behind the course"},
@@ -630,7 +641,7 @@ VariantSetup setupFor(const std::string & variant, const TimingRow & row)
 {
   VariantSetup s;
   if (variant == "today") {
-    s.plant = simPlant();
+    s.plant = roverManualSimPlant();
     return s;
   }
   s.plant = simDriveFromCmdVel();
@@ -765,7 +776,7 @@ TEST_F(SimSpeed, DelayChainDefaultsAreTheClosedLoopModel)
 TEST_F(SimSpeed, DelayChainTimings)
 {
   const FrenetPursuitParams sim = pluginParams(kSimFiles, "chain_timings");
-  SimConfig cfg = simConfig(sim, 0.012, 1);
+  SimConfig cfg = roverManualConfig(sim, 0.012, 1);
   cfg.vehicle = simDriveFromCmdVel();
   ChainSettings c;
   c.odom_period_s = 0.04;
@@ -859,7 +870,7 @@ TEST_F(SimSpeed, DISABLED_DelayChainSimLap)
         for (int it = 0; it < 4; ++it) {
           FrenetPursuitParams p = base;
           p.pursuit.latency_s = 0.10;
-          SimConfig cfg = scaledNoise(simConfig(p, row.ctrl_s, 1), noise);
+          SimConfig cfg = scaledNoise(roverManualConfig(p, row.ctrl_s, 1), noise);
           cfg.vehicle = su.plant;
           const LapResult r = runLap(legs, cfg, su.chain);
           su.chain.chain_delay_s = std::max(0.0,
@@ -882,8 +893,8 @@ TEST_F(SimSpeed, DISABLED_DelayChainSimLap)
         std::string each;
         bool fin = true;
         for (int seed = 1; seed <= n_seeds; ++seed) {
-          SimConfig cfg = scaledNoise(simConfig(p, row.ctrl_s, static_cast<unsigned>(seed)),
-              noise);
+          SimConfig cfg = scaledNoise(roverManualConfig(p, row.ctrl_s,
+              static_cast<unsigned>(seed)), noise);
           cfg.vehicle = su.plant;
           const char * dump = std::getenv("DELAY_DUMP");
           cfg.record = dump != nullptr && seed == 1;
