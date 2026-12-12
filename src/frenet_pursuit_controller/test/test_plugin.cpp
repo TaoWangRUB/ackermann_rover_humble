@@ -18,6 +18,7 @@
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav2_core/controller.hpp"
 #include "nav2_core/progress_checker.hpp"
+#include "frenet_pursuit_controller/frenet_pursuit_controller.hpp"
 #include "frenet_pursuit_controller/lane_wait_progress_checker.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
@@ -430,6 +431,45 @@ TEST_F(PluginTest, DeclaresParametersWithDefaults)
   EXPECT_DOUBLE_EQ(node_->get_parameter("FollowLane.horizon_max_s").as_double(), 8.0);
   EXPECT_EQ(node_->get_parameter("FollowLane.replan_every_n_cycles").as_int(), 5);
   EXPECT_EQ(node_->get_parameter("FollowLane.trajectory_topic").as_string(), "optimal_trajectory");
+}
+
+TEST_F(PluginTest, TuningParametersChangeAtRunTime)
+{
+  // plan1 (2026-12-12): the tracking and speed-profile values can be set while the controller
+  // runs (ros2 param set, for tuning); others are left to the node; a wrong type is refused.
+  const auto * fpc =
+    dynamic_cast<const frenet_pursuit_controller::FrenetPursuitController *>(ctrl_.get());
+  ASSERT_NE(fpc, nullptr);
+  EXPECT_DOUBLE_EQ(fpc->params().pursuit.stop_run_on_s, 0.0);
+  const auto r = node_->set_parameters_atomically({
+    rclcpp::Parameter("FollowLane.latency_s", 0.17),
+    rclcpp::Parameter("FollowLane.speed_latency_s", 0.33),
+    rclcpp::Parameter("FollowLane.lookahead_max_m", 0.8),
+    rclcpp::Parameter("FollowLane.max_obstacle_decel_mps2", 3.0),
+    rclcpp::Parameter("FollowLane.stop_run_on_s", 0.4),
+    rclcpp::Parameter("FollowLane.max_decel_mps2", 1.5),
+    rclcpp::Parameter("FollowLane.stop_approach_m", 0.3)});
+  ASSERT_TRUE(r.successful) << r.reason;
+  const auto & p = fpc->params();
+  EXPECT_DOUBLE_EQ(p.pursuit.latency_s, 0.17);
+  EXPECT_DOUBLE_EQ(p.pursuit.speed_latency_s, 0.33);
+  EXPECT_DOUBLE_EQ(p.pursuit.lookahead_max_m, 0.8);
+  EXPECT_DOUBLE_EQ(p.planner.speed.obstacle_decel_max, 3.0);
+  EXPECT_DOUBLE_EQ(p.pursuit.stop_run_on_s, 0.4);
+  EXPECT_DOUBLE_EQ(p.planner.speed.decel_max, 1.5);
+  EXPECT_DOUBLE_EQ(p.planner.speed.stop_approach_m, 0.3);
+  // Not a tuning parameter: the node takes it, the controller's copy stays.
+  const int n = p.replan_every_n_cycles;
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("FollowLane.replan_every_n_cycles", 3)).successful);
+  EXPECT_EQ(fpc->params().replan_every_n_cycles, n);
+  // A tuning parameter of the wrong type is refused.
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("FollowLane.latency_s", "x")).successful);
+  EXPECT_DOUBLE_EQ(fpc->params().pursuit.latency_s, 0.17);
+  // It still drives.
+  ctrl_->setPlan(straightPath(4.0));
+  const auto cmd = ctrl_->computeVelocityCommands(odomPose(0.2, 0.03, 0.0),
+      geometry_msgs::msg::Twist(), nullptr);
+  EXPECT_GE(cmd.twist.linear.x, 0.30 - 1e-9);
 }
 
 TEST_F(PluginTest, DrivesForwardAndSteersBackToThePath)

@@ -31,6 +31,15 @@ struct VehicleModelParams
   /// Largest steering angle rate (rad/s) on top of the lag, as a joint velocity limit would
   /// enforce it; 0 = none.
   double max_steer_rate_radps{0.0};
+  /// true: the drive closes the yaw rate at its own speed, as PX4's Rover Speed Rate does
+  /// (plan1, 2026-12-12): the yaw-rate command (after steer_delay_s) is turned into the steering
+  /// target atan(wheel_base * yaw_rate / v) with the vehicle's actual speed v at every step (held
+  /// below 0.05 m/s), then the steering lag. Not modelled: PX4's feed-forward with the throttle's
+  /// speed (it over-steers while braking), its PID, the yaw-rate limit.
+  bool yaw_rate_closed{false};
+  /// > 0: the speed lag after a zero speed command (PX4's speed loop is off at a zero setpoint and
+  /// the motor brakes with its own time constant); 0: speed_lag_s.
+  double speed_lag_at_zero_s{0.0};
 };
 
 class VehicleModel
@@ -68,6 +77,7 @@ private:
   double last_steer_cmd_{0.0};
   double v_target_{0.0};
   double steer_target_{0.0};
+  double yaw_rate_target_{0.0};
   std::deque<Cmd> speed_queue_;
   std::deque<Cmd> steer_queue_;
 };

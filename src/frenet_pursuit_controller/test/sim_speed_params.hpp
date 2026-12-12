@@ -77,18 +77,40 @@ inline const std::vector<std::string> kSimFiles = {
 inline const std::vector<std::string> kRoverFiles = {
   "nav2_params.yaml", "nav2_params_follow_lane.yaml"};
 
-// The simulator's drive as measured at 1.0 and 1.5 m/s.
+// The simulator's drive since 2026-12-12 (add-sim-speed-rate-drive D8 / D9 / D10): PX4's Rover
+// Speed Rate (the session's default drive mode) on the motor drive. It closes the yaw rate at its
+// own speed (yaw_rate_closed); the speed follows the command after 0.05 s with a lag of 0.16 s
+// (speed loop t90 0.37 s, ramps followed 0.15-0.18 s late, measured), after a zero command the
+// motor brakes alone (0.485 s); the steering follows after 0.05 s (smoother and monitor hop
+// 0.03-0.04 s, PX4 0.01-0.02 s, measured) with a lag of 0.03 s (yaw-rate steps t90 0.03-0.10 s).
+// Not modelled: PX4's feed-forward with the throttle's speed, which over-steers while braking
+// (the reason the simulator brakes for curves at 1.5 m/s^2, D10). The controller sends a yaw rate
+// (the launch file's angular_output for drive_mode speed_rate): use simController().
+// Before 2026-12-12 this was RoverManual on the velocity-mode drive: a fixed steering angle per
+// unit (0.38 left, 0.33 right), steering 0.08 + 0.14 s, speed 0.05 + 0.05 s.
 inline VehicleModelParams simPlant()
 {
   VehicleModelParams v;
   v.wheel_base_m = 0.174;
+  v.max_steer_rad = 0.5236;
+  v.yaw_rate_closed = true;
+  v.steer_delay_s = 0.05;
+  v.steer_lag_s = 0.03;
+  v.speed_delay_s = 0.05;
+  v.speed_lag_s = 0.16;
+  v.speed_lag_at_zero_s = 0.485;
+  return v;
+}
+
+// The drive the lane-borrow tests were made on (before 2026-12-12): RoverManual on the earlier
+// velocity-mode drive, measured at 1.0 and 1.5 m/s, real-time factor about 0.5: steering dead time
+// 0.07-0.09 s, lag 0.14 s, 0.35-0.40 rad per unit left, 0.27-0.39 right; speed dead time 0.03-0.09
+// s, lag 0.02-0.07 s. The lane controller sends a steering command (the files' angular_output).
+inline VehicleModelParams roverManualSimPlant()
+{
+  VehicleModelParams v;
+  v.wheel_base_m = 0.174;
   v.max_steer_rad = 0.40;
-  // Measured in the simulator at 1.0 and 1.5 m/s, real-time factor about 0.5 (laps of lane
-  // goals, fits of the true steering angle and speed against the controller's output
-  // /cmd_vel_nav): steering dead time 0.07-0.09 s, lag 0.14 s, 0.35-0.40 rad per unit left,
-  // 0.27-0.39 right (few right turns in a counter-clockwise lap); speed dead time 0.03-0.09 s,
-  // lag 0.02-0.07 s. Most of the steering's dead time is the hop through the velocity smoother
-  // and the collision monitor (0.07 s; the drive alone 0.00-0.02 s).
   v.steer_per_yaw_rate = 0.38;
   v.steer_per_yaw_rate_right = 0.33;
   v.steer_delay_s = 0.08;
@@ -96,6 +118,14 @@ inline VehicleModelParams simPlant()
   v.speed_delay_s = 0.05;
   v.speed_lag_s = 0.05;
   return v;
+}
+
+// The controller as a simulator session runs it: the files' values with the yaw-rate output that
+// nav2_bringup.launch.py sets for drive_mode speed_rate.
+inline FrenetPursuitParams simController(FrenetPursuitParams p)
+{
+  p.angular_output = AngularOutput::kYawRate;
+  return p;
 }
 
 }  // namespace closed_loop

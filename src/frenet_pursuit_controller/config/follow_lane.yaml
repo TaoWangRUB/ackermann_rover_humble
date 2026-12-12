@@ -21,7 +21,10 @@ controller_server:
       min_speed_mps: 0.30           # a commanded speed is 0 or at least this (the real ESC does
                                     # not move below about 0.27 m/s); the profile never crawls
       max_accel_mps2: 0.5           # speed profile acceleration limit
-      max_decel_mps2: 0.5           # speed profile deceleration limit (path end, obstacle)
+      max_decel_mps2: 0.5           # speed profile deceleration limit (path end, curves, obstacle)
+      max_obstacle_decel_mps2: 0.0  # the same for the profiles that stop before an obstacle (the
+                                    # obstacle stop, a borrow's approach, wait and commit points);
+                                    # 0: max_decel_mps2
       max_lateral_accel_mps2: 1.0   # speed limit in curves: v <= sqrt(a_lat / |curvature|)
       stop_approach_m: 0.0          # the last metres before a stop (path end, obstacle) at
                                     # min_speed_mps, so the stop is commanded from that speed;
@@ -73,6 +76,13 @@ controller_server:
                                     # many measured periods of travel after speed_latency_s (a
                                     # limit ahead holds until the next command; the stop keeps
                                     # its half-cycle rule); 0: the speed at the predicted station
+      stop_run_on_s: 0.0            # the drive's run-on after a zero speed command, as a time:
+                                    # the stop is commanded v x stop_run_on_s earlier (v the
+                                    # measured speed, at most min_speed_mps); 0: half a cycle's
+                                    # travel only
+      # The pure pursuit and speed profile values above (look-ahead, latencies, speed hold,
+      # stop_run_on_s, the accelerations and decelerations, stop_approach_m) can be changed at
+      # run time with ros2 param set (tuning); the files stay the record.
 
       # --- Angular command ---------------------------------------------------------------------
       angular_output: "yaw_rate"    # "yaw_rate": v * curvature (Nav2's convention);

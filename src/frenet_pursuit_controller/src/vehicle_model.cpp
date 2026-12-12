@@ -13,6 +13,7 @@ void VehicleModel::reset(const Pose2 & pose, double v, double steer)
   steer_ = steer;
   v_target_ = v;
   steer_target_ = steer;
+  yaw_rate_target_ = 0.0;
   last_steer_cmd_ = steer;
   t_ = 0.0;
   speed_queue_.clear();
@@ -22,6 +23,11 @@ void VehicleModel::reset(const Pose2 & pose, double v, double steer)
 void VehicleModel::command(double t, double v, double yaw_rate)
 {
   double steer = last_steer_cmd_;
+  if (params_.yaw_rate_closed) {
+    speed_queue_.push_back({t + params_.speed_delay_s, v, 0.0});
+    steer_queue_.push_back({t + params_.steer_delay_s, 0.0, yaw_rate});
+    return;
+  }
   if (params_.steer_per_yaw_rate > 0.0) {
     const double gain = (yaw_rate < 0.0 && params_.steer_per_yaw_rate_right > 0.0) ?
       params_.steer_per_yaw_rate_right : params_.steer_per_yaw_rate;
@@ -57,11 +63,21 @@ void VehicleModel::advanceTo(double t)
       speed_queue_.pop_front();
     }
     while (!steer_queue_.empty() && steer_queue_.front().t <= t_ + 1e-12) {
-      steer_target_ = steer_queue_.front().steer;
+      if (params_.yaw_rate_closed) {
+        yaw_rate_target_ = steer_queue_.front().steer;
+      } else {
+        steer_target_ = steer_queue_.front().steer;
+      }
       steer_queue_.pop_front();
     }
+    if (params_.yaw_rate_closed && v_ > 0.05) {
+      steer_target_ = std::clamp(std::atan(params_.wheel_base_m * yaw_rate_target_ / v_),
+          -params_.max_steer_rad, params_.max_steer_rad);
+    }
     // First-order lags (exact for a constant target over the step).
-    const double av = params_.speed_lag_s > 0.0 ? 1.0 - std::exp(-dt / params_.speed_lag_s) : 1.0;
+    const double speed_lag = (v_target_ <= 0.0 && params_.speed_lag_at_zero_s > 0.0) ?
+      params_.speed_lag_at_zero_s : params_.speed_lag_s;
+    const double av = speed_lag > 0.0 ? 1.0 - std::exp(-dt / speed_lag) : 1.0;
     const double as = params_.steer_lag_s > 0.0 ? 1.0 - std::exp(-dt / params_.steer_lag_s) : 1.0;
     const double v0 = v_;
     const double st0 = steer_;

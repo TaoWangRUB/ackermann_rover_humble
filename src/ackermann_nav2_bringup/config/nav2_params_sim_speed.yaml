@@ -24,7 +24,16 @@ controller_server:
       max_speed_mps: 2.0
       min_speed_mps: 0.30
       max_accel_mps2: 3.0
-      max_decel_mps2: 3.0
+      # Braking for curves, junctions and path ends at 1.5 m/s^2, for obstacles at 3.0 (plan1,
+      # 2026-12-12, add-sim-speed-rate-drive design D10): PX4's Rover Speed Rate computes its
+      # steering feed-forward with the throttle's speed, which while braking at 3.0 reads 0.3-1 m/s
+      # below the rover's (or negative), so the wheels turned 2-5 times the angle asked into the J1
+      # junction (true yaw rate up to 3.4 rad/s for 0.4-0.6 asked) and the wrong way on the
+      # straights. Two laps each at the 2 m/s profile: 3.0 lane deviation max 0.058-0.077 m (0.15-0.16
+      # m in earlier laps), 2.0 0.057-0.115 m, 1.5 0.038-0.040 m. Obstacles keep 3.0, so the
+      # check length below still holds.
+      max_decel_mps2: 1.5
+      max_obstacle_decel_mps2: 3.0
       max_lateral_accel_mps2: 1.0
       # Look-ahead L = clamp(v * 0.8 s, 0.25 m, 0.6 m): above 0.75 m/s the 0.6 m cap holds, so at
       # 2.0 m/s the pure pursuit looks 0.3 s ahead, little more than the steering's dead time plus
@@ -35,7 +44,11 @@ controller_server:
       # the curves.
       lookahead_time_s: 0.8
       lookahead_max_m: 0.6
-      latency_s: 0.10
+      # The text above is RoverManual's (before 2026-12-12). In PX4's speed and rate mode the
+      # steering path is shorter (smoother and monitor 0.03-0.04 s, PX4's yaw-rate steps 0.03-0.10 s
+      # to 90 %): four laps each (plan1, design D10) gave a junction maximum of 0.027-0.032 m with
+      # 0.05 s against 0.041-0.050 m with 0.10 s (0.058 m with 0.15 s; a 0.8 m cap 0.069-0.074 m).
+      latency_s: 0.05
       # The speed command leads by the drive's own speed response (dead time 0.05 + lag 0.05 s
       # measured in the simulator from the controller's output) and holds over the whole control
       # period that the plugin measures: it is the profile's lowest speed over the stretch the
@@ -58,6 +71,12 @@ controller_server:
       # measured). Costs about 1.7 s per stop.
       stop_approach_m: 0.5
       obstacle_stop_margin_m: 0.15
+      # After a zero speed command PX4's speed loop is off (setpoint 0) and the simulated motor
+      # brakes alone with its time constant of 0.485 s: from the approach's 0.30 m/s the rover runs
+      # on about 0.15 m, and the lane goal checker ends a goal 0.10 m before the place. The zero is
+      # sent 0.30 x 0.45 = 0.135 m early (plan1, design D10): lap stops 0.06-0.12 m long before,
+      # -0.005..+0.028 m with it (0.25: 0.047-0.064 m).
+      stop_run_on_s: 0.45
       # The trajectory is checked against the local costmap far enough to stop from the top
       # speed before an obstacle that has just appeared, and for a lane change (brake to the
       # pass speed borrow_max_speed_mps 0.50 m/s, confirm, move out over about 1.05 m; the closed

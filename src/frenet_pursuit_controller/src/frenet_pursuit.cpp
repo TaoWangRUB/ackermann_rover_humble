@@ -390,9 +390,9 @@ StepResult FrenetPursuit::step(
         }
         planned.view_stop = false;
         planned.profile.build(ref_, proj.s, start.v, targetSpeed(), s_stop,
-            params_.planner.speed);
+            params_.planner.speed.forObstacle());
         planned.profile.capFromStart(std::min(targetSpeed(), params_.borrow.max_speed_mps),
-            params_.planner.speed.decel_max);
+            params_.planner.speed.forObstacle().decel_max);
         planned.obstacle_stop = true;
         planned.s_collision = sb;
         planned.road_stop = on_road;
@@ -456,7 +456,7 @@ StepResult FrenetPursuit::step(
           if (!pass_possible || cap) {
             const double s_contact = refinedContact(start.s, held_.s_collision, collides);
             const double s_wait = s_contact - params_.borrow.wait_gap_m;
-            const auto & sp = params_.planner.speed;
+            const auto sp = params_.planner.speed.forObstacle();
             // The nearest station the profile can stop at from the start speed within decel_max
             // (down to v_min, then the stop approach at v_min; at v_min or slower: here).
             const double s_earliest = start.s + (start.v <= sp.v_min + 1e-6 ? 0.0 :
@@ -566,9 +566,9 @@ StepResult FrenetPursuit::step(
           const double s_commit = std::max(start.s,
               std::min(ref_.length(), s_edge - params_.borrow.view_stop_margin_m));
           held_.profile.build(ref_, start.s, start.v, targetSpeed(), s_commit,
-            params_.planner.speed);
+            params_.planner.speed.forObstacle());
           held_.profile.capFromStart(std::min(targetSpeed(), params_.borrow.max_speed_mps),
-            params_.planner.speed.decel_max);
+            params_.planner.speed.forObstacle().decel_max);
           held_.view_stop = true;
         }
       }
@@ -624,8 +624,12 @@ StepResult FrenetPursuit::step(
   r.remaining = s_stop - s_speed;
   double v_cmd = 0.0;
   // The predicted pose already includes the travel during the latency; stop
-  // when it is within half a cycle's travel of the stop.
-  const double half_cycle = 0.5 * std::max(std::max(0.0, v), v_min) * dt;
+  // when it is within half a cycle's travel of the stop, plus the drive's run-on after a zero
+  // command (stop_run_on_s; 0 by default) at the speed it stops from, at most v_min: the profile
+  // approaches every stop at v_min, and a rover still faster than that near the stop is braking
+  // toward it (a run-on from there would stop it short, far from where it should stand).
+  const double half_cycle = 0.5 * std::max(std::max(0.0, v), v_min) * dt +
+    std::min(std::max(0.0, v), v_min) * std::max(0.0, params_.pursuit.stop_run_on_s);
   // Stopped for an obstacle (see the top of frenet_pursuit.hpp), or at the commit point for the
   // view (D17, held the same way): the hold ends when the way is free (a plan without such a
   // stop) or the stop point has moved on.

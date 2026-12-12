@@ -68,6 +68,7 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
   sp.v_min = declareAndGet(node, p + "min_speed_mps", 0.30);
   sp.accel_max = declareAndGet(node, p + "max_accel_mps2", 0.5);
   sp.decel_max = declareAndGet(node, p + "max_decel_mps2", 0.5);
+  sp.obstacle_decel_max = declareAndGet(node, p + "max_obstacle_decel_mps2", 0.0);
   sp.lateral_accel_max = declareAndGet(node, p + "max_lateral_accel_mps2", 1.0);
   sp.stop_approach_m = declareAndGet(node, p + "stop_approach_m", sp.stop_approach_m);
   const double r_min = declareAndGet(node, p + "min_turning_radius_m", 0.45);
@@ -124,6 +125,7 @@ void FrenetPursuitController::loadParameters(const rclcpp_lifecycle::LifecycleNo
   fp.pursuit.speed_latency_s = declareAndGet(node, p + "speed_latency_s", fp.pursuit.speed_latency_s);
   fp.pursuit.speed_hold_periods =
     declareAndGet(node, p + "speed_hold_periods", fp.pursuit.speed_hold_periods);
+  fp.pursuit.stop_run_on_s = declareAndGet(node, p + "stop_run_on_s", fp.pursuit.stop_run_on_s);
 
   // Angular command: yaw rate, or a steering command for a drive that maps the angular
   // command to a fixed steering angle per unit whatever the speed.
@@ -290,6 +292,8 @@ void FrenetPursuitController::configure(
   core_.setParams(params_);
   core_.reset();
   collision_checker_.setCostmap(costmap_ros_->getCostmap());
+  param_cb_ = node->add_on_set_parameters_callback(
+    [this](const std::vector<rclcpp::Parameter> & ps) {return onParameters(ps);});
 
   const std::string trajectory_topic =
     declareAndGet(node, plugin_name_ + ".trajectory_topic", std::string("optimal_trajectory"));
@@ -499,8 +503,68 @@ void FrenetPursuitController::placeFootprint(double x, double y, double yaw)
   }
 }
 
+const std::vector<std::string> & FrenetPursuitController::runtimeParameters()
+{
+  static const std::vector<std::string> names = {
+    "lookahead_time_s", "lookahead_min_m", "lookahead_max_m", "latency_s", "speed_latency_s",
+    "speed_hold_periods", "stop_run_on_s", "max_accel_mps2",
+    "max_decel_mps2", "max_obstacle_decel_mps2", "max_lateral_accel_mps2", "stop_approach_m"};
+  return names;
+}
+
+rcl_interfaces::msg::SetParametersResult FrenetPursuitController::onParameters(
+  const std::vector<rclcpp::Parameter> & parameters)
+{
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = true;
+  const std::string prefix = plugin_name_ + ".";
+  std::lock_guard<std::mutex> lock(mutex_);
+  FrenetPursuitParams p = params_;
+  PurePursuitParams & pp = p.pursuit;
+  SpeedProfileParams & sp = p.planner.speed;
+  bool changed = false;
+  for (const auto & param : parameters) {
+    const std::string & full = param.get_name();
+    if (full.rfind(prefix, 0) != 0) {
+      continue;
+    }
+    const std::string name = full.substr(prefix.size());
+    const auto & names = runtimeParameters();
+    if (std::find(names.begin(), names.end(), name) == names.end()) {
+      continue;
+    }
+    if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) {
+      result.successful = false;
+      result.reason = full + " must be a double";
+      return result;
+    }
+    const double v = param.as_double();
+    double * target =
+      name == "lookahead_time_s" ? &pp.lookahead_time_s :
+      name == "lookahead_min_m" ? &pp.lookahead_min_m :
+      name == "lookahead_max_m" ? &pp.lookahead_max_m :
+      name == "latency_s" ? &pp.latency_s :
+      name == "speed_latency_s" ? &pp.speed_latency_s :
+      name == "speed_hold_periods" ? &pp.speed_hold_periods :
+      name == "stop_run_on_s" ? &pp.stop_run_on_s :
+      name == "max_accel_mps2" ? &sp.accel_max :
+      name == "max_decel_mps2" ? &sp.decel_max :
+      name == "max_obstacle_decel_mps2" ? &sp.obstacle_decel_max :
+      name == "max_lateral_accel_mps2" ? &sp.lateral_accel_max : &sp.stop_approach_m;
+    *target = v;
+    changed = true;
+    RCLCPP_INFO(logger_, "%s: %s set to %.4f at run time", plugin_name_.c_str(), name.c_str(), v);
+  }
+  if (changed) {
+    params_ = p;
+    core_.setParams(params_);
+  }
+  return result;
+}
+
 void FrenetPursuitController::cleanup()
 {
+  param_cb_.reset();
   clearLaneWaitReport(board_key_);
   trajectory_pub_.reset();
   lookahead_pub_.reset();

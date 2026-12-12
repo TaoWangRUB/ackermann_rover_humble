@@ -344,7 +344,7 @@ bool FrenetPlanner::planInCorridor(
   // start speed at decel_max.
   const double v_borrow = std::min(v_target, corridor.params().max_speed_mps);
   SpeedProfile capped = profile;
-  capped.capFromStart(v_borrow, params_.speed.decel_max);
+  capped.capFromStart(v_borrow, params_.speed.forObstacle().decel_max);
   const bool start_in_own_lane = corridor.contains(ref, start.s, start.d, start.dd, false);
 
   const double step = std::max(0.01, params_.check_step_m);
@@ -556,7 +556,7 @@ Trajectory FrenetPlanner::plan(
       // The own lane is blocked: down to the borrow speed at decel_max for as long as it stays
       // blocked, so a pass can start at that speed once the block is confirmed.
       t.profile.capFromStart(std::min(v_target, corridor->params().max_speed_mps),
-        params_.speed.decel_max);
+        params_.speed.forObstacle().decel_max);
     }
     if (stats) {
       *stats = in_corridor;
@@ -661,7 +661,7 @@ Trajectory FrenetPlanner::planOwnOffsets(
   t.s_collision = best_s;
   t.road_stop = best_on_road;
   const double s_stop = std::max(start.s, std::min(s_path_end, best_s - params_.obstacle_stop_margin_m));
-  t.profile.build(ref, start.s, start.v, v_target, s_stop, params_.speed);
+  t.profile.build(ref, start.s, start.v, v_target, s_stop, params_.speed.forObstacle());
   return t;
 }
 

@@ -353,3 +353,107 @@ TEST(ClosedLoop, StopsWhereAPathCutInsideACurveEnds)
     EXPECT_EQ(r.cmd_negative, 0);
   }
 }
+
+namespace
+{
+
+// plan1 (2026-12-12): a drive like PX4's Rover Speed Rate on the simulator's motor drive: it closes
+// the yaw rate at its own speed (VehicleModelParams::yaw_rate_closed), the speed follows after
+// 0.05 s with a lag of 0.16 s (speed loop t90 0.37 s measured), the steering 0.05 s + 0.03 s, and
+// after a zero speed command the motor brakes alone (0.485 s). The 2 m/s profile of the simulator.
+// Not modelled: PX4's feed-forward with the throttle's speed (over-steer while braking).
+SimConfig speedRateDrive()
+{
+  SimConfig c = defaults();
+  c.vehicle.yaw_rate_closed = true;
+  c.vehicle.max_steer_rad = 0.5236;
+  c.vehicle.speed_delay_s = 0.05;
+  c.vehicle.speed_lag_s = 0.16;
+  c.vehicle.speed_lag_at_zero_s = 0.485;
+  c.vehicle.steer_delay_s = 0.05;
+  c.vehicle.steer_lag_s = 0.03;
+  auto & sp = c.controller.planner.speed;
+  sp.v_max = 2.0;
+  sp.v_min = 0.30;
+  sp.accel_max = 3.0;
+  sp.decel_max = 3.0;
+  sp.lateral_accel_max = 1.0;
+  sp.stop_approach_m = 0.5;
+  c.controller.planner.lateral_length_speed_mps = 0.30;
+  c.controller.pursuit.lookahead_time_s = 0.8;
+  c.controller.pursuit.lookahead_max_m = 0.6;
+  c.controller.pursuit.latency_s = 0.10;
+  c.controller.pursuit.speed_latency_s = 0.10;
+  c.controller.pursuit.speed_hold_periods = 1.0;
+  return c;
+}
+
+}  // namespace
+
+TEST(ClosedLoop, SpeedRateDriveStopRunOn)
+{
+  // H4: after the zero command the motor brakes alone (0.485 s): from the approach speed 0.30 m/s
+  // the drive runs on about 0.15 m; stop_run_on_s commands the zero that much earlier.
+  Scenario sc;
+  sc.name = "stop on a straight";
+  sc.route = {hall::straight(0.0, 0.0, 0.0, 6.0)};
+  sc.t_max = 40.0;
+  SimConfig c0 = speedRateDrive();
+  SimConfig c1 = speedRateDrive();
+  c1.controller.pursuit.stop_run_on_s = 0.45;
+  sc.on_result = [](double t, const StepResult & r) {
+      static double last_v = 1.0;
+      if (r.v <= 0.0 && last_v > 0.0) {
+        std::printf("[speed rate drive stop] zero at t %.2f s %.3f s_speed %.3f remaining %.3f\n",
+          t, r.s, r.s_speed, r.remaining);
+      }
+      last_v = r.v;
+    };
+  const Result r0 = run(sc, c0);
+  const Result r1 = run(sc, c1);
+  std::printf("[speed rate drive stop] along: run-on 0 %+.3f m, run-on 0.45 s %+.3f m\n",
+    r0.stop_along, r1.stop_along);
+  EXPECT_GT(r0.stop_along, 0.08);
+  EXPECT_LE(std::fabs(r1.stop_along), 0.04);
+}
+
+TEST(ClosedLoop, SpeedRateDriveBrakesGentlyForCurvesAndHardForObstacles)
+{
+  // plan1: the simulator brakes for curves and path ends at 1.5 m/s^2 (PX4's Rover Speed Rate
+  // steers badly while braking) and for obstacles at 3.0 (max_obstacle_decel_mps2): a box that the
+  // controller sees only within collision_check_length_m (2.2 m) ahead is stopped for from 2 m/s.
+  SpeedProfileParams sp;
+  sp.decel_max = 1.5;
+  EXPECT_DOUBLE_EQ(sp.forObstacle().decel_max, 1.5);
+  sp.obstacle_decel_max = 3.0;
+  EXPECT_DOUBLE_EQ(sp.forObstacle().decel_max, 3.0);
+  EXPECT_DOUBLE_EQ(sp.forObstacle().accel_max, sp.accel_max);
+
+  Scenario sc;
+  sc.name = "box ahead at 2 m/s";
+  sc.route = {hall::straight(0.0, 0.0, 0.0, 14.0)};
+  sc.t_max = 40.0;
+  const auto box = [](double x, double y, double) {
+      const double cx = std::clamp(x, 9.0, 9.3);
+      const double cy = std::clamp(y, -0.3, 0.3);
+      return std::hypot(x - cx, y - cy) < 0.22;
+    };
+  sc.collides = box;
+  for (const double obstacle_decel : {0.0, 3.0}) {
+    SimConfig c = speedRateDrive();
+    c.controller.planner.speed.decel_max = 1.5;
+    c.controller.planner.speed.obstacle_decel_max = obstacle_decel;
+    c.controller.planner.collision_check_length_m = 2.2;
+    c.controller.planner.obstacle_stop_margin_m = 0.15;
+    Pose2 final_pose;
+    const Result r = run(sc, c, &final_pose);
+    std::printf("[speed rate drive box] decel 1.5, obstacle decel %.1f: top speed %.2f m/s, stopped "
+      "at x %.3f (contact at %.3f), %s\n", obstacle_decel, r.top_speed_straight, final_pose.x,
+      9.0 - 0.22, r.min_obstacle_clearance > 0.0 ? "never touched" : "TOUCHED");
+    if (obstacle_decel > 0.0) {
+      EXPECT_GT(r.top_speed_straight, 1.9);
+      EXPECT_GT(r.min_obstacle_clearance, 0.0);
+      EXPECT_LT(final_pose.x, 9.0 - 0.22);
+    }
+  }
+}

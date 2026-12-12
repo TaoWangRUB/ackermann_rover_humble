@@ -4,11 +4,10 @@
 // (ackermann_nav2_bringup/config: nav2_params.yaml, nav2_params_follow_lane.yaml,
 // nav2_params_sim_speed.yaml, in that order), through the plugin's own parameter code.
 //
-// Plant: the simulator's drive as measured at 1.0 and 1.5 m/s (simPlant below): steering a
-// fixed angle per unit of command, 0.38 rad to the left and 0.33 to the right, dead time 0.08 s
-// and lag 0.14 s from the controller's output; speed dead time 0.05 s and lag 0.05 s; the
-// calibrated drive makes the commanded speed (throttle steps: true over commanded speed 1.00). The control period is the sim-time
-// one of a 10 Hz wall-time loop at real-time factors 0.25 to 1 (0.025 to 0.1 s).
+// Plant: the simulator's drive, PX4's Rover Speed Rate on the motor drive (simPlant in
+// sim_speed_params.hpp; RoverManual on the earlier velocity-mode drive before 2026-12-12). The
+// control period is the sim-time one of a 10 Hz wall-time loop at real-time factors 0.25 to 1
+// (0.025 to 0.1 s).
 //
 // Targets (the step's goal): base_link within the lane, deviation max <= 0.089 m and 95 % <=
 // 0.05 m; a stop at the path end inside the lane goal checker (0.10 m along); before an obstacle
@@ -40,7 +39,7 @@ SimConfig simConfig(const FrenetPursuitParams & params, double period_s, unsigne
   c.seed = seed;
   c.control_rate_hz = 1.0 / period_s;
   c.vehicle = simPlant();
-  c.controller = params;
+  c.controller = simController(params);
   return c;
 }
 
@@ -224,7 +223,11 @@ TEST_F(SimSpeed, FilesGiveTheAskedLimits)
   EXPECT_DOUBLE_EQ(sim.planner.speed.v_max, 2.0);
   EXPECT_DOUBLE_EQ(sim.planner.speed.v_min, 0.30);
   EXPECT_DOUBLE_EQ(sim.planner.speed.accel_max, 3.0);
-  EXPECT_DOUBLE_EQ(sim.planner.speed.decel_max, 3.0);
+  // Curves and path ends at 1.5, obstacles at 3.0 (add-sim-speed-rate-drive design D10).
+  EXPECT_DOUBLE_EQ(sim.planner.speed.decel_max, 1.5);
+  EXPECT_DOUBLE_EQ(sim.planner.speed.obstacle_decel_max, 3.0);
+  EXPECT_DOUBLE_EQ(sim.pursuit.stop_run_on_s, 0.45);
+  EXPECT_DOUBLE_EQ(sim.pursuit.latency_s, 0.05);
   EXPECT_DOUBLE_EQ(sim.planner.speed.lateral_accel_max, 1.0);
   EXPECT_EQ(sim.angular_output, AngularOutput::kSteering);
   // The stop distance from 2.0 m/s fits into the collision check (formula in the file):
@@ -232,7 +235,7 @@ TEST_F(SimSpeed, FilesGiveTheAskedLimits)
   // 0.2) + margin.
   const double v = sim.planner.speed.v_max;
   const double v_min = sim.planner.speed.v_min;
-  const double need = (v * v - v_min * v_min) / (2.0 * sim.planner.speed.decel_max) +
+  const double need = (v * v - v_min * v_min) / (2.0 * sim.planner.speed.forObstacle().decel_max) +
     sim.planner.speed.stop_approach_m + v * (sim.pursuit.speed_latency_s + 0.1 + 0.2) +
     sim.planner.obstacle_stop_margin_m;
   EXPECT_GE(sim.planner.collision_check_length_m, need - 1e-9);
@@ -247,6 +250,8 @@ TEST_F(SimSpeed, FilesGiveTheAskedLimits)
   EXPECT_DOUBLE_EQ(rover.planner.speed.v_min, 0.30);
   EXPECT_DOUBLE_EQ(rover.planner.speed.accel_max, 0.5);
   EXPECT_DOUBLE_EQ(rover.planner.speed.decel_max, 0.5);
+  EXPECT_DOUBLE_EQ(rover.planner.speed.obstacle_decel_max, 0.0);
+  EXPECT_DOUBLE_EQ(rover.pursuit.stop_run_on_s, 0.0);
   EXPECT_DOUBLE_EQ(rover.pursuit.lookahead_max_m, 0.6);
   EXPECT_DOUBLE_EQ(rover.planner.collision_check_length_m, 2.0);
 }
@@ -283,7 +288,9 @@ TEST_F(SimSpeed, StopsBeforeAnObstacleFrom2)
       EXPECT_GE(o.v_when_seen, 1.9);
       EXPECT_FALSE(o.touched);
       EXPECT_GE(o.clearance, 0.05);
-      EXPECT_LE(o.clearance, 0.15);
+      // 0.15 m before the run-on (stop_run_on_s, D10): with it the stop ends up to 1.7 cm farther
+      // from the box at a 0.1 s period (real-time factor 1), 10-13 cm at the shorter ones.
+      EXPECT_LE(o.clearance, 0.17);
     }
   }
 }
@@ -324,7 +331,9 @@ TEST_F(SimSpeed, DrivesOnWhenTheObstacleIsRemoved)
     Pose2 final_pose;
     const Result r = run(sc, simConfig(sim, period), &final_pose);
     SCOPED_TRACE(period);
-    EXPECT_NEAR(*v_at_7, 0.0, 1e-3);           // standing before the obstacle at t 7 s
+    // Standing before the obstacle at t 7 s: the motor brakes with its time constant and has no
+    // static brake (D8), so a few mm/s are left in the model (1.1-1.4 mm/s).
+    EXPECT_NEAR(*v_at_7, 0.0, 5e-3);
     EXPECT_GT(r.min_obstacle_clearance, 0.0);  // never touched it
     EXPECT_TRUE(r.finished);                   // and drove on to the end once it was gone
     EXPECT_NEAR(final_pose.x, 10.0, 0.10);

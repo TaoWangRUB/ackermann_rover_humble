@@ -2612,7 +2612,19 @@ namespace
 /// argument and the lane map do. On the simulator's drive as measured at 0.30 m/s.
 const FrenetPursuitParams & simFileParams()
 {
-  static const FrenetPursuitParams p = pluginParams(kSimFiles, "lane_borrow");
+  // plan1 (2026-12-12): these tests keep the drive they were made on (roverManualSimPlant), so
+  // they keep the braking, stop and latency they were made with too: 3.0 m/s^2 for every stop
+  // (the files' obstacle value), no run-on, latency 0.10 s. The simulator's drive now is PX4's
+  // Rover Speed Rate (add-sim-speed-rate-drive D10: curves and path ends at 1.5 m/s^2, run-on
+  // 0.45 s, latency 0.05 s); the lane-borrow scenarios on it are left for the lane-borrow work.
+  static const FrenetPursuitParams p = [] {
+      FrenetPursuitParams q = pluginParams(kSimFiles, "lane_borrow");
+      q.planner.speed.decel_max = q.planner.speed.forObstacle().decel_max;
+      q.planner.speed.obstacle_decel_max = 0.0;
+      q.pursuit.stop_run_on_s = 0.0;
+      q.pursuit.latency_s = 0.10;
+      return q;
+    }();
   return p;
 }
 
@@ -2622,7 +2634,7 @@ SimConfig simSpeed(unsigned seed, double period_s)
   c.seed = seed;
   c.control_rate_hz = 1.0 / period_s;
   c.sample_at_cycle = true;
-  c.vehicle = simPlant();
+  c.vehicle = roverManualSimPlant();
   c.controller = simFileParams();
   return c;
 }

@@ -21,12 +21,27 @@ struct SpeedProfileParams
   double v_min{0.30};           ///< lowest speed that is commanded other than 0
   double accel_max{0.5};        ///< m/s^2
   double decel_max{0.5};        ///< m/s^2 (positive)
+  /// m/s^2 (positive) for the profiles that stop before an obstacle (the obstacle stop, a borrow's
+  /// approach, wait and commit points): an obstacle seen late needs the full braking, while curves
+  /// and path ends can be braked for gently (a drive that steers badly while braking: PX4's Rover
+  /// Speed Rate). 0: decel_max.
+  double obstacle_decel_max{0.0};
   double lateral_accel_max{1.0};  ///< m/s^2, speed limit v <= sqrt(a / |kappa|)
   /// The last metres before a stop are driven at v_min, so the stop is commanded from v_min
   /// whatever the speed before (0: the profile reaches v_min at the stop point itself).
   double stop_approach_m{0.0};
   double step_m{0.05};          ///< grid step
   double max_length_m{8.0};     ///< grid length when no stop lies closer
+
+  /// These parameters with decel_max = obstacle_decel_max (when that is above 0).
+  SpeedProfileParams forObstacle() const
+  {
+    SpeedProfileParams p = *this;
+    if (obstacle_decel_max > 0.0) {
+      p.decel_max = obstacle_decel_max;
+    }
+    return p;
+  }
 };
 
 class SpeedProfile

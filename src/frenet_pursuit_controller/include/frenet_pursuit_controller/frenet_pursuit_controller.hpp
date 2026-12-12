@@ -88,11 +88,21 @@ public:
   /// Iron and later; on Humble, which has no reset(), it is a plain method.
   void reset();
 
-  /// The parameters as read in configure (for tests).
+  /// The parameters as read in configure, with the run-time changes (for tests).
   const FrenetPursuitParams & params() const {return params_;}
+
+  /// The tracking and speed-profile parameters that can be changed at run time (ros2 param set,
+  /// for tuning): pure pursuit (look-ahead, latencies, speed hold, stop_run_on_s) and the speed
+  /// profile's limits (accelerations and decelerations, stop approach). A change takes
+  /// effect at the next cycle (the speed profile at the next re-plan). Names without the plugin
+  /// prefix.
+  static const std::vector<std::string> & runtimeParameters();
 
 private:
   void loadParameters(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node);
+  /// The node's parameter callback: runtimeParameters() of this plugin (doubles) are applied.
+  rcl_interfaces::msg::SetParametersResult onParameters(
+    const std::vector<rclcpp::Parameter> & parameters);
   void publishTrajectory(const StepResult & result, const rclcpp::Time & stamp);
   /// The footprint at (x, y, yaw) in the path frame touches a lethal cell of the costmap.
   bool touches(double x, double y, double yaw, const std::vector<geometry_msgs::msg::Point> & fp);
@@ -166,6 +176,7 @@ private:
   double mark_us_last_{0.0};
   double mark_us_max_{0.0};
 
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>> trajectory_pub_;
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::Marker>>
   lookahead_pub_;

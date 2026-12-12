@@ -140,7 +140,8 @@ def test_without_speed_params_the_rover_keeps_its_values(arguments):
         assert controller['FollowLane.min_speed_mps'] == 0.30
         # Not set by the files: the plugin's defaults (0.5 m/s^2, 2.0 m) apply; the plugin's
         # values from these files are checked in frenet_pursuit_controller test_sim_speed.
-        for key in ('max_accel_mps2', 'max_decel_mps2', 'collision_check_length_m'):
+        for key in ('max_accel_mps2', 'max_decel_mps2', 'max_obstacle_decel_mps2',
+                    'stop_run_on_s', 'collision_check_length_m'):
             assert 'FollowLane.' + key not in controller
 
 
@@ -155,7 +156,11 @@ def test_sim_speed_params_come_last(arguments):
     assert controller['FollowLane.max_speed_mps'] == 2.0
     assert controller['FollowLane.min_speed_mps'] == 0.30
     assert controller['FollowLane.max_accel_mps2'] == 3.0
-    assert controller['FollowLane.max_decel_mps2'] == 3.0
+    # Curves and path ends braked at 1.5, obstacles at 3.0, the stop's run-on (plan1, 2026-12-12;
+    # add-sim-speed-rate-drive design D10).
+    assert controller['FollowLane.max_decel_mps2'] == 1.5
+    assert controller['FollowLane.max_obstacle_decel_mps2'] == 3.0
+    assert controller['FollowLane.stop_run_on_s'] == 0.45
     assert controller['FollowLane.max_lateral_accel_mps2'] == 1.0
     # The launch file's drive limit for reversible_drive comes before the file, so the file wins
     # forward and the reverse limit stays.
