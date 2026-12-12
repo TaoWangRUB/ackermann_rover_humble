@@ -115,6 +115,9 @@
 # ${XDG_RUNTIME_DIR:-/tmp}/sim_session_<domain>/session.env on the host and
 # /tmp/sim_session_<domain>/session.env in the container (run_scenario.sh and
 # the scenario runner read it; stop_sim_session.sh removes the host's).
+# Who started the session (claude:$CLAUDE_CODE_SESSION_ID or user) is written
+# to the state directory's file owner before stage 1, and to session.env as
+# STARTED_BY (scripts/sim_doctor.sh reports it).
 #
 # Drive mode (--drive-mode; user's rule of 2026-12-11: tuning and scenario
 # validation run in PX4's speed and rate mode):
@@ -550,6 +553,10 @@ if [[ -d "${STATE_DIR}" ]]; then
     find "${STATE_DIR}" -mindepth 1 -maxdepth 1 ! -name scenarios -exec rm -rf {} +
 fi
 mkdir -p "${STATE_DIR}"
+# Who started the session: a Claude session (its id) or a person.
+STARTED_BY="user"
+[[ -z "${CLAUDE_CODE_SESSION_ID:-}" ]] || STARTED_BY="claude:${CLAUDE_CODE_SESSION_ID}"
+echo "${STARTED_BY}" > "${STATE_DIR}/owner"
 
 # A wrong course or place would only show as a launch error in the sim pane
 # and a stage timeout: check both first (same lookup as robot_bringup). The
@@ -877,6 +884,7 @@ SESSION_ENV_TEXT="$(
         "SESSION_STARTED=$(date -d "@${T0}" -Iseconds)" \
         "SESSION_READY=$(date -Iseconds)" \
         "LAUNCH_PID=${LAUNCH_PID}" \
+        "STARTED_BY=${STARTED_BY}" \
         "DOMAIN=${DOMAIN}" \
         "GZ_PARTITION=${NAME}" \
         "GZ_IP=127.0.0.1" \

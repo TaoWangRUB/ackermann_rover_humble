@@ -13,6 +13,15 @@
 # Why: docker-compose v1.25 does NOT support --env-file (added in v1.28).
 #      v2 loads .env from the compose-file directory, not CWD.
 #      Exporting the vars into the shell works for every version.
+#
+# Worktree guard: from a linked git worktree (PROJECT_DIR inside
+# .worktrees/<name>), dcomp and xdcomp refuse `up`, `create` and `run` (also
+# after compose's global options, e.g. `--profile p up`) and return 1: the
+# compose project ("docker") and container_name are the same as the main
+# checkout's, so compose would recreate the shared container with the
+# worktree at /workspace. Run those from the main checkout. Every other command
+# (ps, exec, logs, stop, build, ...) is unchanged; without git, or outside a
+# repository, there is no guard. DC_ALLOW_WORKTREE=1 skips it.
 
 # Guard against double-sourcing
 [[ -n "${_DC_LOADED:-}" ]] && return 0
@@ -156,16 +165,53 @@ if [[ "$(uname -s)" == "Darwin" && -f "${COMPOSE_MAC_FILE}" ]]; then
     DC_FILES+=(-f "${COMPOSE_MAC_FILE}")
 fi
 
+# The main checkout when PROJECT_DIR is a linked git worktree; nothing (and 0)
+# otherwise, also without git or outside a repository.
+dc_worktree_main() {
+    command -v git >/dev/null 2>&1 || return 0
+    local git_dir common
+    # --git-common-dir may be relative and older git has no --path-format: resolve with cd.
+    git_dir="$(cd "${PROJECT_DIR}" && d="$(git rev-parse --git-dir 2>/dev/null)" && cd "${d}" && pwd -P)" || return 0
+    common="$(cd "${PROJECT_DIR}" && d="$(git rev-parse --git-common-dir 2>/dev/null)" && cd "${d}" && pwd -P)" || return 0
+    [[ "${git_dir}" == "${common}" ]] || dirname "${common}"
+}
+# The compose subcommand in a dcomp argument list: the first word after
+# docker compose's global options. Those that take a value skip it;
+# --opt=value is one word; any other word starting with - is a flag.
+dc_compose_subcommand() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --ansi|--env-file|-f|--file|--parallel|--profile|--progress|--project-directory|-p|--project-name)
+                [[ $# -ge 2 ]] || return 0
+                shift 2 ;;
+            -*) shift ;;
+            *)  printf '%s' "$1"; return 0 ;;
+        esac
+    done
+}
+# Worktree guard (see the header): returns 1 for up/create/run from a worktree.
+dc_worktree_guard() {
+    [[ "${DC_ALLOW_WORKTREE:-}" != 1 ]] || return 0
+    local sub main
+    sub="$(dc_compose_subcommand "$@")"
+    case "${sub}" in up|create|run) ;; *) return 0 ;; esac
+    main="$(dc_worktree_main)"
+    [[ -n "${main}" ]] || return 0
+    echo "dc.sh: refusing 'compose ${sub}' from the git worktree ${PROJECT_DIR}: it would recreate the shared container with the worktree at /workspace. Run it from the main checkout ${main} (DC_ALLOW_WORKTREE=1 overrides)." >&2
+    return 1
+}
 # ── wrappers ───────────────────────────────────────────────────────────
 # dcomp  — run docker compose (returns to caller; safe for multi-call scripts)
 # xdcomp — exec docker compose (replaces current process; use as last command)
 #           Needed because `exec` only works with external commands, not functions.
 dcomp() {
+    dc_worktree_guard "$@" || return 1
     dc_resolve_dds_mode || return 1
     dc_exec_args "$@"
     "${DC_CMD[@]}" "${DC_FILES[@]}" "${_dc_args[@]}"
 }
 xdcomp() {
+    dc_worktree_guard "$@" || return 1
     dc_resolve_dds_mode || return 1
     dc_exec_args "$@"
     exec "${DC_CMD[@]}" "${DC_FILES[@]}" "${_dc_args[@]}"
