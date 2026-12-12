@@ -528,9 +528,9 @@ Taking the rate controller's speed from `vehicle_local_position` and keeping the
 
 ### D11. PX4 patch: the yaw-rate controller steers with the measured speed (simulator only)
 
-The user's decision of 2026-12-12 on task 5.1a. PX4 tree, branch `fix/rover-rate-measured-speed`
-(commit d36afee52e, on the user's local `main`; not upstream: official main of 2026-12-11 still
-has the throttle figure and no open change for it). Evidence `log/scenario_checks/px4patch/`
+The user's decision of 2026-12-12 on task 5.1a. PX4 tree, the user's local `main` (commits
+d36afee52e and 469563b48b, the latter D12's follow-up; not upstream: official main of 2026-12-11
+still has the throttle figure and no open change for it). Evidence `log/scenario_checks/px4patch/`
 (`NOTES.md`, `table_phases.md`, `table_safety.md`, `table_laps.md`). Every run in PX4's speed and
 rate mode.
 
@@ -597,6 +597,72 @@ The rate status message does not log the speed the controller steered with (the 
 rebuild it from the speed status). `AckermannAttControl` keeps its own throttle figure for a
 yaw-rate limit. The rover's firmware is not touched: whether the rover gets the patch needs a
 measurement of its speed estimate (T265) first and is the user's decision.
+
+### D12. Braking at 3.0 m/s^2 again, and pure pursuit stays the simulator's steering law
+
+Measured 2026-12-12, evidence `log/scenario_checks/fffb_sim/` (`summary.md`, the per-run tables,
+`NOTES.md`). Every run in PX4's speed and rate mode, PX4 with D11's patch and the follow-up below.
+
+**PX4 follow-up (469563b48b).** D11's measured speed is the local velocity rotated into the body
+frame; before the first attitude sample the quaternion was the identity. The measured speed is
+now valid only once an attitude sample has arrived. Standing armed with 0.3 rad/s commanded for
+3 s, repeated on this build: steering setpoint 0 in all 30 samples, no motion.
+
+**Braking.** `max_decel_mps2` of the simulator's 2 m/s profile is 3.0 again (D10 had 1.5 because
+of the throttle figure; a PX4 without the patch still needs 1.5). Five laps of `lane_keep_lap`
+at 2 m/s with pure pursuit: all PASS, lane deviation max 0.022-0.026 m, p95 0.019-0.020 m, stops
+within 0.015 m, 2.0-3.2 servo reversals a second in the junction, lap 20.0-20.2 s.
+
+**The steering law at run time.** `steering_law` is accepted by the plugin's parameter callback
+(another value is refused with the reason), so one session alternates the two laws. Found with
+it and fixed: a run-time set copied the nominal control period (1 / `controller_frequency`) into
+the tracking, and the measured one came back only when the estimate changed. At a capped
+real-time factor the estimate stays constant: the feed-forward law led by 0.5 s instead of 0.1 s,
+turned into J1 0.75 m early and failed the lap at 0.219 m. The measured period is now put back
+after every run-time set (test `RunTimeSetKeepsTheMeasuredControlPeriod`). The laps before the
+fix ran at the simulator's own timing, where the estimate changes every cycle; two laps per law
+repeated after it gave the same figures.
+
+**Pure pursuit (PP) against feed-forward plus feedback (FF), the model phase's values
+(`ff_lead_s` 0.05, `ff_lead_periods` 1.0, `ff_window_s` 0.30, `fb_length_time_s` 0.5, 0.25-0.6 m,
+`fb_damping` 0.8, `fb_max_approach_rad` 0.35), laws alternating; means, ranges in brackets.**
+
+| runs | measure | PP | FF |
+|---|---|---|---|
+| laps at 2 m/s, the simulator's timing (5 each) | verdict | 5 PASS | 5 PASS |
+| | lane max / p95 (m) | 0.025 (0.022-0.026) / 0.020 | 0.017 (0.017-0.018) / 0.016 |
+| | junction / curve max (m) | 0.018 / 0.020 | 0.014 / 0.017 |
+| | stops along, mean abs / max (m) | 0.008 / 0.015 | 0.012 / 0.026 |
+| | heading at the start-place stop (deg) | 2.5 | 0.7 |
+| | servo reversals / s, junction | 2.9 (2.0-3.2) | 3.8 (3.1-4.5) |
+| | yaw-rate error p95 (rad/s) | 0.069 | 0.072 |
+| lane goals from standstill before the west half circle (2 each) | lane max (m) / stop yaw (deg) | 0.020 / 3.0, 3.2 | 0.017 / 1.0, 1.1 |
+| returns to the top place (2 each) | along, across (m) | within 0.018, 0.013 | within 0.012, 0.015 |
+| laps at the rover's timing (real-time factor 0.20; 100 / 50 / 200 ms; 2 each, after the fix) | verdict | 2 PASS | 2 PASS |
+| | lane max (m) | 0.024, 0.023 | 0.025, 0.036 |
+| | junction max (m) | 0.014, 0.013 | 0.025, 0.036 |
+| | servo reversals / s, junction | 7.2, 5.7 | 5.0, 5.0 |
+| `pass_box_on_straight`, lane borrowing (2 each) | verdict / min clearance (m) | 2 PASS / 0.201 | 2 PASS / 0.188 |
+| | last metre, left corner (m) | 0.082 | 0.094 |
+| `pass_box_on_arc`, lane borrowing (2 each) | verdict / min clearance (m) | 2 PASS / 0.200 | 2 PASS / 0.196 |
+| | last metre, left corner (m) | 0.084 | 0.094 |
+| `stop_for_box` at 2 m/s (2 each) | verdict | 2 FAIL | 2 FAIL |
+| | clearance at the stop (m), limit 0.20 | 0.215, 0.237 | 0.231, 0.229 |
+
+**Decision: pure pursuit stays** (`steering_law` unset in the simulator's files; the rule was set
+before the runs: FF only with every run passing, a lap gain of at least 0.005 m, no more than a
+quarter more servo reversals, passes within 0.01 m of clearance, and the rover-timing laps not
+worse). FF gains 0.008 m of lane maximum at the simulator's timing and stops straighter. Against
+it: 31 % more servo reversals in the junction, 0.013 m less clearance in the straight pass, and
+at the rover's 0.1 s control period its junction deviation is about twice pure pursuit's (it
+turns in earlier and drifts to the inside of J2; no weave). The rover is what the law would be
+for, so the gain does not carry. FF stays an option of the plugin; a retune at the rover's
+period was not tried.
+
+**Found, not fixed.** `stop_for_box` at 2 m/s fails its own rule in this mode with both laws: the
+rover stands 0.215-0.237 m before the box, the rule (designed 0.15 m plus one costmap cell) is
+0.20 m. No creep after the stop; the same failure on 2026-12-11 with D10's values (0.216 m). It
+goes to the suite's round in this mode (task 5.3).
 
 ## Baseline of PX4's loops and the laps (measured 2026-12-11, before any tuning)
 
