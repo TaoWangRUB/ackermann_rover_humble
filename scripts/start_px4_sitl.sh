@@ -147,7 +147,8 @@ fi
 # RO_DECEL_LIM 3 the up-steps overshot 28-34 % and the throttle chattered.
 # A step to 0 (collision monitor) is motor braking only in PX4 (throttle 0
 # below the PID): v x 0.485 s past the command, 0.97 m from 2 m/s.
-# RO_YAW_RATE_P 0.05, RO_YAW_RATE_I 1.0: a 0.3 rad/s kick at 2 m/s started
+# RO_YAW_RATE_P 0.05 (0.02 since the servo count further down),
+# RO_YAW_RATE_I 1.0: a 0.3 rad/s kick at 2 m/s started
 # a sustained 13-23 Hz cycle with P 0.25 (before), 0.18 (2 m/s) and 0.12
 # (2.5 m/s = RO_SPEED_LIM); 0.05 keeps a factor 2 there (P 0.10 / I 2.0
 # kicked at 2.5 m/s: no cycle). Yaw-rate steps of 0.3-0.9 rad/s at 1 and
@@ -158,8 +159,8 @@ fi
 # RO_YAW_RATE_TH 0.5 deg/s: the gyro's noise on the straights is below
 # 0.002 rad/s peak to peak; with 3 deg/s PX4 read 0 for the lane
 # controller's small corrections. RO_YAW_RATE_CORR 1: turns reach 100-105 %.
-# RA_RATE_SPD_SRC 1, RA_RATE_SPD_MIN 0.3 (PX4 patch on the branch
-# fix/rover-rate-measured-speed; PX4 without it ignores both): the yaw-rate
+# RA_RATE_SPD_SRC 1, RA_RATE_SPD_MIN 0.3 (PX4 patch d36afee52e + 469563b48b
+# on the fork's main; PX4 without it ignores both): the yaw-rate
 # controller steers with PX4's measured forward speed, at least 0.3 m/s
 # (the lane controller's lowest driven speed), instead of throttle x
 # RO_MAX_THR_SPEED. Measured in the sim on 2026-12-12
@@ -171,10 +172,25 @@ fi
 # steering stays 0; a kick at 2 m/s stays quiet. Laps of lane_keep_lap at
 # 2 m/s: lane max 0.023-0.025 m (0.033-0.035 before), yaw-rate error p95
 # 0.06 rad/s (0.32), servo reversals in the junction 4 per s (16-19).
+# RO_YAW_RATE_P 0.02 (was 0.05; measured in the sim on 2026-12-12,
+# log/scenario_checks/servo/, Rover Speed Rate, lane_keep_lap at 2 m/s):
+# at the rover's control timing (controller 100 ms, smoother 50 ms) the
+# yaw-rate command arrives in stairs of up to 0.1-0.2 rad/s; P x the step
+# kicked the wheels past the feed-forward for the 20-30 ms the yaw rate
+# needs to follow, the yaw rate then overshot and the wheels came back:
+# two direction changes per stair. The servo changed direction 5.7-6.4
+# times a second in the junction against 1.3 for the command (P share
+# 4.4-5.1/s, feed-forward 0.6/s); with P 0.02 1.9-2.0 against 1.3-2.0, the
+# swings over 2 deg as often as the command's, lane max 0.020-0.021 m
+# (0.021-0.024). P 0 did the same (1.9-2.0/s); I 0 made it worse (7.4/s).
+# Confirmed in a fresh session with these values: at the sim's own timing
+# 1.9-2.0/s (3.3-3.9 with 0.05), lane max 0.023-0.026 m, stops within
+# 0.014 m; a 0.3 rad/s kick at 2 m/s overshoots 7 % (29 % with 0.05) and
+# stays quiet; standing armed with a yaw-rate command the steering stays 0.
 if [[ "${FAST_WHEELS}" == "1" ]]; then
     SPEED_P=0.5
     SPEED_I=0.05
-    YAW_RATE_P=0.05
+    YAW_RATE_P=0.02
     YAW_RATE_I=1.0
     YAW_RATE_TH=0.5
     RATE_SPD_SRC=1

@@ -307,7 +307,7 @@ values are set explicitly, since SITL keeps parameters):**
 | `RO_SPEED_P` | 0.1 | 0.5 | steps 0->1->2->1 reach 90 % in 0.36-0.40 s (0.79-0.81 s before) with 0-1 % overshoot; 3 m/s^2 ramps followed 0.15-0.18 s late (0.25-0.34 s before). Halved (0.25): ramps 0.21-0.25 s late. Doubled (1.0): ramps 0.10-0.11 s late, but on steps the throttle saturates (1.00 / -0.74) and the wheels slip (rim 1.7-3.8 m/s off the body), and 0.12 m/s on the 2 -> 0 ramp |
 | `RO_SPEED_I` | 0.01 | 0.05 | steady errors within 2 % on 1.0-1.2 s holds (feed-forward exact: settled speed = throttle x 3.85); PX4's speed figure reads 0.01-0.03 m/s high in holds |
 | `RO_ACCEL_LIM` / `RO_DECEL_LIM` / `RO_JERK_LIM` | -1 | -1 | with `RO_DECEL_LIM` 3 the step stops get shorter (1 -> 0: 0.35 m past the command instead of 0.50) but up-steps overshoot 28-34 % with throttle chatter (sd 0.03-0.05), and the 2 -> 0 ramp brakes at 4.7 m/s^2 with 0.13 m/s wheel slip |
-| `RO_YAW_RATE_P` | 0.25 | 0.05 | a 0.3 s kick of +0.3 rad/s starts a sustained 13-23 Hz cycle at P 0.25 (2 m/s, before), 0.18 (2 m/s) and 0.12 (2.5 m/s = `RO_SPEED_LIM`, the fastest PX4 drives); 0.12 at 2 m/s and 0.15 at 2.5 m/s rang 60-140 % and died out. 0.05 keeps a factor 2 at 2.5 m/s: the set doubled (P 0.10, I 2.0) kicked at 2.5 m/s rings 55 % and dies out |
+| `RO_YAW_RATE_P` | 0.25 | 0.05 (0.02 since D13) | a 0.3 s kick of +0.3 rad/s starts a sustained 13-23 Hz cycle at P 0.25 (2 m/s, before), 0.18 (2 m/s) and 0.12 (2.5 m/s = `RO_SPEED_LIM`, the fastest PX4 drives); 0.12 at 2 m/s and 0.15 at 2.5 m/s rang 60-140 % and died out. 0.05 keeps a factor 2 at 2.5 m/s: the set doubled (P 0.10, I 2.0) kicked at 2.5 m/s rings 55 % and dies out |
 | `RO_YAW_RATE_I` | 0.01 | 1.0 | closes the feed-forward's 3-8 % under-steer (doublets reach 100-105 %) and takes the largest share of the turn error while the speed ramps (rate loop's share on the 2 -> 1 ramp +0.084 m with I 1.0, +0.117 with I 0.3, +0.104 with P 0.025). Price: the first yaw-rate STEP from 0 overshoots ~22 % (6 % with I 0.3); Nav2's smoother ramps the yaw rate at 3.2 rad/s^2 |
 | `RO_YAW_RATE_TH` | 3 deg/s | 0.5 deg/s | gyro noise standing sd 0.00013 rad/s, on the 1 and 2 m/s straights pp <= 0.002 rad/s (0.5 deg/s = 0.0087); small commands followed: heading change 94-101 % of +-0.02, +-0.05, +-0.10 rad/s at 1 m/s, 80-98 % at 2 m/s |
 | `RO_YAW_RATE_CORR` | 1 | 1 | turns reach 98-104 % with the I; the plant is 0.97 of kinematic |
@@ -666,6 +666,74 @@ with both laws: the rover stands 0.215-0.237 m before the box. That was the limi
 used for the 2 m/s runs (`log/scenario_checks/acc5/stop_for_box_sim.yaml`, still round 5's first
 0.20 m); the package file has had 0.27 m since round 5 and every one of these stops is within
 it. No creep after the stop. The copy now has 0.27.
+
+### D13. `RO_YAW_RATE_P` 0.02: the servo follows the command at the rover's control period too
+
+Measured 2026-12-12, evidence `log/scenario_checks/servo/` (`NOTES.md`, the tables, `stages.py`).
+Every run in PX4's speed and rate mode, pure pursuit, `lane_keep_lap` at 2 m/s. "Rover's timing":
+controller 100 ms, velocity smoother 50 ms, real-time factor capped at 0.20. Counted: direction
+changes of the signal per second in the junction (a change counts once the signal has come back
+by 5 mrad; "large" is a swing over 2 degrees). The junction lasts about 3.1 s, so one change is
+0.3 per second.
+
+**Before (D9's 0.05, D11's patch).** At the simulator's own timing the servo changed direction
+3.3-3.9 times a second for a command of 2.0; at the rover's timing 5.7-6.4 times (1.9-2.2 large)
+for a command of 1.3.
+
+**Stage by stage at the rover's timing** (PX4's log at full rate for these runs; PX4's servo
+output equals Gazebo's `servo_0` within 0.3 mrad and 0 ms):
+
+| stage | direction changes / s (large) |
+|---|---|
+| controller, smoother, `/cmd_vel`, the setpoint PX4 receives | 1.3 (0.6) |
+| feed-forward `atan(wheel base x yaw rate / speed)` | 0.6 (0.6) |
+| PID share of the steering setpoint | 4.4-5.1 (0) |
+| of it P / I | 4.1-5.1 / 1.9 |
+| steering setpoint = servo | 5.7-6.4 (1.9-2.2) |
+
+PX4 gets a setpoint every 10 ms, never late; its value changes about 10 times a second in stairs
+of median 0.05 rad/s (p90 0.10-0.14). At each stair P x step pushes the wheels past the
+feed-forward for the 20-30 ms the yaw rate takes to follow; the yaw rate overshoots and P comes
+back: two direction changes per stair.
+
+**One lap each with a share switched off, rover's timing:**
+
+| setting | servo / s (large) | lane max (m) | verdict |
+|---|---|---|---|
+| P 0 (I 1.0) | 1.9 (0.6) | 0.024 | PASS |
+| P 0 and I 0 (feed-forward alone) | 1.3 (0.7) | 0.026 | PASS |
+| I 0 (P 0.05 alone) | 7.4 (1.6) | 0.027 | PASS |
+| `RA_RATE_SPD_SRC` 0 (the throttle figure) | 13.3 (6.0) | 0.082 | FAIL (p95 0.071) |
+
+**Decision: `RO_YAW_RATE_P` 0.02** in the `--fast-wheels` values of `scripts/start_px4_sitl.sh`
+(simulator only; P 0 gave the same counts, 0.02 is the smaller change and keeps a P share).
+A PX4 parameter is enough; no code change.
+
+| timing | measure | P 0.05 | P 0.02 |
+|---|---|---|---|
+| rover's (2 + 4 laps) | servo / s (large) | 5.7, 6.4 (1.9, 2.2) | 1.9-2.0 (0.6-0.7) |
+| | command / s (large) | 1.3 (0.6) | 1.3-2.0 (0.6-0.7) |
+| | lane max (m) | 0.024, 0.021 | 0.020-0.023 |
+| simulator's own (2 + 5 laps) | servo / s (large) | 3.9, 3.3 (1.3, 1.0) | 1.9-2.0 (0.6-0.7) |
+| | lane max (m) | 0.027, 0.025 | 0.023-0.026 |
+
+With 0.02 the servo's count equals the controller's in six of the nine laps and is one change
+(0.6-0.7 a second) above it in three; the six changes left in the junction are the turn itself
+(largest swing 11 degrees, in and out) and the controller's own.
+
+**Confirmation, a fresh session from the script (value read back, nothing set at run time):**
+standing armed with 0.3 rad/s commanded for 3 s the steering setpoint is 0 in all 300 samples;
+a 0.3 rad/s kick at 2 m/s overshoots 7 % (29 % with 0.05 in D9), no sustained cycle, the tail is
+less damped (yaw-rate deviation 0.005 rad/s against 0.001); three laps PASS (lane max
+0.023-0.026 m, stops within 0.014 m); two lane goals from standstill before the west half
+circle PASS (lane max 0.020 / 0.019 m, stop yaw 1.8 / 2.0 degrees).
+
+**Not measured with 0.02:** the kick at 2.5 m/s, the feed-forward plus feedback law, the box
+stop and the lane-borrow scenarios (they run with the next phase), `RO_YAW_ACCEL_LIM` (800
+deg/s^2, the airframe's value) as an alternative. **Seen and not pursued:** at the capped
+real-time factor one lap of two fails on `position_state` alone, with 0.05 and with 0.02 (13
+and 23 samples "unconfirmed" while standing after the final stop); the steering is not involved.
+The rover's parameters are not touched.
 
 ## Baseline of PX4's loops and the laps (measured 2026-12-11, before any tuning)
 

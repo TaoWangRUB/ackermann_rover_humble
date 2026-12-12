@@ -34,5 +34,6 @@
 - [x] 5.3 Scenario validation in the speed and rate mode (add-driving-scenarios design, round 6, 2026-12-12): 33 runs, 21 PASS, 12 FAIL; lane keeping at 2 m/s and the eight lane-borrow scenarios pass; four FAIL are the known gaps; `stop_for_box` at 2 m/s failed on a stale limit of its 2 m/s copy (corrected).
 - [ ] 5.3a From round 6, PX4 side: a speed setpoint of 0 switches PX4's speed PID off and the motor brakes alone (D9 limit 2): `stop_on_cancel` at 0.30 m/s stops after 0.166-0.194 m (limit 0.123), an emergency stop from 2 m/s brakes at 1.4 m/s^2 once the setpoint is 0 (5.8 while it still falls).
 - [ ] 5.3b From round 6, planning side: the two crossing scenarios touch the walker (noticed 0.17-0.28 m before the body at 2.0 m/s).
-- [ ] 5.3c The steering servo at the rover's control period (100 ms): 5.7-7.2 direction changes a second in the junction for a command of 2 (2.0-3.2 at the simulator's own timing).
+- [x] 5.3c The steering servo at the rover's control period (100 ms): 5.7-7.2 direction changes a second in the junction for a command of 2 (2.0-3.2 at the simulator's own timing). Done (D13): `RO_YAW_RATE_P` 0.02, servo 1.9-2.0 a second at both timings, equal to the command.
+- [ ] 5.3d From D13: at a real-time factor capped at 0.20, one lap of two fails on `position_state` alone (samples "unconfirmed" while standing after the final stop).
 - [ ] 5.4 Rover: measure the steering servo (wheel angle against time) before its rate loop is tuned; switching the rover to Rover Speed Rate is the user's decision and needs hardware.
