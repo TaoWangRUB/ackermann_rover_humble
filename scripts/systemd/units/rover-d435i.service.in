@@ -1,0 +1,39 @@
+[Unit]
+Description=Rover: depth camera, a D435i or a D435 (waits for its own USB device; after the T265, which re-enumerates on the shared USB hub)
+PartOf=rover-stack.target
+# After the T265 and restarted with it: the two share a USB hub, and when the
+# T265 re-enumerates (firmware load at every boot, hardware reset with
+# ROVER_T265_HW_RESET=true) a D435i that is already open stalls or crashes
+# (ea7333e, c6c06b0, 84a8ee7). Its infrared projector is also the only thing
+# the T265 can see in a dark room, see rover-t265.
+PartOf=rover-t265.service
+Requires=rover-container.service
+Wants=rover-t265.service
+After=rover-container.service rover-t265.service
+StartLimitIntervalSec=900
+StartLimitBurst=4
+
+[Service]
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@REPO@
+# A D435i (8086:0b3a) or a D435 (8086:0b07). The stack uses the colour and the
+# depth image only; a D435 has no IMU, and the camera node goes on without it
+# ("Device has no Motion Module"). Names stay d435i (topics, camera id).
+Environment=ROVER_DEPTH_USB_ID=8086:0b3a,8086:0b07
+EnvironmentFile=-/etc/default/rover-stack
+ExecStartPre=@REPO@/scripts/rover_units/wait_for.sh usb d435i=${ROVER_DEPTH_USB_ID} --timeout 0
+ExecStart=@REPO@/scripts/rover_units/unit_exec.sh d435i -- ros2 launch realsense_camera_bringup realsense_camera.launch.py enable_d435i:=true enable_l515:=false enable_t265:=false d435i_enable_hardware_reset:=false d435i_startup_delay_s:=0.0
+ExecStartPost=@REPO@/scripts/rover_units/wait_for.sh topic /d435i/color/image_raw sensor_msgs/msg/Image --timeout 120
+# ExecStopPost also runs when the start failed (ExecStop= does not).
+ExecStop=@REPO@/scripts/rover_units/unit_stop.sh d435i
+ExecStopPost=@REPO@/scripts/rover_units/unit_stop.sh d435i
+# 130/143: stopped by SIGINT/SIGTERM (unit_stop.sh), not a failure.
+SuccessExitStatus=130 143
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=infinity
+TimeoutStopSec=60
+
+[Install]
+WantedBy=rover-stack.target

@@ -85,6 +85,7 @@ PUBLISHER_CONFIG_FILE="/workspace/src/rover_monitor/config/publisher.yaml"
 PX4_MODE_TYPE="manual"
 REVERSIBLE_DRIVE=true
 NAV2_CONTROLLER="mppi"
+ENABLE_SLAM=true
 ENABLE_RECORD=true
 RECORD_BAG_NAME=""
 RECORD_COMPRESS_FISHEYE=""   # "" | "true" | "false"
@@ -107,6 +108,7 @@ for arg in "$@"; do
         --mode-id=*)       MODE_ID="${arg#--mode-id=}" ;;
         --mode-type=*)     PX4_MODE_TYPE="${arg#--mode-type=}" ;;
         --reversible-drive) REVERSIBLE_DRIVE=true ;;
+        --no-slam)         ENABLE_SLAM=false ;;
         --depth-camera=*)  DEPTH_CAMERA="${arg#--depth-camera=}" ;;
         --broker-host=*)   BROKER_HOST="${arg#--broker-host=}" ;;
         --publisher-config=*) PUBLISHER_CONFIG_FILE="${arg#--publisher-config=}" ;;
@@ -160,11 +162,14 @@ if ! is_valid_mode_type "${PX4_MODE_TYPE}"; then
 fi
 
 # ── Build sub-command arguments ───────────────────────────────────────
-ROS2_ARGS="--hw --no-rviz --depth-camera=${DEPTH_CAMERA}"
-if [[ "${LOCALIZATION}" == true ]]; then
-    ROS2_ARGS+=" --localization"
-else
-    ROS2_ARGS+=" --rtabmap"
+ROS2_ARGS="--hw --no-rviz"
+if [[ "${ENABLE_SLAM}" == true ]]; then
+    ROS2_ARGS+=" --depth-camera=${DEPTH_CAMERA}"
+    if [[ "${LOCALIZATION}" == true ]]; then
+        ROS2_ARGS+=" --localization"
+    else
+        ROS2_ARGS+=" --rtabmap"
+    fi
 fi
 if [[ -n "${DELETE_DB_ON_START}" ]]; then
     if [[ "${DELETE_DB_ON_START}" == "true" ]]; then
@@ -250,18 +255,34 @@ if [[ "${REVERSIBLE_DRIVE}" == true ]]; then
     PX4_BRINGUP_ARGS+=(--reversible-drive)
 fi
 
-# ── Ensure Docker container is running ────────────────────────────────
-if ! dcomp ps --services --filter status=running 2>/dev/null \
-        | grep -q '^ackermann_slam$'; then
-    echo "Container not running — starting ackermann_slam..."
-    dcomp up -d ackermann_slam
-fi
-
 # ── Kill old ROS nodes before starting new ones ─────────────────────
 "${SCRIPT_DIR}/stop_all.sh" --session="${SESSION}"
 # Brief pause for process cleanup. Camera USB recovery is now handled
 # by hardware_reset() inside the realsense_camera_node itself.
 sleep 5
+
+# ── Ensure Docker container is running and answers ──────────────────
+# Done after the sweep: on a cold start stop_all.sh can take down a
+# container that was only just started (docker "die 137"), and every pane
+# below runs `dcomp exec`, which then fails with
+# 'service "ackermann_slam" is not running' (seen 2026-11-15).
+container_ready=false
+for _ in $(seq 1 60); do
+    if dcomp exec -T ackermann_slam true >/dev/null 2>&1; then
+        container_ready=true
+        break
+    fi
+    if ! dcomp ps --services --filter status=running 2>/dev/null \
+            | grep -q '^ackermann_slam$'; then
+        echo "Container not running — starting ackermann_slam..."
+        dcomp up -d ackermann_slam
+    fi
+    sleep 2
+done
+if [[ "${container_ready}" != true ]]; then
+    echo "ERROR: ackermann_slam container did not come up within 120 s" >&2
+    exit 1
+fi
 
 # ── Create tmux session ──────────────────────────────────────────────
 tmux kill-session -t "${SESSION}" 2>/dev/null || true
@@ -310,6 +331,29 @@ fi
 if [[ "${ENABLE_TELEMETRY}" == true ]]; then
     tmux send-keys -t "${PANE_MQTT}" \
     "source ${SCRIPT_DIR}/lib/dc.sh && dcomp exec ackermann_slam bash -lc 'set -o pipefail; if ! command -v mosquitto_sub >/dev/null 2>&1; then echo \"mosquitto_sub not installed\"; exit 1; fi; if ! python3 -c \"import google.protobuf\" >/dev/null 2>&1; then echo \"protobuf not installed\"; exit 1; fi; cd /tmp && protoc --python_out=/tmp -I /workspace/src/rover_monitor/proto /workspace/src/rover_monitor/proto/rover_health.proto >/dev/null 2>&1 || true; while true; do echo \"Subscribing to MQTT broker ${BROKER_HOST}...\"; mosquitto_sub -h ${BROKER_HOST} -t \"rover/health/#\" -F \"%x\" | python3 /workspace/scripts/decode_rover_health_mqtt.py --hex && break; status=$?; echo \"MQTT subscribe failed with status \${status}; retrying in 5s\"; sleep 5; done'" Enter
+fi
+
+# ── Background: MAVLink serial→UDP bridge + PX4 HW monitor ──────────
+if [[ "${ENABLE_TELEMETRY}" == true ]]; then
+    MAV_SERIAL=$(ls /dev/ttyACM* 2>/dev/null | head -1)
+    if [[ -n "${MAV_SERIAL}" ]]; then
+        (
+            sleep 10  # wait for XRCE agent to grab ttyUSB0 first
+            python3 "${SCRIPT_DIR}/mavlink_bridge.py" \
+                --serial "${MAV_SERIAL}" --baud 57600 \
+                --out 127.0.0.1:14550 --out 127.0.0.1:14551 \
+                >> /tmp/mavlink_bridge.log 2>&1
+        ) &
+        (
+            sleep 15  # wait for MAVLink bridge to settle
+            python3 "${SCRIPT_DIR}/px4_hw_monitor.py" \
+                --mqtt-host "${BROKER_HOST}" \
+                --interval 2 \
+                >> /tmp/px4_hw_monitor.log 2>&1
+        ) &
+    else
+        echo "WARNING: No /dev/ttyACM* found — skipping MAVLink bridge + HW monitor"
+    fi
 fi
 
 tmux select-pane -t "${PANE_ROS2}"

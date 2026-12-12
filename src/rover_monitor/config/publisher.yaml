@@ -18,3 +18,31 @@
       connect_timeout_s: 2
       heartbeat_interval_s: 1.0
       serialization: "protobuf"
+      # EKF global origin. The rover has no GPS, so PX4 has no global position
+      # and cannot run Hold (RC loss then falls back to Land + disarm) until
+      # this origin is set. rover_monitor sends it whenever PX4 connects
+      # without one; the Control Center can change it (disarmed only).
+      # Default = the SITL origin (start_px4_sitl.sh).
+      ekf_origin:
+        auto_set: true
+        latitude_deg: 51.4934
+        longitude_deg: 7.4120
+        altitude_m: 100.0
+        retry_period_s: 2.0
+        timeout_s: 5.0
+      # Rover network: home Wi-Fi or the rover's own, chosen on the page
+      # (design D6 of openspec/changes/add-appliance-mode). rover-network.service
+      # on the host owns the Wi-Fi; /dev/shm is shared with the container. An
+      # empty path turns that part off.
+      network:
+        # The operator's choice from the Control Center (rover/cmd/network),
+        # picked up and removed by the service within a second.
+        request_file: "/dev/shm/rover_units/network.request"
+        # Written by the service every 2 s and sent to the page as
+        # RoverHealth.network. Missing or older than state_stale_s: no
+        # network service, the field is left out and a request is refused.
+        state_file: "/dev/shm/rover_units/network.state"
+        state_stale_s: 15
+        # Armed or not, rewritten every heartbeat: the service never switches
+        # while the rover is armed.
+        vehicle_state_file: "/dev/shm/rover_units/vehicle.state"

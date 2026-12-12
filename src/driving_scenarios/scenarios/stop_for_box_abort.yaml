@@ -1,0 +1,53 @@
+# A box on the lane that stays: the rover stops before it and Nav2 gives the goal up.
+# Limits: where each comes from is said beside it.
+format: 1
+name: stop_for_box_abort
+description: >
+  The box of stop_for_box stays on the lane. The rover must stop before it and keep
+  clear of it through Nav2's retries, until Nav2 gives the goal up because the rover
+  makes no progress.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: rover   # lane goals at 0.30 m/s: the speed these limits are set for
+entities:
+  - id: box1
+    box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
+    position: {lane: {road: loop, lane: forward, s: 3.5, offset: 0.0}}   # course x 1.0, in J1
+    yaw_deg: 0.0
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: towards_the_box
+    action: {acquire_position: {lane: {road: loop, lane: forward, s: 4.7}}}
+    # Safety stop (sim s): the progress checker gives up after 10 s without 0.5 m, then
+    # the lane tree's recovery and retry, 6 times (with the waits about 100 s of sim time).
+    timeout_s: 240
+    expect:
+      goal: aborted
+      # Stack: Nav2 FollowPath FAILED_TO_MAKE_PROGRESS (progress checker 0.5 m in 10 s),
+      # after the lane tree's 6 retries.
+      error_code: 105
+      # Designed clearance 0.083 m, as in stop_for_box (lead's own rule for the rest).
+      # Over the whole act, every retry included, so it catches a rover that drives on
+      # after a recovery; the report gives the clearance after each retry (Nav2's
+      # recovery count).
+      min_clearance_m: 0.05
+      # At the stop the depth camera is about 0.17 m from the box, under its 0.3 m minimum
+      # range, so the box stays in the local costmap from memory only; the lane trees'
+      # recoveries do not clear a costmap, so every retry still sees it. base_link at most
+      # max_m ahead of where it first stopped, along the heading it stood with, while the
+      # box is there (backing up is allowed). First stop: 1 s standing after 2.0 m of path.
+      forward_after_stop:
+        stop: [[{traveled_distance: 2.0}, {stand_still: 1.0}]]   # the first stop (above)
+        # Stack: one step of the Frenet controller's collision check. It checks its
+        # trajectory every 0.05 m from the rover's own position and stops 0.10 m before the
+        # first colliding sample, so a stop after a retry lands anywhere in a 0.05 m band.
+        max_m: 0.05
+      # Stack: sim sessions run reversible_drive:=true, whose lane tree recovers by waiting
+      # 5 s and backing up 0.30 m (BackUp backup_dist) in turns; one back-up went up to 0.36 m
+      # (lead's measurement), so 0.30 m plus 0.10 m slack (lead's own rule). The longest
+      # backward stretch counts, and the rover drives forward again between back-ups.
+      backward_m: 0.40

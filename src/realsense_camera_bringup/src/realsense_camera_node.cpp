@@ -1,4 +1,5 @@
 #include "realsense_camera_bringup/realsense_camera_node.hpp"
+#include "realsense_camera_bringup/pose_twist.hpp"
 #include <sensor_msgs/image_encodings.hpp>
 #include <chrono>
 #include <thread>
@@ -836,6 +837,24 @@ void RealsenseCameraNode::on_frame(rs2::frame frame)
         });
       }
 
+      // T265 pose inside the frameset. With pipeline sync on (always, see the
+      // enable_sync log line) the T265's pose can arrive bundled in a
+      // frameset like the fisheye pair. This branch used to return without
+      // publishing it: "first frame received" was logged while /t265/odom
+      // stayed silent (2026-11-15). The sync module re-emits the latest
+      // sample in later framesets, so deduplicate by frame number.
+      if (camera_model_ == CameraModel::T265) {
+        fs.foreach_rs([this](rs2::frame f) {
+          if (auto pf = f.as<rs2::pose_frame>()) {
+            const auto fn = pf.get_frame_number();
+            if (fn != last_pose_frame_number_) {
+              last_pose_frame_number_ = fn;
+              publish_pose_frame(pf);
+            }
+          }
+        });
+      }
+
       // Hand off to async alignment worker (if enabled). Drop oldest frame if
       // the worker is behind to bound queue memory usage.
       // Pass the pre-computed color stamp (or a fallback depth stamp) so the
@@ -1162,12 +1181,20 @@ void RealsenseCameraNode::publish_pose_frame(const rs2::pose_frame & frame)
   msg->pose.pose.orientation.z = pose.rotation.z;
   msg->pose.pose.orientation.w = pose.rotation.w;
 
-  msg->twist.twist.linear.x = pose.velocity.x;
-  msg->twist.twist.linear.y = pose.velocity.y;
-  msg->twist.twist.linear.z = pose.velocity.z;
-  msg->twist.twist.angular.x = pose.angular_velocity.x;
-  msg->twist.twist.angular.y = pose.angular_velocity.y;
-  msg->twist.twist.angular.z = pose.angular_velocity.z;
+  // librealsense gives both velocities in the start-up (world) frame; the
+  // Odometry twist belongs in child_frame_id (see pose_twist.hpp).
+  const Vec3 v_body = rotate_world_to_body(
+    pose.rotation.x, pose.rotation.y, pose.rotation.z, pose.rotation.w,
+    {pose.velocity.x, pose.velocity.y, pose.velocity.z});
+  const Vec3 w_body = rotate_world_to_body(
+    pose.rotation.x, pose.rotation.y, pose.rotation.z, pose.rotation.w,
+    {pose.angular_velocity.x, pose.angular_velocity.y, pose.angular_velocity.z});
+  msg->twist.twist.linear.x = v_body.x;
+  msg->twist.twist.linear.y = v_body.y;
+  msg->twist.twist.linear.z = v_body.z;
+  msg->twist.twist.angular.x = w_body.x;
+  msg->twist.twist.angular.y = w_body.y;
+  msg->twist.twist.angular.z = w_body.z;
 
   // Broadcast TF: odom_frame → pose_frame
   if (tf_broadcaster_) {

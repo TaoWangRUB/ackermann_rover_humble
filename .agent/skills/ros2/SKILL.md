@@ -5,7 +5,7 @@ description: Essential commands and workflows for building, testing, and debuggi
 
 # ROS 2 Development Skill
 
-This skill provides instructions on how to interact with, build, test, and debug ROS 2 code in the **ackermann_rover_humble** project. All commands should be run inside the Docker container unless stated otherwise.
+This skill provides instructions on how to interact with, build, test, and debug ROS 2 code in the **ackermann_rover** project. All commands should be run inside the Docker container unless stated otherwise.
 
 ## 1. Environment Setup
 Before running ROS 2 commands, always source the workspace:

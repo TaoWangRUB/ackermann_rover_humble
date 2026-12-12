@@ -1,0 +1,29 @@
+# Demo course (test fixture of course_map): format 1, markers only, added to the
+# warehouse world. The simulation check uses config/courses/hall.yaml.
+#
+# The course frame is fixed to the hall. Here it sits at x=-1.0, y=0.5 in
+# the Gazebo world, turned by 30 deg, so that course, Gazebo world and
+# RTAB-Map's map (where the rover stood at start) all differ.
+#
+# x, y, z: centre of the marker's printed face in the course frame (m),
+#          z = height above the floor.
+# facing_deg: direction the face looks at (yaw of its outward normal) in the
+#          course frame; the face is vertical.
+format: 1
+name: demo
+frame_id: course
+sim:
+  world_pose: {x: -1.0, y: 0.5, yaw_deg: 30.0}
+markers:
+  dictionary: DICT_APRILTAG_36h11
+  size_m: 0.20
+  # Landmark positions were within about 2 cm up to 2.0 m for this size in
+  # simulation (design.md of add-course-localization, D4).
+  max_range_m: 2.0
+  list:
+    # Pair A, seen together from the start pose (-0.6, 0.3) in the world.
+    - {id: 1, x: 1.424, y: -0.533, z: 0.25, facing_deg: 150.0}
+    - {id: 2, x: 0.974, y: -1.313, z: 0.25, facing_deg: 150.0}
+    # Pair C: 3 is seen from (-0.6, -3.0), 4 only after turning right.
+    - {id: 3, x: -0.451, y: -3.781, z: 0.25, facing_deg: 150.0}
+    - {id: 4, x: -1.954, y: -4.184, z: 0.25, facing_deg: 60.0}

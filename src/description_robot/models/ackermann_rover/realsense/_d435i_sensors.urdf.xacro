@@ -75,10 +75,23 @@
             <width>${width}</width>
             <height>${height}</height>
           </image>
+          <!-- Least depth 0.15 m, set by the depth camera clip below. The D435i at 640x480 gives
+               depth from about 0.13 to 0.15 m (RealSense tuning paper, not measured on the rover).
+               Nearer points read -inf, which depthimage_to_laserscan and Nav2 treat like the real
+               camera's missing depth. The image clip stays far below it, because gz-rendering
+               puts its near plane at 0.9 times that value and drops what is nearer (openspec
+               change fix-blind-zone-hold). No colon followed by a space in this file's comments,
+               launch_ros parses the whole robot description as YAML. -->
           <clip>
-            <near>0.3</near>
+            <near>0.05</near>
             <far>20</far>
           </clip>
+          <depth_camera>
+            <clip>
+              <near>0.15</near>
+              <far>20</far>
+            </clip>
+          </depth_camera>
           <lens>
             <type>stereographic</type>
             <scale_to_hfov>true</scale_to_hfov>

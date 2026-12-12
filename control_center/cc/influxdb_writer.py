@@ -4,6 +4,8 @@ import logging
 from typing import Any
 
 from cc.event_bus import EventBus
+from cc.network import get_network
+from cc.readiness import get_readiness
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,7 @@ class InfluxDBWriter:
         bus.subscribe("evt.health", self._on_health)
         bus.subscribe("evt.alert", self._on_alert)
         bus.subscribe("evt.cmd_ack", self._on_cmd_ack)
+        bus.subscribe("evt.px4_hw", self._on_px4_hw)
 
     async def start(self) -> None:
         if not HAS_INFLUX:
@@ -66,6 +69,10 @@ class InfluxDBWriter:
             p = Point("rover_telemetry")
             p.tag("source", "aggregator")
 
+            # The rover's readiness verdict. Rover software that sends it also
+            # measures the image brightness; older software sends neither.
+            readiness = get_readiness(data)
+
             # Camera fields (one point per camera)
             for cam in data.cameras:
                 cam_p = Point("rover_cam_telemetry")
@@ -75,6 +82,10 @@ class InfluxDBWriter:
                 cam_p.field("cam_stream_fps", cam.stream_fps)
                 cam_p.field("cam_frame_delta_ms", cam.frame_delta_ms)
                 cam_p.field("cam_depth_fps", cam.depth_fps)
+                # -1: this camera's brightness is not measured. From older
+                # rover software the field reads 0, which is not a measurement.
+                if readiness is not None and cam.brightness >= 0:
+                    cam_p.field("cam_brightness", cam.brightness)
                 self._write_api.write(bucket=self._bucket, record=cam_p)
 
             # PX4 fields
@@ -85,6 +96,10 @@ class InfluxDBWriter:
                 p.field("px4_battery_v", px4.battery_voltage_v)
                 p.field("px4_battery_pct", px4.battery_remaining_pct)
                 p.field("px4_heartbeat_age_ms", px4.heartbeat_age_ms)
+                if px4.cpu_load_pct > 0:
+                    p.field("px4_cpu_pct", px4.cpu_load_pct)
+                if px4.ram_usage_pct > 0:
+                    p.field("px4_ram_pct", px4.ram_usage_pct)
 
             # Jetson fields
             if data.HasField("jetson"):
@@ -100,6 +115,18 @@ class InfluxDBWriter:
 
             p.field("slam_latency_ms", data.slam_latency_ms)
             p.field("overall_health", data.overall_health)
+
+            if readiness is not None:
+                p.field("readiness_state", readiness.state)
+                p.field("ready_to_arm", readiness.ready_to_arm)
+
+            # The network the rover is on (home, rover, switching, none) and
+            # the devices joined to its own network. Only from a rover that
+            # reports its network; older software sends nothing.
+            network = get_network(data)
+            if network is not None:
+                p.field("network_active", network.active)
+                p.field("network_clients", network.clients)
 
             self._write_api.write(bucket=self._bucket, record=p)
         except Exception:
@@ -133,3 +160,17 @@ class InfluxDBWriter:
             self._write_api.write(bucket=self._bucket, record=p)
         except Exception:
             logger.exception("InfluxDB command write failed")
+
+    async def _on_px4_hw(self, data: Any = None, **kwargs: Any) -> None:
+        if not self._write_api or not isinstance(data, dict):
+            return
+        try:
+            p = Point("rover_telemetry")
+            p.tag("source", "px4_hw_monitor")
+            if "cpu_load_pct" in data:
+                p.field("px4_cpu_pct", data["cpu_load_pct"])
+            if "ram_usage_pct" in data:
+                p.field("px4_ram_pct", data["ram_usage_pct"])
+            self._write_api.write(bucket=self._bucket, record=p)
+        except Exception:
+            logger.exception("InfluxDB px4_hw write failed")

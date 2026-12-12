@@ -1,0 +1,56 @@
+[Unit]
+Description=Rover: T265 tracking camera (waits for its own USB device; starts before the D435i)
+PartOf=rover-stack.target
+Requires=rover-container.service
+Wants=rover-base.service
+After=rover-container.service rover-base.service
+# Two attempts, then the D435i and the rest go on without it. Only driver
+# faults count: a T265 that runs without a pose is started, see ExecStartPost.
+StartLimitIntervalSec=900
+StartLimitBurst=2
+
+[Service]
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@REPO@
+# Its own device only (bootloader or firmware ID), with no time limit: a
+# missing or late D435i must not hold up the T265, and a T265 plugged in later
+# starts as soon as it appears.
+ExecStartPre=@REPO@/scripts/rover_units/wait_for.sh usb t265=8087:0b37,03e7:2150 --timeout 0
+# No hardware reset at start by default, as in realsense-ros. With the reset, a
+# start 30 s after a clean stop failed five times with "failed to set power
+# state" (2026-11-16). The other 2026-11-16 results (reset against no reset)
+# were taken in a dark room and say nothing about the reset, see below.
+# ROVER_T265_HW_RESET=true in /etc/default/rover-stack brings it back.
+Environment=ROVER_T265_HW_RESET=false
+EnvironmentFile=-/etc/default/rover-stack
+ExecStart=@REPO@/scripts/rover_units/unit_exec.sh t265 -- ros2 launch realsense_camera_bringup realsense_camera.launch.py enable_d435i:=false enable_l515:=false enable_t265:=true t265_enable_fisheye:=false t265_relay_publish_tf:=true t265_enable_hardware_reset:=${ROVER_T265_HW_RESET}
+# Started = the driver delivers data (IMU). A pose is not required: it comes
+# and goes with the light while the driver keeps running, and SLAM and Nav2
+# wait for valid odometry themselves (unit_gate.sh).
+# Tested without ROS on 2026-11-20 in a dark room (0.3 of 255):
+# - In the dark the T265 sends only IMU data: no pose and no camera frames.
+#   With the D435i's infrared projector on, it tracks the projected dots:
+#   pose in 2 of 2 starts, none in 4 of 4 with the D435i off or its projector
+#   off. The pose came 5 to 8 s after the projector and stopped 2 s after it,
+#   with no restart. (Until now this unit required a pose within 90 s and so
+#   gave up in a dark room before the D435i, which starts after it, came on.)
+# - On the dots alone the pose is not trustworthy: with the rover standing
+#   still it ran away 16.8 m in 15 s at medium confidence. The stack still
+#   comes up in the dark, for bench tests (decided 2026-11-20). NEVER ARM THE
+#   ROVER IN THE DARK: this pose also goes to PX4 as visual odometry.
+ExecStartPost=@REPO@/scripts/rover_units/wait_for.sh topic /t265/imu sensor_msgs/msg/Imu --timeout 60
+# ExecStopPost also runs when the start failed (ExecStop= does not).
+ExecStop=@REPO@/scripts/rover_units/unit_stop.sh t265
+ExecStopPost=@REPO@/scripts/rover_units/unit_stop.sh t265
+# 130/143: stopped by SIGINT/SIGTERM (unit_stop.sh), not a failure.
+SuccessExitStatus=130 143
+Restart=on-failure
+# The T265 VPU needs a pause between stop and start.
+RestartSec=20
+# The device wait has no limit; the readiness checks bound the rest.
+TimeoutStartSec=infinity
+TimeoutStopSec=60
+
+[Install]
+WantedBy=rover-stack.target

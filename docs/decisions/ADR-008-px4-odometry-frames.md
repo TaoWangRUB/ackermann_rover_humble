@@ -4,7 +4,7 @@ status: Accepted
 owner: decisions_team
 last_updated: 2026-03-22
 doc_type: ADR
-ros_distro: humble
+ros_distro: jazzy
 ---
 
 ## Context

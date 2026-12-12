@@ -1,0 +1,49 @@
+# Drive to junction J2's stop line, wait there, then go on to the bays.
+# Limits: where each comes from is said beside it.
+format: 1
+name: drive_and_stop
+description: >
+  Drive from the start to the stop line of junction J2 (left turn at J1), wait there
+  three seconds, then go on to the bays (left turn at J2).
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: rover   # lane goals at 0.30 m/s: the speed these limits are set for
+init:
+  position: {place: start}
+story:
+  - act: to_the_stop_line
+    action: {acquire_position: {place: stop_J2}}
+    # Safety stop (sim s): 5.7 m at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 19 s, more than four times that.
+    timeout_s: 90
+    expect:
+      goal: succeeded
+      stop_error:
+        # Stack: lane_goal_checker xy_goal_tolerance 0.10 m. stop_J2 puts base_link 0.58 m
+        # before the middle of the line, so the front (0.237 m ahead) stays 0.24 to 0.44 m
+        # before the line and never crosses it.
+        along_m: 0.10
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+  - act: wait_at_the_line
+    action: {wait: 3.0}
+    expect:
+      moved_m: 0.01        # lead's own rule: standing means within 1 cm
+  - act: on_to_the_bays
+    action: {acquire_position: {place: goal_bays}}
+    timeout_s: 90          # safety stop: 3.6 m at the lowest driving speed is 12 s
+    expect:
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+expect:
+  lane_deviation:
+    max_m: 0.089           # geometry: body between the lane's lines (lane_keep_lap)
+    p95_m: 0.05            # lead's own rule: half the room
+  backward_m: 0.02         # lead's own rule: a forward drive does not reverse
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat

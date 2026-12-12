@@ -19,10 +19,21 @@
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>nav2_msgs</depend>
+  <depend>map_msgs</depend>
+  <!-- The ego view's semantic map arrives as a MarkerArray -->
+  <depend>visualization_msgs</depend>
   <depend>action_msgs</depend>
 
-  <!-- TF2 for SLAM latency -->
+  <!-- TF2 for SLAM latency and the ego view -->
+  <depend>tf2</depend>
   <depend>tf2_ros</depend>
+
+  <!-- The ego view reads the rover's outline from its URDF -->
+  <depend>urdf</depend>
+
+  <!-- The ego view's costmap layer is sent zlib-compressed -->
+  <build_depend>zlib</build_depend>
+  <exec_depend>zlib</exec_depend>
 
   <!-- PX4 messages -->
   <depend>px4_msgs</depend>
@@ -37,6 +48,9 @@
   <build_depend>libpaho-mqttpp-dev</build_depend>
   <exec_depend>libpaho-mqtt</exec_depend>
   <exec_depend>libpaho-mqttpp</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

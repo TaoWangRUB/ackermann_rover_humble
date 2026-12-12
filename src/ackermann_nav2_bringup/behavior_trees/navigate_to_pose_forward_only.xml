@@ -1,0 +1,75 @@
+<!--
+  Ackermann rover version of Nav2 1.3.11's navigate_to_pose_w_replanning_and_recovery.xml
+  (nav2_bt_navigator/behavior_trees): the same tree without the Spin recovery and without BackUp.
+  An Ackermann rover cannot turn in place. Through RoverManual, Spin's zero
+  speed plus turn rate only puts the wheels at full lock while the rover stands
+  still. That was one of the two reasons why the real rover "only steered" when
+  given a goal on 2026-12-04; the other was slow commands below the ESC's start
+  point (px4_bringup config/px4_bridge.yaml, reversible_esc).
+  Selected with reversible_drive:=false: a forward-only ESC cannot back up,
+  so the recoveries are clearing the costmaps and waiting.
+
+  The plan is kept until the goal changes, the path is blocked (as in Nav2's
+  navigate_w_recovery_and_replanning_only_if_path_becomes_invalid.xml) or the
+  controller has failed on it, not replanned every second. Without the last
+  rule a rover that strayed from its plan never got a new one, and the
+  controller aborted the goal with "Resulting plan has 0 poses in it". The forward-only planner (Dubins, 0.45 m radius)
+  has no short exact path from a pose slightly off the final arc: replanned in
+  the last half metre it answered with a full circle of about 3.3 m, which
+  replaced the good plan and which MPPI does not drive (sim, 2026-12-04).
+-->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="6" name="NavigateRecovery">
+      <PipelineSequence name="NavigateWithReplanning">
+        <ControllerSelector selected_controller="{selected_controller}" default_controller="FollowPath" topic_name="controller_selector"/>
+        <PlannerSelector selected_planner="{selected_planner}" default_planner="GridBased" topic_name="planner_selector"/>
+        <RateController hz="1.0">
+          <RecoveryNode number_of_retries="1" name="ComputePathToPose">
+            <Fallback name="ReplanOnlyWhenNeeded">
+              <ReactiveSequence name="KeepThePlan">
+                <Inverter>
+                  <GlobalUpdatedGoal/>
+                </Inverter>
+                <IsPathValid path="{path}"/>
+                <!-- 100 unknown, 103 invalid path, 104 patience exceeded, 105 failed to
+                     make progress, 106 no valid control, 107 controller timed out -->
+                <Inverter>
+                  <AreErrorCodesPresent error_code="{follow_path_error_code}" error_codes_to_check="100;103;104;105;106;107"/>
+                </Inverter>
+              </ReactiveSequence>
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="{selected_planner}" error_code_id="{compute_path_error_code}"/>
+            </Fallback>
+            <Sequence>
+              <WouldAPlannerRecoveryHelp error_code="{compute_path_error_code}"/>
+              <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
+            </Sequence>
+          </RecoveryNode>
+        </RateController>
+        <RecoveryNode number_of_retries="1" name="FollowPath">
+          <FollowPath path="{path}" controller_id="{selected_controller}" error_code_id="{follow_path_error_code}"/>
+          <Sequence>
+            <WouldAControllerRecoveryHelp error_code="{follow_path_error_code}"/>
+            <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
+          </Sequence>
+        </RecoveryNode>
+      </PipelineSequence>
+      <Sequence>
+        <Fallback>
+          <WouldAControllerRecoveryHelp error_code="{follow_path_error_code}"/>
+          <WouldAPlannerRecoveryHelp error_code="{compute_path_error_code}"/>
+        </Fallback>
+        <ReactiveFallback name="RecoveryFallback">
+          <GoalUpdated/>
+          <RoundRobin name="RecoveryActions">
+            <Sequence name="ClearingActions">
+              <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
+              <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
+            </Sequence>
+            <Wait wait_duration="5.0"/>
+          </RoundRobin>
+        </ReactiveFallback>
+      </Sequence>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

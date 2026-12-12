@@ -1,0 +1,69 @@
+# Lane borrowing on, but the goal lies just beyond the box: a pass would end inside the
+# path's last metre, where the oncoming lane may not be borrowed, so the rover stops before
+# the box in its own lane and drives on once it is gone.
+# Limits: where each comes from is said beside it.
+format: 1
+name: no_pass_near_goal
+description: >
+  A 0.20 x 0.20 x 0.30 m box stands on the loop's outer lane at the top of the east half
+  circle, and the goal is 0.60 m of lane beyond its centre. With lane borrowing on, the rover
+  must not pass it (no borrowing in a path's last metre): it stops before the box in its own
+  lane; once it has stood for 3 s the box is taken away, and it drives on to its goal.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: true      # FollowLane.lane_borrow (start_sim_session.sh --lane-borrow)
+entities:
+  - id: box1
+    box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
+    position: {lane: {road: loop, lane: forward, s: 8.1416, offset: 0.0}}   # course (4.70, 0.00)
+    yaw_deg: 0.0
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: to_the_goal
+    # Course (4.62, 0.59): 0.60 m of lane (0.5455 m of road s on the 2.2 m lane radius) after
+    # the box's centre. The path's last metre (no_borrow_before_path_end_m 1.0) starts at road
+    # s 7.78, before the box's near face (8.05): a pass could neither move out nor come back.
+    action: {acquire_position: {lane: {road: loop, lane: forward, s: 8.6871}}}
+    events:
+      # The box goes once the rover has stood 3 s; the 5 m make sure that is the stop before
+      # it (geometry: the stop comes after about 7.8 m of path from the start).
+      - event: box_taken_away
+        start_trigger: [[{traveled_distance: 5.0}, {stand_still: 3.0}]]
+        action: {delete_entity: box1}
+    # Safety stop (sim s): 8.5 m at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 28 s, plus the stop and the wait; as stop_for_box.
+    timeout_s: 180
+    expect:
+      # The designed stop leaves 0.20 m (the simulator profile's obstacle_stop_margin_m 0.15 m
+      # before the contact of the costmap footprint, the body's outline grown by
+      # footprint_padding 0.05 m); the floor is stop_for_box's 0.05 m (lead's own rule). Where
+      # borrowing is not allowed there is no wait point (D18): the stop is this one.
+      min_clearance_m: 0.05
+      clearance_at:
+        event: box_taken_away
+        max_m: 0.25        # lead's own rule: the designed 0.20 m plus one 0.05 m cell
+      forward_after_stop:
+        stop: [[{traveled_distance: 5.0}, {stand_still: 1.0}]]   # the first stop (geometry, above)
+        # Stack, as stop_for_box: one step of the controller's collision check (0.05 m).
+        max_m: 0.05
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+      backward_m: 0.02     # lead's own rule: a forward drive does not reverse
+      # Never out of the own lane, from the start to the goal.
+      corner_offset:
+        lane: {road: loop, lane: forward}
+        from_s: 0.2        # the start place
+        to_s: 8.6871       # the goal
+        left_max_m: 0.19   # geometry: the centre line's inner face (0.20 - 0.01)
+        right_max_m: 0.19  # geometry: the right edge line's inner face
+expect:
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

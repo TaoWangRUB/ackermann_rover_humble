@@ -1,0 +1,56 @@
+# Parking parallel: a goal in parallel bay P1 (place park_P1). Taken from ISO 23374-1
+# (automated valet parking: the vehicle parks in a given bay), not checked in detail; this file
+# is not that test.
+#
+# A KNOWN GAP, worse than it looks: Nav2 reports the goal as reached while the rover stands on
+# the lane beside the bay (seen in the simulator on 2026-12-10 with park_nose_in: goal succeeded,
+# no recovery, the rover on the lane 0.39 m and 90 deg from its target). How
+# (ackermann_nav2_bringup): a session with a course drives every NavigateToPose goal with the lane
+# tree (navigate_to_pose_on_lanes_reversible.xml); there is no free-space tree for it. The route
+# graph holds the lanes and junction connectors only, no bays. Route (the route graph, as
+# ComputeRoute): loop/F0 -> J1/through_left -> cross/F0 -> J2/side_left -> loop/F4, 8.3 m, to the lane
+# node nearest the goal. EndPathAtGoal then ends the path on the lane at the goal's projection
+# (park_P1's base_link is 0.36 m from the outer lane's centre, within its max_goal_offset_m
+# 0.5 m), heading along the lane as the goal does. The controller's goal checker
+# (lane_goal_checker, 0.10 m, 0.35 rad) judges the rover against that path end, not the goal (my
+# reading of Nav2's controller server), so the goal succeeds there. Expected today: goal PASS
+# (wrongly), stop_error FAIL (across 0.36 m). A parallel park reverses into the bay, so
+# backward_m is not judged here.
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule).
+format: 1
+name: park_parallel
+description: >
+  Drive from the start into parallel bay P1. Today the stack drives goals along the lanes only:
+  the rover stops on the lane beside the bay and Nav2 reports the goal as reached, so this
+  scenario is expected to FAIL on the stop error until parking is built.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: any       # no box on the course
+init:
+  position: {place: start}
+story:
+  - act: into_bay_P1
+    # park_P1: base_link at course (-0.19, 2.56), heading -x along the lane (bay P1: x -0.600 to
+    # 0.050, y 2.40 to 2.72; the footprint centred in it).
+    action: {acquire_position: {place: park_P1}}
+    # Safety stop (sim s): the 8.3 m route at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 28 s; a stack that does not report the goal as reached beside
+    # the bay retries 6 times (10 s of the progress checker each, and a 5 s wait or a 0.30 m
+    # back-up at 0.15 m/s): about 140 s; 300 s.
+    timeout_s: 300
+    expect:
+      goal: succeeded
+      # Geometry of the parallel bays (course file): 0.17 m each end, 0.073 m each side of the
+      # rover's outline; the outline leaves the bay at a heading error of 19.2 deg (turned about
+      # base_link, no offset; scen_geometry.py of step 8).
+      stop_error:
+        along_m: 0.17      # geometry: room at each end of the bay (above)
+        across_m: 0.073    # geometry: room at each side of the bay (above)
+        yaw_deg: 19        # geometry: the outline inside the bay (above), rounded down
+expect:
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

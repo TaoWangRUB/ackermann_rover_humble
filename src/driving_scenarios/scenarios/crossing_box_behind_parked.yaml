@@ -1,0 +1,108 @@
+# A walker steps out from behind a parked van: as crossing_box_nearside, but the walker stands
+# hidden behind a box (a van) parked in bay P1 and becomes visible only when it steps out.
+# The rover must stop for it in its lane and drive on once it has passed. Taken from Euro NCAP
+# CPNCO (car-to-pedestrian, nearside child behind an obstruction) and CARLA leaderboard scenario
+# 18 (a pedestrian emerging from behind a parked vehicle); this file is not those tests.
+#
+# Scale (the lead's choice): the hall course is about 1:9 of a road (lane 0.40 m against
+# 3.5 m) with times kept equal, so speeds are divided by 9: the rover's 2.0 m/s stands for
+# about 65 km/h, the walker's 0.15 m/s for 5 km/h. Heights are not scaled (both boxes reach
+# above the depth scan's plane, 0.221 m).
+# The rover starts on the east half circle (place check_one_b, road s 6.64): from there the only
+# route to its goal is the outer lane (route graph, as ComputeRoute: loop/F2 -> loop/F3 ->
+# loop/F4, 13.6 m); from the start place the route would take the cross road and pass the
+# crossing before a trigger timed on the half circle (seen in the simulator on 2026-12-10). The
+# rover reaches 1.48 m/s on the half circle after 0.37 m, and 2.0 m/s 0.30 m after it (road s
+# 11.58), 0.80 m before it is 2.0 m from the crossing point.
+# Designed numbers (scen_v2.py of step 8, the rover by the simulator profile; a ray cast of
+# the depth scan: +-40 deg, 640 rays, camera 0.198 m ahead of base_link, marks up to 2.5 m): the
+# van stands at P1's centre (x -0.525 to -0.025, inner face y 2.46); the walker 0.02 m west of
+# it at course (-0.595, 2.56), its near face 0.05 m behind the van's inner face line. It enters
+# the band the costmap circle sweeps (y 2.42) 0.6 s after its start. The trigger is 5.07 m of
+# the rover's path (road s 11.24, end of the half circle, 1.48 m/s): 0.6 s later the rover is
+# 2.0 m before the crossing point (road s 12.38, 6.20 m of path) at 2.0 m/s. The walker is first
+# seen 0.28 s after its start, when its near face is past the van's (y 2.468), with base_link
+# 2.64 m before the crossing point (x); without the van the standing walker would be in view from
+# 2.72 m.
+# Why the 2.0 m design is expected to stop: the layer expected to brake first is the collision
+# monitor. Its approach polygon projects the commanded motion for time_before_collision 1.2 s,
+# about 2.4 m at 2.0 m/s. Measured on 2026-12-10 in the timing step's reaction test (a box
+# appearing 1.4 to 2.0 m ahead at 2.0 m/s, 18 runs): the monitor acted first in 15 of 18, the
+# rover stood 1.00 to 1.64 m after the box appeared, and no run hit it. The lane controller's
+# profile alone would need 2.10 m to the circle's contact (see crossing_box_nearside), more than
+# the 1.73 m left when the walker enters the band.
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule).
+format: 1
+name: crossing_box_behind_parked
+description: >
+  A 0.50 x 0.20 x 0.30 m box, a van, is parked in bay P1. A 0.10 x 0.10 x 0.30 m box, a
+  walker, steps out from behind it and crosses the top straight to the infield at 0.15 m/s,
+  timed to enter the rover's path when the rover, coming round the east half circle, is 2 m away
+  at its top speed. The rover must stop for it in its lane and drive on once it has passed.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: false     # the rover stops for the walker; it must not go round it
+entities:
+  - id: van
+    box: {length_m: 0.50, width_m: 0.20, height_m: 0.30}
+    # Course (-0.275, 2.56), the centre of bay P1 (x -0.600 to 0.050, y 2.40 to 2.72), along
+    # the lane.
+    position: {course: {x: -0.275, y: 2.56, yaw_deg: 180.0}}
+    yaw_deg: 0.0
+    added: init
+  - id: walker
+    box: {length_m: 0.10, width_m: 0.10, height_m: 0.30}
+    # Course (-0.595, 2.56): 0.02 m west of the van's west end (-0.525 - 0.02 - 0.05), hidden
+    # behind it from the approaching rover.
+    position: {course: {x: -0.595, y: 2.56, yaw_deg: 0.0}}
+    keep_yaw: true         # a walker faces where it goes; a box need not turn
+    added: init
+init:
+  # Course (4.11, -1.50) on the east half circle, heading 47 deg (outer lane, road s 6.64).
+  position: {place: check_one_b}
+story:
+  - act: past_the_walker
+    # Course (-4.70, 0.00), the middle of the west half circle (road s 19.4248), so the rover is
+    # at its top speed at the crossing (a goal at goal_bays would brake there).
+    action: {acquire_position: {lane: {road: loop, lane: forward, s: 19.4248}}}
+    events:
+      # 5.07 m of path (above); the walker crosses to course (-0.595, 1.40), 0.2 m inside the
+      # inner edge line of the backward lane (y 1.60), in 7.7 s.
+      - event: walker_steps_out
+        start_trigger: [[{traveled_distance: 5.07}]]
+        action:
+          move_entity:
+            entity: walker
+            path: [{course: {x: -0.595, y: 1.40, yaw_deg: 0.0}}]
+            speed_mps: 0.15
+    # Safety stop (sim s): the 13.6 m route at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 45 s, plus the wait for the walker (7.7 s); 180 s as
+    # stop_for_box.
+    timeout_s: 180
+    expect:
+      # Lead's own rule, the floor of stop_for_box: the designed obstacle stop leaves 0.20 m
+      # (obstacle_stop_margin_m 0.15 m before the costmap footprint's contact, the footprint the
+      # body's outline grown by footprint_padding 0.05 m); 0.15 m for what the design does not
+      # model.
+      min_clearance_m: 0.05
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+      backward_m: 0.02     # lead's own rule: a forward drive does not reverse
+      # The rover stops in its lane: the outline's corners between the lines.
+      corner_offset:
+        lane: {road: loop, lane: forward}
+        from_s: 6.64       # the init place check_one_b
+        to_s: 19.4248      # the goal
+        left_max_m: 0.19   # geometry: the centre line's inner face (0.20 - 0.01)
+        right_max_m: 0.19  # geometry: the inner face of the lane's right edge line (0.20 - 0.01)
+expect:
+  backward_m: 0.02         # lead's own rule: a forward drive does not reverse
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

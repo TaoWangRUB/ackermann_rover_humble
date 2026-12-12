@@ -49,13 +49,22 @@
 # ── PWM Actuator Mapping (MAIN outputs) ─────────────────────────────────────
 # MAIN OUT 1 → Throttle (Motor 1)
 #
-# PX4 "Throttle" output maps [-1, 1] → [PWM_MIN, PWM_MAX].
+# CA_R_REV=1 marks Motor 1 as reversible, so PX4's "Throttle" output maps
+# [-1, 1] linearly onto [PWM_MIN, PWM_MAX]. Both ESC profiles below rely on it.
+# It is also the airframe 51000 default; set here so --verify-only checks it.
 # rover_manual_mode remaps cmd_vel to this range based on bidirectional_esc param.
-# PWM values are selected by upload_params.sh --reversible-drive flag:
-#   Unidirectional (default): MIN=DIS=1000 so throttle -1 → ESC stop
-#   Bidirectional:            MIN=1100, center (1500) = ESC stop
+#
+# PWM_MAIN_MIN1, PWM_MAIN_MAX1 and PWM_MAIN_DIS1 depend on the ESC, so they are
+# not in this file: upload_params.sh adds them (--reversible-drive flag):
+#   Unidirectional (default): MIN=DIS=1000, MAX=2000 so throttle -1 → ESC stop
+#   Bidirectional:            MIN=1100, MAX=1900, DIS=1500, center = ESC stop
+# PWM_MAIN_DIS1 is also the output on disarm, E-STOP and failsafe
+# (PWM_MAIN_FAIL1 left at -1), so it must be the ESC's stop value. A value below
+# the stop point drives a reversible ESC backward while the rover is disarmed
+# (seen on the rover on 2026-11-14). When loading this file through QGC, set
+# the three values by hand for your ESC.
+1	1	CA_R_REV	1	6
 1	1	PWM_MAIN_FUNC1	101	6
-1	1	PWM_MAIN_DIS1	1000	6
 
 # MAIN OUT 2 → Steering (Servo 1)
 1	1	PWM_MAIN_FUNC2	201	6
@@ -100,23 +109,46 @@
 # TELEM2 baud rate: 921600 for DDS throughput
 1	1	SER_TEL2_BAUD	921600	6
 
-# UXRCE_DDS_FLCTRL: enable CRTSCTS hardware flow control on the XRCE UART.
-# Without this, 4 simultaneous arming_check_reply bursts overflow CH340G's
-# small RX FIFO at 921600 baud → ~8% reply loss → PX4 flags slots invalid
-# and modes age out of QGC. Requires RTS/CTS to be physically wired on
-# TELEM2 (pins 4=CTS, 5=RTS) and the MicroXRCEAgent to also set CRTSCTS.
-# Reboot required to take effect. See Auterion/px4-ros2-interface-lib#165.
-1	1	UXRCE_DDS_FLCTRL	1	1
+# UXRCE_DDS_FLCTRL: CRTSCTS hardware flow control on the XRCE UART: off, as on
+# the rover. It only matters when several rover modes register at once: their
+# arming_check_reply bursts overflow the UART at 921600 baud, PX4 flags the
+# slots invalid and the modes age out of QGC (Auterion/px4-ros2-interface-lib#165).
+# The rover session registers one mode. Turning it on needs RTS/CTS wired
+# through on TELEM2 (pins 4=CTS, 5=RTS) and the MicroXRCEAgent opening the port
+# with CRTSCTS; otherwise PX4 waits for CTS and the link stalls. With the CH340
+# adapter it barely helped (7.9% -> 5.6% loss); an FT232 with CRTSCTS removed
+# the loss. Reboot required to take effect.
+1	1	UXRCE_DDS_FLCTRL	0	6
 
 # ── RAM Saving (Cube Black has only 231 KB) ─────────────────────────────────
 # Disable GPS serial port — module never starts, frees ~6 KB
 1	1	GPS_1_CONFIG	0	6
 
-# Disable TELEM1 MAVLink — only USB MAVLink needed, frees ~17 KB
+# Disable MAVLink instance 0 (TELEM1, /dev/ttyS1) — nobody connects to it.
+# Frees ~17 KB RAM. USB MAVLink (instance 2) is unaffected.
+# NOTE: MAV_1_CONFIG is already 0 by default (MAVLink instance 1 unused).
+1	1	MAV_0_CONFIG	0	6
 1	1	MAV_1_CONFIG	0	6
 
-# Disable SD logger at boot — no SD card, saves RAM + CPU
-1	1	SDLOG_BACKEND	0	6
+# ── SD Card Logging ─────────────────────────────────────────────────────────
+# SDLOG_BACKEND: 0=disabled, 1=SD card, 2=MAVLink.
+# SD card logging enabled for post-flight analysis (uses ~6 KB RAM when armed).
+1	1	SDLOG_BACKEND	1	6
+
+# SDLOG_MODE: 0=log when armed, 1=from boot until disarm, 2=boot to shutdown.
+# Armed-only minimises wear and RAM consumption.
+1	1	SDLOG_MODE	0	6
+
+# SDLOG_PROFILE: bitmask controlling which topic groups are logged.
+#   bit 0 (1) = Default set (attitude, position, RC, battery, system)
+#   bit 1 (2) = Estimator replay
+#   bit 2 (4) = High rate (IMU, gyro, accel at full speed)
+#   bit 3 (8) = Debug topics
+#   bit 4 (16) = Sensor comparison
+#   bit 5 (32) = GPS satellite info
+#   bit 6 (64) = Raw sensor data
+# Use 1 (default) for standard flight review; add 2 for EKF diagnostics.
+1	1	SDLOG_PROFILE	1	6
 
 # ── USB CDC MAVLink autostart ────────────────────────────────────────────────
 # Keep USB MAVLink available without requiring QGroundControl to first trigger
@@ -127,12 +159,52 @@
 # USB_MAV_MODE: 2 = onboard MAVLink mode for the USB CDC link.
 1	1	USB_MAV_MODE	2	6
 
+# ── Battery (4S LiPo, analog power module on POWER1) ────────────────────────
+# BAT1_N_CELLS: the rover runs a 4S pack.
+1	1	BAT1_N_CELLS	4	6
+
+# BAT1_V_DIV: voltage divider of the rover's power module. The fmu-v3 default
+# (10.178, for the 3DR-style module) read 8.07 V while the PDM showed 14.7 V:
+# 10.178 x 14.7 / 8.07 = 18.54 (2026-11-14). Recheck with a multimeter.
+# BAT1_A_PER_V is still the fmu-v3 default; current is not calibrated.
+1	1	BAT1_V_DIV	18.54	9
+
 # ── Safety ───────────────────────────────────────────────────────────────────
-# RC + MAVLink joystick (companion computer + RC transmitter)
+# RC + MAVLink joystick (companion computer + RC transmitter).
+# Don't use 4 here: that is the SITL setting (start_px4_sitl.sh) and makes PX4
+# ignore the RC transmitter completely, including the kill switch.
 1	1	COM_RC_IN_MODE	3	6
 
-# Disable manual RC loss failsafe (no RC transmitter on rover)
-1	1	COM_RCL_EXCEPT	4	6
+# RC-loss exceptions (bitmask): 4 = Offboard + 8 = External Mode. Losing the
+# RC link does not interrupt the Jetson / Control Center driving through the
+# external mode RoverManual (user's choice, 2026-11-15). In PX4's own modes
+# (Manual, Hold) RC loss still triggers NAV_RCL_ACT (Hold). Hold needs a global
+# position, which the rover only has once an EKF origin is set; without it PX4
+# falls back to Land: stop, then "Disarmed by landing" (tested 2026-11-15).
+1	1	COM_RCL_EXCEPT	12	6
+
+# RC switches (TBS Tango 2 -> Crossfire Nano RX S.BUS -> RC IN, 2026-11-15).
+# ch6 = arm switch, ch8 = mode switch (Manual / External Mode 1 = RoverManual /
+# Hold); those come from the QGC radio setup. ch7 is the kill switch (up = kill:
+# outputs go to the disarmed value, auto-disarm after COM_KILL_DISARM s). The
+# rover never uses Offboard, so ch7 no longer selects it: that switch would pull
+# PX4 out of RoverManual while the Control Center drives.
+1	1	RC_MAP_KILL_SW	7	6
+1	1	RC_MAP_OFFB_SW	0	6
+
+# RC sticks: throttle on the right stick's up/down axis (ch2), which springs
+# back to the middle. The Tango 2's left stick (ch3, the usual throttle) does
+# not spring back, and with this ESC (stop at mid PWM, CA_R_REV 1) its bottom
+# position is full reverse once armed in Manual (found 2026-11-15). Now
+# releasing the stick means stop, and arming happens with the throttle at
+# stop. Steering stays on the right stick's left/right axis (ch1, roll), so
+# Manual drives with the right stick alone. Pitch moves to ch3: the rover
+# modes do not use it, and every stick function stays mapped. ch2 calibration
+# from the QGC radio setup: min 983, trim 1497, max 2005, not reversed, so the
+# centred stick gives throttle 0 (user's choice, 2026-11-22).
+1	1	RC_MAP_THROTTLE	2	6
+1	1	RC_MAP_PITCH	3	6
+1	1	RC_MAP_ROLL	1	6
 
 # ── Speed Controller Tuning (defaults — tune on real HW) ────────────────────
 # These are PX4 firmware defaults for the rover; listed here for reference.

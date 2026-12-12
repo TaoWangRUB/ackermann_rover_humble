@@ -5,7 +5,13 @@ import time
 from typing import Any
 
 import paho.mqtt.client as paho
+try:
+    from paho.mqtt.enums import CallbackAPIVersion
+    _PAHO_V2 = True
+except ImportError:
+    _PAHO_V2 = False
 
+from cc.ego import EGO_COSTMAP_TOPIC, EGO_SEMANTIC_MAP_TOPIC, EGO_TOPIC
 from cc.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
@@ -30,7 +36,14 @@ class MQTTReceiver:
         self._reconnect_max = cfg.get("reconnect_max_s", 30)
         self._subscriptions = cfg.get("subscriptions", [])
 
-        self._client = paho.Client(client_id=self._client_id, protocol=paho.MQTTv311)
+        if _PAHO_V2:
+            self._client = paho.Client(
+                callback_api_version=CallbackAPIVersion.VERSION1,
+                client_id=self._client_id,
+                protocol=paho.MQTTv311,
+            )
+        else:
+            self._client = paho.Client(client_id=self._client_id, protocol=paho.MQTTv311)
         self._client.on_connect = self._on_connect
         self._client.on_disconnect = self._on_disconnect
         self._client.on_message = self._on_message
@@ -88,11 +101,17 @@ class MQTTReceiver:
         delay = self._backoff
         self._backoff = min(self._backoff * 2, self._reconnect_max)
         logger.info("Reconnecting in %ds", delay)
+        if self._loop:
+            self._loop.call_later(delay, self._try_reconnect)
+        else:
+            self._try_reconnect()
+
+    def _try_reconnect(self) -> None:
         try:
-            time.sleep(0.1)  # small delay before retry
             self._client.reconnect()
         except Exception:
             logger.warning("Reconnect failed, next attempt in %ds", self._backoff)
+            self._schedule_reconnect()
 
     def _on_message(self, client: Any, userdata: Any, msg: paho.MQTTMessage) -> None:
         if not self._loop or pb is None:
@@ -116,11 +135,40 @@ class MQTTReceiver:
                 asyncio.run_coroutine_threadsafe(
                     self._bus.emit("evt.health.jetson", data=health.jetson), self._loop)
 
+            elif topic == EGO_TOPIC:
+                # Motion state for the ego view; comes under rover/health/#,
+                # which every Control Center config subscribes to.
+                ego = pb.EgoState()
+                ego.ParseFromString(payload)
+                asyncio.run_coroutine_threadsafe(
+                    self._bus.emit("evt.ego", data=ego), self._loop)
+
+            elif topic == EGO_COSTMAP_TOPIC:
+                # The costmap around the rover, for the ego view.
+                costmap = pb.EgoCostmap()
+                costmap.ParseFromString(payload)
+                asyncio.run_coroutine_threadsafe(
+                    self._bus.emit("evt.ego_costmap", data=costmap), self._loop)
+
+            elif topic == EGO_SEMANTIC_MAP_TOPIC:
+                # What the rover was given about the place it drives in (a
+                # course's lanes, bays, markers), for the ego view.
+                semantic_map = pb.EgoSemanticMap()
+                semantic_map.ParseFromString(payload)
+                asyncio.run_coroutine_threadsafe(
+                    self._bus.emit("evt.ego_semantic_map", data=semantic_map), self._loop)
+
             elif topic == "rover/alerts":
                 health = pb.RoverHealth()
                 health.ParseFromString(payload)
                 asyncio.run_coroutine_threadsafe(
                     self._bus.emit("evt.alert", data=health), self._loop)
+
+            elif topic == "rover/health/px4_hw":
+                import json as _json
+                hw = _json.loads(payload)
+                asyncio.run_coroutine_threadsafe(
+                    self._bus.emit("evt.px4_hw", data=hw), self._loop)
 
             elif topic == "rover/cmd/ack":
                 ack = pb.CommandAck()

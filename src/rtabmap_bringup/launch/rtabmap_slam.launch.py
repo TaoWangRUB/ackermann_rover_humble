@@ -187,6 +187,17 @@ ARGUMENTS = [
         'depth_camera_info_topic', default_value='/l515/camera_info',
         description='imu topic from sensor'),
 
+    DeclareLaunchArgument(
+        'scan_frame', default_value='ackermann/base_link',
+        description='frame_id of /scan (depthimage_to_laserscan output_frame). That node takes the '
+                    'ranges in the depth camera\'s horizontal image plane and only writes this name '
+                    'into the message, so it must be the level body frame of the camera that took '
+                    'the depth image: origin at the camera, x forward (e.g. d435i_depth_frame in '
+                    'simulation, d435i_color_frame on the rover with depth aligned to colour). '
+                    'robot_bringup derives it from depth_camera. The default ackermann/base_link is '
+                    'the old labelling (every scan point drawn as if the camera sat at base_link) '
+                    'and stays only for callers that do not pass it.'),
+
     # odom_tf_relay — re-express an external odom source into ackermann/base_link
     DeclareLaunchArgument(
         'enable_odom_relay', default_value='false',
@@ -219,6 +230,12 @@ ARGUMENTS = [
                     'at the cost of ~3-4x fewer closures. Auto-applied by '
                     'start_jetson_session.sh.'),
 
+    DeclareLaunchArgument(
+        'marker_params_file', default_value=EMPTY_PARAMS_FILE,
+        description='RTAB-Map marker detection settings generated from a course '
+                    '(robot_bringup course:=...; see course_map). The default is the '
+                    'empty stub: no marker detection, no parameter changes. Merged '
+                    'before extra_rtabmap_params_file, so per-run overrides still win.'),
     DeclareLaunchArgument(
         'extra_rtabmap_params_file', default_value=EMPTY_PARAMS_FILE,
         description='Optional path to a YAML file with extra RTAB-Map parameters '
@@ -556,6 +573,7 @@ def generate_launch_description() -> LaunchDescription:
     ])
 
     extra_params_file = LaunchConfiguration('extra_rtabmap_params_file')
+    marker_params_file = LaunchConfiguration('marker_params_file')
 
     # When jetson_profile=true, load jetson_profile.yaml; otherwise use the
     # empty stub. Both are valid file paths so launch_ros doesn't choke. Order
@@ -570,6 +588,7 @@ def generate_launch_description() -> LaunchDescription:
     slam_common_params = [rtabmap_parameters, shared_parameters,
                           {'Mem/IncrementalMemory': 'True'},
                           jetson_profile_file,
+                          marker_params_file,
                           extra_params_file]
 
     # rtabmap binary's --udebug enables UDEBUG output via utilite. Each variant
@@ -621,7 +640,7 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[rtabmap_parameters, shared_parameters, {
             'Mem/IncrementalMemory': 'False',
             'Mem/InitWMWithAllNodes': 'True'
-        }, jetson_profile_file, extra_params_file],
+        }, jetson_profile_file, marker_params_file, extra_params_file],
         remappings=consumer_remappings,
     )
 
@@ -634,6 +653,10 @@ def generate_launch_description() -> LaunchDescription:
         remappings=consumer_remappings,
     )
 
+    # output_frame is only a label: the ranges and angles are measured from the camera, so it
+    # must be the camera's level body frame (scan_frame), not base_link. Labelled base_link, the
+    # costmaps drew every point 0.20 m behind where the camera saw it, which on the half circles
+    # pulled the marker plates outside the curve into the lane (false obstacle stops).
     depth_to_scan = Node(
         condition=IfCondition(vision),
         package='depthimage_to_laserscan',
@@ -643,7 +666,7 @@ def generate_launch_description() -> LaunchDescription:
             'scan_height': 10,
             'range_min': 0.1,
             'range_max': 20.0,
-            'output_frame': 'ackermann/base_link',
+            'output_frame': LaunchConfiguration('scan_frame'),
             'angle_min': -3.1415,
             'angle_max': 3.1415,
             'angle_increment': 0.0087,

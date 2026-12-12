@@ -1,0 +1,119 @@
+# Lane borrowing on, both lanes blocked on the top straight, then the oncoming lane clears: the
+# rover waits in its own lane where a pass can still start (add-lane-borrow-pass D18: with the own
+# lane blocked and no pass possible, it stops borrow_wait_gap_m 0.85 m before the costmap
+# footprint's contact instead of driving up to the boxes), and once the oncoming box has been
+# taken away it passes the box through the oncoming lane from there, from standstill, and is back in its
+# lane before its goal, without a back-up. Before D18 the rover drove up to the boxes (0.20 m),
+# and from there no pass fits (it needs about 1.1 m before the box from standstill): the goal was
+# lost, or a 1 m back-up was needed. Route and box place as pass_box_on_straight (the cross road,
+# J2's left turn, the top straight; seen in the simulator on 2026-12-10): loop/F0 ->
+# J1/through_left -> cross/F0 -> J2/side_left -> loop/F4, 14.1 m.
+# On the top straight, not the east half circle: with the view rule (D17, on with lane borrowing)
+# the space beside the own box that the oncoming box hid is outside the camera's view from the
+# wait point on the forward lane's half circle (a left curve), and the rover then waits at the lane
+# edge for good (closed loop of add-lane-borrow-pass, design D18). In the closed loop on a
+# straight: 12 of 12 pass from the wait point at the simulator's profile, with and without the
+# camera model and the view rule. The approach out of J2's turn with two boxes was not modelled.
+# Limits: where each comes from is said beside it (geometry, a parameter or design value of
+# the stack, or the lead's own rule). Positions are computed from the course geometry
+# (course_map.geometry; the top straight is x = 13.783 - s).
+format: 1
+name: both_lanes_blocked_then_clear
+description: >
+  Two 0.20 x 0.20 x 0.30 m boxes stand side by side on both lanes of the top straight after
+  junction J2. With lane borrowing on, the rover must stop before them in its own lane where a
+  pass can still start; once it has stood 5 s the box in the oncoming lane is taken away, and
+  the rover must pass the remaining box through the oncoming lane from there and be back in its
+  own lane before its goal on the west half circle, without backing up.
+course: hall
+session:
+  lane_controller: frenet
+  course_markers: any
+  speed_profile: sim     # general driving in the simulator: lane goals up to 2.0 m/s
+  lane_borrow: true      # FollowLane.lane_borrow (start_sim_session.sh --lane-borrow)
+entities:
+  # Course (-2.02, 2.20) and (-2.02, 2.60), road s 15.8 on both lanes, as pass_box_on_straight's
+  # box: 2.1 m of road after J2's no-borrow zone and its margin (road s 13.98). The box's near
+  # face at road s 15.70; the costmap footprint's contact 0.287 m (its padded front) before it,
+  # s 15.41; the wait point 0.85 m before that, base_link at road s 14.56 (closed loop on a
+  # straight, simulator profile: base_link 1.12-1.14 m before the near face). Borrowing is allowed
+  # from there over the controller's checked length (2.2 m, to s 16.76), as D18 asks.
+  - id: box_own
+    box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
+    position: {lane: {road: loop, lane: forward, s: 15.8, offset: 0.0}}
+    yaw_deg: 0.0
+    added: init
+  - id: box_oncoming
+    box: {length_m: 0.20, width_m: 0.20, height_m: 0.30}
+    position: {lane: {road: loop, lane: backward, s: 15.8, offset: 0.0}}
+    yaw_deg: 0.0
+    added: init
+init:
+  position: {place: start}
+story:
+  - act: wait_then_pass
+    # Course (-4.70, 0.00), the middle of the west half circle (road s 19.4248), as
+    # pass_box_on_straight; its last metre (no_borrow_before_path_end_m 1.0 m) starts at road s
+    # 18.52, 2.72 road m after the box.
+    action: {acquire_position: {lane: {road: loop, lane: forward, s: 19.4248}}}
+    events:
+      # The oncoming box goes once the rover has stood 5 s (the brief's "some seconds"; longer
+      # than the borrow confirmation's 1.0 s, so the wait is no confirmation artefact); the 7 m
+      # make sure that is the stop before the boxes (geometry: the wait point comes after about
+      # 9.1 m of the 14.1 m route, past J2's turn; the rover also stands at the act's start).
+      - event: oncoming_box_taken_away
+        start_trigger: [[{traveled_distance: 7.0}, {stand_still: 5.0}]]
+        action: {delete_entity: box_oncoming}
+    # Safety stop (sim s): the 14.1 m route at the controller's lowest driving speed (FollowLane
+    # min_speed_mps 0.30 m/s) is 47 s, plus the wait (5 s) and the slower pass; 180 s as
+    # pass_box_on_straight.
+    timeout_s: 180
+    expect:
+      goal: succeeded
+      stop_error:
+        along_m: 0.10      # stack: lane_goal_checker xy_goal_tolerance 0.10 m
+        across_m: 0.089    # geometry: body between the lane's lines in the 2.0 m curves
+        yaw_deg: 20        # stack: lane_goal_checker yaw_goal_tolerance 0.35 rad
+      # Lead's own rule, the floor of pass_box_on_arc: beside the box the plan keeps the body
+      # 0.15 m from the box's cells (pass_clearance_m 0.10 m beyond the footprint, itself 0.05 m
+      # beyond the body); to both boxes.
+      min_clearance_m: 0.05
+      # At the wait point: borrow_wait_gap_m 0.85 m before the footprint's contact, 0.90 m from
+      # the body's front to the box; lead's own rule: plus one 0.05 m cell (a larger gap means
+      # the stack sees the box nearer than it is). Taken in the sample at which the oncoming box
+      # goes: by its trigger the rover has stood 5 s.
+      clearance_at:
+        event: oncoming_box_taken_away
+        max_m: 0.95        # lead's own rule (above)
+      # The pass from the wait point, without a back-up (Nav2's BackUp would drive 0.30 m
+      # backwards): lead's own rule, a forward drive does not reverse.
+      backward_m: 0.02
+      corner_offset:
+        # Stood in its lane while waiting: from where the J2 connector joins the outer lane
+        # (road s 13.683, J2's split; before it this lane's stretch would read the turn as
+        # offsets, see pass_box_on_straight) to the wait point (base_link at about road s 14.56,
+        # above) and 0.04 m beyond it (a wait point that moves on by a cell of the box's picture
+        # is followed; the move out's first 0.04 m do not take a corner across the line).
+        - lane: {road: loop, lane: forward}
+          from_s: 13.70      # J2's split (above)
+          to_s: 14.60        # the wait point and 0.04 m (above)
+          left_max_m: 0.19    # geometry: the centre line's inner face (0.20 - 0.01)
+          right_max_m: 0.19   # geometry: the inner face of the lane's right edge line (0.20 - 0.01)
+        # The pass: on the road (the inner face of the oncoming lane's outer edge line, 0.40 +
+        # 0.20 - 0.01 = 0.59 m, geometry; the closed loop's passes from the wait point up to
+        # 0.536 m at this profile on a straight).
+        - lane: {road: loop, lane: forward}
+          from_s: 13.70      # J2's split (above)
+          to_s: 19.4248    # the goal
+          left_max_m: 0.59
+          right_max_m: 0.19   # geometry: the inner face of the lane's right edge line
+        # Back in the own lane: the path's last metre (no_borrow_before_path_end_m 1.0 m; 0.909
+        # road m before the goal on the r 2.2 half circle).
+        - lane: {road: loop, lane: forward}
+          from_s: 18.52
+          to_s: 19.4248    # the goal
+          left_max_m: 0.19    # geometry: the centre line's inner face (0.20 - 0.01)
+expect:
+  backward_m: 0.02         # lead's own rule: a forward drive does not reverse
+  position_state: confirmed   # stack: lane goals need a confirmed position (add-lane-goal-rules)
+  tilt_deg: 5              # lead's own rule: the hall floor is flat (the runner's upright check)

@@ -5,11 +5,11 @@ owner: system_team
 agent: Copilot
 last_updated: 2026-02-19
 doc_type: context
-ros_distro: humble
+ros_distro: jazzy
 ---
 ## Overview
 
-Ackermann autonomous rover using ROS 2 Humble.
+Ackermann autonomous rover using ROS 2 Jazzy.
 
 ## Reference Projects
 

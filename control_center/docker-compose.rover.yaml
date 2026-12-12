@@ -1,0 +1,104 @@
+# Override for running the Control Center stack on the rover itself (Jetson
+# Xavier NX), next to the robot stack. Used on top of docker-compose.yaml:
+#
+#   ROVER_CC_CONFIG_DIR=/etc/rover-control-center \
+#   docker compose -f docker-compose.yaml -f docker-compose.rover.yaml ps
+#
+# Installed and started by scripts/install_rover_control_center.sh (systemd
+# unit rover-control-center.service). Do not `up` it by hand before the
+# installer has written the configuration directory: Docker would create the
+# missing paths as empty directories.
+#
+# What it changes against docker-compose.yaml:
+# - Project name rover-control-center: containers rover-control-center-*-1,
+#   volumes rover-control-center_*, apart from a development stack.
+# - Configuration comes from ROVER_CC_CONFIG_DIR (default
+#   /etc/rover-control-center), which the installer generates, so the tracked
+#   files in ./config stay as they are. Compose replaces a volume of the base
+#   file when the override mounts something at the same path in the container.
+# - The Control Center image is built from Dockerfile.prebuilt (no Node stage)
+#   under a fixed name. Nothing is ever pulled at start: the installer pulls
+#   the two upstream images once and builds the third with `docker build`,
+#   because `docker compose build` needs a newer buildx than the Xavier has.
+#   A boot without internet then starts exactly what was installed.
+# - InfluxDB listens on localhost only and keeps a limited history.
+# - Container logs are capped, so they cannot fill the disk either.
+# - Lower CPU weight and a memory cap per container: the robot stack (about 5
+#   of 6 cores in use) wins when the CPU is short, and a runaway container
+#   cannot take the memory the robot stack needs.
+
+name: rover-control-center
+
+x-rover-logging: &rover-logging
+  driver: json-file
+  options:
+    # Docker's default keeps every log line for ever. 3 x 10 MB per container.
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mosquitto:
+    volumes:
+      # Read-only: the broker never writes its configuration, and the image's
+      # entrypoint (chown -R /mosquitto) can then not change the owner of a
+      # file on the host.
+      - ${ROVER_CC_CONFIG_DIR:-/etc/rover-control-center}/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    pull_policy: never
+    # unless-stopped (as in the base file, repeated here on purpose): Docker
+    # restarts a container that crashed, but not one that was stopped. The
+    # systemd unit stops the stack at shutdown and starts it at boot, so
+    # whether the stack runs after a reboot is decided in one place
+    # (`systemctl enable|disable rover-control-center`). `always` would start
+    # it at boot even with the unit disabled.
+    restart: unless-stopped
+    # Docker's default weight is 1024; the robot's dev container keeps that.
+    cpu_shares: 256
+    mem_limit: 128m
+    logging: *rover-logging
+
+  influxdb:
+    environment:
+      # Only the Control Center on this machine reads and writes it (the
+      # token in docker-compose.yaml is a development token). One exception
+      # the image does not let us close: on its very first start (empty
+      # volume) the entrypoint runs a setup server on port 9999 of every
+      # address for a few seconds (INFLUXD_INIT_PORT, bound as ":PORT"); the
+      # database is empty then.
+      INFLUXD_HTTP_BIND_ADDRESS: "127.0.0.1:8086"
+      # History kept on the rover, default 14 days; InfluxDB deletes older
+      # data by itself (a whole day at a time). InfluxDB has no size limit, so
+      # this is what keeps the database from filling the disk: the size is
+      # write rate x retention. About 50 values a second arrive (health at
+      # 2 Hz with ~25 fields, PX4 load every 2 s), an estimated 10 to 40 MB a
+      # day after compression, so 14 days stay well under 1 GB on a disk with
+      # about 13 GB free that the bag recorder and the journal also use.
+      # Long-term history belongs to the Control Center at home
+      # (--mirror-host). This value only takes effect when the database is
+      # created; the installer (--retention, written to stack.env) also sets
+      # it on an existing database.
+      DOCKER_INFLUXDB_INIT_RETENTION: "${ROVER_CC_INFLUX_RETENTION:-14d}"
+      # No usage reports to InfluxData: the rover is often offline or on a
+      # phone's metered connection.
+      INFLUXD_REPORTING_DISABLED: "true"
+    pull_policy: never
+    restart: unless-stopped
+    cpu_shares: 256
+    # InfluxDB uses a few hundred MB at this write rate; the cap only stops a
+    # runaway compaction from taking the robot stack's memory (6.8 GB, about
+    # 4.4 GB free). If it is hit, the container restarts; data on disk stays.
+    mem_limit: 1g
+    logging: *rover-logging
+
+  control_center:
+    image: rover-control-center:prebuilt
+    # The image exists only on this machine: a missing image is an error to
+    # fix with the installer, not something to look for on Docker Hub.
+    pull_policy: never
+    build:
+      dockerfile: Dockerfile.prebuilt
+    volumes:
+      - ${ROVER_CC_CONFIG_DIR:-/etc/rover-control-center}:/app/config:ro
+    restart: unless-stopped
+    cpu_shares: 256
+    mem_limit: 512m
+    logging: *rover-logging

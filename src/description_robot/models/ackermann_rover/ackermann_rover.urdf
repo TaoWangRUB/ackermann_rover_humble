@@ -114,12 +114,19 @@
     <limit lower="-1e16" upper="1e16" effort="100" velocity="100"/>
     <dynamics damping="0.0" friction="0.0"/>
   </joint>
+  <!-- Steering joints with a hobby servo speed, 5 rad/s at the wheel (velocity
+       limit here). Lead's
+       estimate of 2026-12-11, not measured on the rover, 0.13 s per 60 deg
+       at the horn (Power HD-1810MG datasheet 0.16 s at 4.8 V and 0.13 s at
+       6.0 V; Traxxas 2080 0.11 s; EMAX ES08MA II 0.12 or 0.10 s) = 8.1 rad/s,
+       times 0.76 for the linkage (horn about +-45 deg to wheels +-0.6 rad),
+       times 0.8 under load. Before 2026-12-11 the limit was 1 rad/s. -->
   <joint name="$(arg ns)/front_left_wheel_steering_joint" type="revolute">
     <origin xyz="${wheel_base} ${wheel_separation/2} 0" rpy="0 0 0"/>
     <parent link="$(arg ns)/base_link"/>
     <child link="$(arg ns)/front_left_wheel_steering_link"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-0.6" upper="0.6" effort="25" velocity="1"/>
+    <limit lower="-0.6" upper="0.6" effort="25" velocity="5"/>
   </joint>
 
   <link name="$(arg ns)/front_left_wheel_steering_link">
@@ -176,7 +183,7 @@
     <child link="$(arg ns)/front_right_wheel_steering_link"/>
     <origin xyz="${wheel_base} ${-wheel_separation/2} 0" rpy="0 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-0.6" upper="0.6" effort="25" velocity="1"/>
+    <limit lower="-0.6" upper="0.6" effort="25" velocity="5"/>
   </joint>
 
   <link name="$(arg ns)/front_right_wheel_steering_link">
@@ -425,8 +432,15 @@
       <odom_frame>$odom</odom_frame>
       <robot_base_frame>$(arg ns)/base_link</robot_base_frame>
       <publish_link_pose>true</publish_link_pose>
-      <tf_topic>$(arg ns)/tf</tf_topic> 
+      <tf_topic>$(arg ns)/tf</tf_topic>
       <odom_topic>$(arg ns)/odom</odom_topic>
+      <!-- A name of its own for the odometry with covariance. The plugin's
+           default, /model/<model>/odometry_with_covariance, is what PX4 SITL's
+           gz_bridge reads and feeds to EKF2 as visual odometry, beside the VO
+           bridge. The real rover has only the VO bridge, so the simulator
+           keeps PX4 to that one source too. No colons in comments here,
+           because launch reads the expanded model text as YAML. -->
+      <odom_covariance_topic>$(arg ns)/odom_with_covariance</odom_covariance_topic>
       <publish_tf>false</publish_tf>
     </plugin>
 
@@ -437,7 +451,39 @@
     </plugin>
 
     <!-- =============== PX4 SITL joint plugins =============== -->
-    <!-- Wheel velocity controllers (PX4 gz_bridge sends actuator commands here) -->
+    <!-- Wheel drive. PX4's gz_bridge sends one wheel speed command for all
+         four wheels (actuator 0), throttle x the wheel range, +-100 rad/s
+         with start_px4_sitl.sh fast wheels (3.85 m/s on 38.5 mm wheels).
+         Each wheel is driven by a motor line of its own in the
+         JointController's force mode, torque = p_gain x (command - wheel
+         speed) capped at cmd_max, which is stall torque x (throttle - wheel
+         speed / no-load speed) with the no-load speed = the wheel range and
+         p_gain = stall torque / no-load speed = 0.28 N m / 100 rad/s. A
+         throttle step ramps the wheels at what that torque allows. The speed
+         follows the throttle with a time constant of about 0.5 s (3.7 kg
+         rover) and settles at throttle x 3.85 m/s, a straight line through
+         zero (the simulator has no rolling resistance). A speed difference
+         of 1 rad/s between two wheels changes their torques by 0.0028 N m
+         only, so the wheels take the speeds a turn needs, across each axle as
+         open differentials let them and between the axles too (the yaw
+         moment left against a turn is about 0.06 N m per rad/s of yaw rate,
+         some 3 % of what the front tyres hold).
+         Estimates, nothing of the rover's drive is measured (motor, gearing,
+         differentials, top speed). 0.28 N m per wheel (1.12 N m in all) with
+         3.85 m/s at full throttle is the size of a Mabuchi RS-540SH at 7.2 V
+         (catalogue 17500 rpm and 230 mN m at 12 V) geared about 11 to 1, 1.2
+         N m at the wheels with an assumed efficiency of 0.8. A 1/16 4WD truck
+         of the rover's size (Traxxas 1/16 Slash 4X4, 1 kg, 550 motor, 7.32 to
+         1, 30 mph) has a front and a rear differential and a solid centre
+         shaft. 3.85 m/s is the most the PX4 SITL wheel output gives
+         (SIM_GZ_WH range 0 to 200 around 100). The 2 m/s profile then runs at
+         about half throttle, with 3.7 m/s2 left at 2 m/s on full throttle and
+         about 4 m/s2 of motor braking at throttle 0 from 2 m/s. Before
+         2026-12-11 the four controllers ran in velocity mode (Gazebo imposed
+         the command on all four wheels within one step, 60 rad/s at full
+         throttle), which slid all four tyres at every throttle step and
+         scrubbed in every turn. No colons in comments here, because launch
+         reads the expanded model text as YAML. -->
     <xacro:if value="$(arg enable_px4_sitl)">
     <plugin filename="gz-sim-joint-controller-system"
             name="gz::sim::systems::JointController">
@@ -445,7 +491,12 @@
       <sub_topic>command/motor_speed</sub_topic>
       <use_actuator_msg>true</use_actuator_msg>
       <actuator_number>0</actuator_number>
-      <p_gain>10.0</p_gain>
+      <use_force_commands>true</use_force_commands>
+      <p_gain>0.0028</p_gain>
+      <i_gain>0</i_gain>
+      <d_gain>0</d_gain>
+      <cmd_max>0.28</cmd_max>
+      <cmd_min>-0.28</cmd_min>
     </plugin>
     <plugin filename="gz-sim-joint-controller-system"
             name="gz::sim::systems::JointController">
@@ -453,7 +504,12 @@
       <sub_topic>command/motor_speed</sub_topic>
       <use_actuator_msg>true</use_actuator_msg>
       <actuator_number>0</actuator_number>
-      <p_gain>10.0</p_gain>
+      <use_force_commands>true</use_force_commands>
+      <p_gain>0.0028</p_gain>
+      <i_gain>0</i_gain>
+      <d_gain>0</d_gain>
+      <cmd_max>0.28</cmd_max>
+      <cmd_min>-0.28</cmd_min>
     </plugin>
     <plugin filename="gz-sim-joint-controller-system"
             name="gz::sim::systems::JointController">
@@ -461,7 +517,12 @@
       <sub_topic>command/motor_speed</sub_topic>
       <use_actuator_msg>true</use_actuator_msg>
       <actuator_number>0</actuator_number>
-      <p_gain>10.0</p_gain>
+      <use_force_commands>true</use_force_commands>
+      <p_gain>0.0028</p_gain>
+      <i_gain>0</i_gain>
+      <d_gain>0</d_gain>
+      <cmd_max>0.28</cmd_max>
+      <cmd_min>-0.28</cmd_min>
     </plugin>
     <plugin filename="gz-sim-joint-controller-system"
             name="gz::sim::systems::JointController">
@@ -469,25 +530,51 @@
       <sub_topic>command/motor_speed</sub_topic>
       <use_actuator_msg>true</use_actuator_msg>
       <actuator_number>0</actuator_number>
-      <p_gain>10.0</p_gain>
+      <use_force_commands>true</use_force_commands>
+      <p_gain>0.0028</p_gain>
+      <i_gain>0</i_gain>
+      <d_gain>0</d_gain>
+      <cmd_max>0.28</cmd_max>
+      <cmd_min>-0.28</cmd_min>
     </plugin>
 
-    <!-- Steering position controllers (PX4 gz_bridge sends servo commands here) -->
+    <!-- Steering position controllers (PX4 gz_bridge sends servo commands here).
+         A servo held by a force PID. Inertia about the steering axis about
+         2.2e-5 kg m2 (steering link 1.8e-6 + wheel 2.04e-5), physics step 1 ms.
+         P 30 and D 0.02 give P dt2 / I = 1.35 and D dt / I = 0.9, inside the
+         stable range of the explicit step (P dt2 / I below 4 - 2 D dt / I =
+         2.2) at a damping ratio of about 0.4. While the rover rolls a torque
+         of about 0.18 N m holds the joint back on the side it came from (P 30
+         alone left 0.006 rad, the old P 10 0.010 to 0.015 rad, plant3 and mode1,
+         2026-12-11). A fast, small I term takes it, 200 capped at 0.25 N m (an
+         I of 10 capped at 0.1 was too slow). cmd_max 3 N m caps the torque. The speed (5 rad/s) is the joint velocity limit above. The
+         velocity-command mode (use_velocity_commands) was tried first and left
+         the joints up to 0.25 rad off the command when PX4's command reversed
+         quickly (mode1, 2026-12-11). No colons in comments here, because launch
+         reads the expanded model text as YAML. -->
     <plugin filename="gz-sim-joint-position-controller-system"
             name="gz::sim::systems::JointPositionController">
       <joint_name>$(arg ns)/front_left_wheel_steering_joint</joint_name>
       <sub_topic>servo_0</sub_topic>
-      <p_gain>10</p_gain>
-      <i_gain>0</i_gain>
-      <d_gain>0</d_gain>
+      <p_gain>30</p_gain>
+      <i_gain>200</i_gain>
+      <d_gain>0.02</d_gain>
+      <i_max>0.25</i_max>
+      <i_min>-0.25</i_min>
+      <cmd_max>3.0</cmd_max>
+      <cmd_min>-3.0</cmd_min>
     </plugin>
     <plugin filename="gz-sim-joint-position-controller-system"
             name="gz::sim::systems::JointPositionController">
       <joint_name>$(arg ns)/front_right_wheel_steering_joint</joint_name>
       <sub_topic>servo_0</sub_topic>
-      <p_gain>10</p_gain>
-      <i_gain>0</i_gain>
-      <d_gain>0</d_gain>
+      <p_gain>30</p_gain>
+      <i_gain>200</i_gain>
+      <d_gain>0.02</d_gain>
+      <i_max>0.25</i_max>
+      <i_min>-0.25</i_min>
+      <cmd_max>3.0</cmd_max>
+      <cmd_min>-3.0</cmd_min>
     </plugin>
     </xacro:if>
   </gazebo>

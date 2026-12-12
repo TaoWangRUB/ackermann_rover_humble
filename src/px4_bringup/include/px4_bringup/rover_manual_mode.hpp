@@ -11,6 +11,8 @@
 #include <px4_ros2/control/setpoint_types/experimental/rover/throttle_steering.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include "px4_bringup/rover_manual_mapping.hpp"
+
 /**
  * @brief Rover Manual mode — maps cmd_vel directly to throttle and steering.
  *
@@ -29,6 +31,11 @@
  * If bidirectional_esc=true:  throttle ∈ [-1, 1] (supports reverse).
  * If bidirectional_esc=false: throttle ∈ [ 0, 1] (unidirectional ESC, negative clamped to 0).
  * angular.z is divided by max_steering_rate and negated (ROS CCW+ → PX4 right+).
+ * With a bidirectional ESC the steering is mirrored while reversing, so a turn
+ * rate turns the heading the same way in both directions, and the
+ * reversible_esc.* parameters give a minimum throttle (the ESC's start point),
+ * a cap per direction and a speed dead band. The mapping itself lives in
+ * rover_manual_mapping.hpp (unit-tested).
  *
  * Safety features:
  *   - Before any cmd_vel is received: sends zero setpoint (vehicle stays still).
@@ -43,6 +50,11 @@
  *   - max_steering_rate   (double, default: 1.0)        — normalization [rad/s]
  *   - cmd_vel_timeout     (double, default: 2.0)        — watchdog timeout [s]
  *   - bidirectional_esc   (bool,   default: false)      — true = [-1,1], false = [0,1]
+ *   - reversible_esc.min_throttle         (double, 0.0) — |throttle| the ESC needs to move
+ *   - reversible_esc.max_throttle_forward (double, 1.0) — forward cap
+ *   - reversible_esc.max_throttle_reverse (double, 1.0) — reverse cap (magnitude)
+ *   - reversible_esc.speed_deadband       (double, 0.0) — |linear.x| below this = stop [m/s]
+ *     (the reversible_esc.* values only apply with bidirectional_esc=true)
  *
  * Use this mode for quick open-loop testing without tuning speed/heading PIDs.
  */
@@ -105,6 +117,20 @@ public:
     // Bidirectional: 0 = center = stop.  Unidirectional: -1 = PWM_MIN = stop.
     stop_throttle_ = bidirectional_esc_ ? 0.0f : -1.0f;
 
+    auto declare_double = [this](const std::string & name, double value) {
+        if (!node_.has_parameter(name)) {
+          node_.declare_parameter(name, value);
+        }
+        return static_cast<float>(node_.get_parameter(name).as_double());
+      };
+    mapping_.max_speed = max_speed_;
+    mapping_.max_steering_rate = max_steering_rate_;
+    mapping_.bidirectional_esc = bidirectional_esc_;
+    mapping_.min_throttle = declare_double("reversible_esc.min_throttle", 0.0);
+    mapping_.max_throttle_forward = declare_double("reversible_esc.max_throttle_forward", 1.0);
+    mapping_.max_throttle_reverse = declare_double("reversible_esc.max_throttle_reverse", 1.0);
+    mapping_.speed_deadband = declare_double("reversible_esc.speed_deadband", 0.0);
+
     // ── Subscriber (one type per topic — DDS constraint) ─────────
     if (use_stamped) {
       cmd_vel_stamped_sub_ = node_.create_subscription<geometry_msgs::msg::TwistStamped>(
@@ -130,6 +156,16 @@ public:
       static_cast<double>(max_speed_), static_cast<double>(max_steering_rate_),
       bidirectional_esc_ ? "true" : "false",
       bidirectional_esc_ ? "[-1, 1]" : "[-1, 1] (remapped from [0, 1])");
+    if (bidirectional_esc_) {
+      RCLCPP_INFO(
+        node_.get_logger(),
+        "RoverManualMode: reversible ESC: min throttle %.2f, cap forward %.2f / reverse %.2f, "
+        "speed dead band %.2f m/s, steering mirrored when reversing",
+        static_cast<double>(mapping_.min_throttle),
+        static_cast<double>(mapping_.max_throttle_forward),
+        static_cast<double>(mapping_.max_throttle_reverse),
+        static_cast<double>(mapping_.speed_deadband));
+    }
   }
 
   void onActivate() override
@@ -188,31 +224,10 @@ public:
       cmd_vel_timed_out_ = false;
     }
 
-    // Normalize forward speed to PX4 throttle.
-    // PX4 "Throttle" output function maps [-1, 1] → [PWM_MIN, PWM_MAX].
-    //   Bidirectional ESC:  -1 = full reverse, 0 = stop, 1 = full forward
-    //   Unidirectional ESC: -1 = stop (PWM_MIN), 1 = full forward (PWM_MAX)
-    //     so remap [0, 1] → [-1, 1] to keep 0 cmd_vel at PWM_MIN (ESC stop).
-    float throttle = 0.0f;
-    if (max_speed_ > 0.0f) {
-      const float raw = static_cast<float>(cmd.linear.x) / max_speed_;
-      if (bidirectional_esc_) {
-        throttle = std::clamp(raw, -1.0f, 1.0f);
-      } else {
-        throttle = std::clamp(raw, 0.0f, 1.0f) * 2.0f - 1.0f;
-      }
-    } else if (!bidirectional_esc_) {
-      throttle = -1.0f;  // no speed → ESC stop
-    }
-
-    // Normalize yaw rate to [-1, 1] and negate (ROS CCW+ → PX4 right+)
-    float normalized_steering = 0.0f;
-    if (max_steering_rate_ > 0.0f) {
-      normalized_steering =
-        std::clamp(static_cast<float>(-cmd.angular.z) / max_steering_rate_, -1.0f, 1.0f);
-    }
-
-    throttle_steering_setpoint_->update(throttle, normalized_steering);
+    // PX4 "Throttle" output function maps [-1, 1] → [PWM_MIN, PWM_MAX];
+    // see rover_manual_mapping.hpp for the mapping.
+    const auto out = px4_bringup::map_cmd_vel(cmd.linear.x, cmd.angular.z, mapping_);
+    throttle_steering_setpoint_->update(out.throttle, out.steering);
   }
 
 private:
@@ -240,6 +255,7 @@ private:
   float max_steering_rate_{1.0f};
   double cmd_vel_timeout_s_{2.0};
   bool bidirectional_esc_{false};
+  px4_bringup::RoverManualMapping mapping_;
   float stop_throttle_{0.0f};   // PX4 throttle value for "stop": 0 bidir, -1 unidir
   bool cmd_vel_received_{false};
   bool cmd_vel_timed_out_{false};

@@ -1,0 +1,64 @@
+# The Control Center stack on the rover itself: the page (port 8080), the MQTT
+# broker (127.0.0.1:1883) and InfluxDB (127.0.0.1:8086), as three containers
+# (control_center/docker-compose.yaml + docker-compose.rover.yaml, project
+# rover-control-center). The page listens on the addresses listed in
+# @CONFIG_DIR@/control_center.yaml (dashboard.hosts).
+#
+# Installed by scripts/install_rover_control_center.sh, which fills in the
+# user, the repository, the configuration directory and the docker binary.
+# It lives directly under scripts/systemd/, not under units/:
+# scripts/install_rover_service.sh enables every file in units/ as part of
+# rover-stack.target, and this stack is independent of it. rover-supervisor
+# does not watch it either (it watches the target's units only); Docker
+# restarts a container that crashes.
+#
+#   systemctl status rover-control-center     journalctl -u rover-control-center
+#   sudo systemctl restart rover-control-center   # recreates the containers
+#   scripts/install_rover_control_center.sh --status
+#
+# It carries commands from the page to the rover, but never sends one by itself.
+[Unit]
+Description=Rover: Control Center on the rover (page, MQTT broker, InfluxDB)
+Requires=docker.service
+# No network-online.target and no tailscaled.service on purpose: the broker
+# listens on localhost and the page binds its addresses before they exist
+# (net.ipv4.ip_nonlocal_bind=1, set by the installer), so the stack must come
+# up with no network at all. Waiting for a network would delay it by 30 s or
+# more wherever the rover knows no Wi-Fi.
+After=docker.service
+# The two rover units that connect to the broker start after it accepts
+# connections (ordering only: neither side fails without the other).
+# rover-px4-hw-monitor exits when its first connection is refused and gives
+# up after four failed starts.
+Before=rover-monitor.service rover-px4-hw-monitor.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@REPO@/control_center
+Environment=ROVER_CC_CONFIG_DIR=@CONFIG_DIR@
+# ROVER_CC_INFLUX_RETENTION (written by the installer).
+EnvironmentFile=-@CONFIG_DIR@/stack.env
+# The installer generates the configuration; without it Docker would create
+# empty directories in its place and the broker would start with defaults.
+ExecStartPre=/usr/bin/test -f @CONFIG_DIR@/mosquitto.conf -a -f @CONFIG_DIR@/control_center.yaml
+# --no-build: never build at boot (needs the internet and minutes of CPU); the
+# installer builds the image. --force-recreate: the broker's configuration is
+# a single-file mount, which a running container does not see change; fresh
+# containers at every start always match the configuration on disk. The data
+# lives in volumes and survives.
+ExecStart=@DOCKER@ compose -f docker-compose.yaml -f docker-compose.rover.yaml up -d --no-build --force-recreate --remove-orphans
+# Started means the broker accepts connections, not only that the container
+# exists: up to 30 s, one try a second.
+ExecStartPost=/bin/bash -c 'for _ in {1..30}; do (exec 3<>/dev/tcp/127.0.0.1/1883) 2>/dev/null && exit 0; sleep 1; done; echo "the broker does not accept connections on 127.0.0.1:1883 after 30 s (docker logs rover-control-center-mosquitto-1)"; exit 1'
+# The page, so that rover-monitor's hw_mode POST at its start finds it.
+# "-": a slow page does not fail the stack; the broker is what the rover needs.
+ExecStartPost=-/bin/bash -c 'for _ in {1..45}; do (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null && exit 0; sleep 1; done; echo "the page does not answer on 127.0.0.1:8080 after 45 s (docker logs rover-control-center-control_center-1)"; exit 1'
+ExecStop=@DOCKER@ compose -f docker-compose.yaml -f docker-compose.rover.yaml stop
+TimeoutStartSec=180
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

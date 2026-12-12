@@ -1,0 +1,119 @@
+# The simulator's speed profile: lane goals and laps up to 2.0 m/s.
+#
+# Simulator only. nav2_bringup.launch.py loads this file last for the controller server and the
+# velocity smoother when its argument speed_params names it (robot_bringup nav2_speed_params;
+# scripts/start_sim_session.sh passes it unless --rover-speed is given). With the argument
+# empty, the default, nothing here is loaded: the real rover keeps nav2_params.yaml and
+# nav2_params_follow_lane.yaml (0.30 m/s).
+#
+# It needs the simulator's drive calibration as well (px4_bringup drive_calibration:=
+# config/sim_drive_calibration.yaml and scripts/start_px4_sitl.sh --fast-wheels): with the
+# rover's mapping RoverManual reaches its throttle cap at 0.8 m/s commanded, 0.46 m/s in the
+# simulator.
+#
+# The tracking values (look-ahead, latencies) come from the closed-loop model
+# (frenet_pursuit_controller test_sim_speed) with the drive as measured in the simulator at 1.0
+# and 1.5 m/s, real-time factor about 0.5: steering dead time 0.08 s + lag 0.14 s from the
+# controller's output, speed dead time 0.05 s + lag 0.05 s.
+controller_server:
+  ros__parameters:
+    FollowLane:
+      # Limits asked for (user, 2026-12-10): 2.0 m/s, 3.0 m/s^2 both ways, 1.0 m/s^2 sideways
+      # (1.48 m/s on the forward lane's half circles, r 2.2 m; 1.34 m/s on the backward lane's,
+      # r 1.8 m); a moving rover never below 0.30 m/s (the speed the rover's ESC starts at).
+      max_speed_mps: 2.0
+      min_speed_mps: 0.30
+      max_accel_mps2: 3.0
+      # Braking for curves, junctions, path ends and obstacles at 3.0 m/s^2 (2026-12-12). Before
+      # (plan1, add-sim-speed-rate-drive design D10) curves and path ends braked at 1.5: PX4's
+      # Rover Speed Rate computed its steering feed-forward with the throttle's speed, which while
+      # braking at 3.0 read 0.3-1 m/s below the rover's (or negative), so the wheels turned 2-5
+      # times the angle asked into the J1 junction (true yaw rate up to 3.4 rad/s for 0.4-0.6
+      # asked) and the wrong way on the straights. Two laps each at the 2 m/s profile: 3.0 lane
+      # deviation max 0.058-0.077 m (0.15-0.16 m in earlier laps), 2.0 0.057-0.115 m, 1.5
+      # 0.038-0.040 m. The PX4 patch RA_RATE_SPD_SRC 1 (scripts/start_px4_sitl.sh --fast-wheels;
+      # log/scenario_checks/px4patch) steers with the measured speed: laps with it, lane max /
+      # junction max / servo reversals a second in the junction: 1.5 0.024-0.025 / 0.017-0.024
+      # m / 3.6-4.2; 3.0 0.023-0.024 / 0.011-0.018 m / 4.2-4.6 (with the throttle's speed at 1.5:
+      # 0.033-0.035 / 0.031-0.035 m / 15.8-19.0). A PX4 without the patch needs 1.5 here.
+      # The check length below holds for 3.0 (max_obstacle_decel_mps2).
+      max_decel_mps2: 3.0
+      max_obstacle_decel_mps2: 3.0
+      max_lateral_accel_mps2: 1.0
+      # Look-ahead L = clamp(v * 0.8 s, 0.25 m, 0.6 m): above 0.75 m/s the 0.6 m cap holds, so at
+      # 2.0 m/s the pure pursuit looks 0.3 s ahead, little more than the steering's dead time plus
+      # lag (0.08 + 0.14 s measured at speed). With latency 0.10 s the model stays at 5.8 / 2.8 cm
+      # (max / 95 %) and at most 8.9 / 5.8 cm over the measured spread of the drive (no dead
+      # time with a lag of 0.19 s at a real-time factor of 0.12 gives the 5.8 cm). Shorter
+      # latencies let the rover weave, longer ones make the steering chatter; a longer cap cuts
+      # the curves.
+      lookahead_time_s: 0.8
+      lookahead_max_m: 0.6
+      # The text above is RoverManual's (before 2026-12-12). In PX4's speed and rate mode the
+      # steering path is shorter (smoother and monitor 0.03-0.04 s, PX4's yaw-rate steps 0.03-0.10 s
+      # to 90 %): four laps each (plan1, design D10) gave a junction maximum of 0.027-0.032 m with
+      # 0.05 s against 0.041-0.050 m with 0.10 s (0.058 m with 0.15 s; a 0.8 m cap 0.069-0.074 m).
+      latency_s: 0.05
+      # The speed command leads by the drive's own speed response (dead time 0.05 + lag 0.05 s
+      # measured in the simulator from the controller's output) and holds over the whole control
+      # period that the plugin measures: it is the profile's lowest speed over the stretch the
+      # rover drives until the next command, so a curve's speed is reached at the curve's start
+      # and not one period later, whatever the real-time factor. The stop keeps its half-cycle
+      # rule.
+      speed_latency_s: 0.10
+      speed_hold_periods: 1.0
+      # Lateral moves as long as at 0.30 m/s (0.6 to 2.4 m): with the horizons in time (2 to 8 s)
+      # a move took 4 to 16 m at 2.0 m/s, and a re-plan every 5 cycles from the held state
+      # stretched it again each time, so an offset grew in the plan itself (to 27 cm in the
+      # model) and the rover followed it. The lateral acceleration limit rejects the moves too
+      # short for the speed.
+      lateral_length_speed_mps: 0.30
+      # Stops are commanded from 0.30 m/s: the last 0.5 m before a stop (path end or obstacle)
+      # at 0.30 m/s, and 0.15 m kept to an obstacle. Braking straight from speed, the stop
+      # point moves with the drive's speed response (0.10 s measured): a drive with
+      # 0.25 s of lag ran 24-29 cm into the obstacle in the model. With the approach every
+      # plant variant of the model stops short of it (2.0-14.9 cm; 11.6-12.7 cm with the drive as
+      # measured). Costs about 1.7 s per stop.
+      stop_approach_m: 0.5
+      obstacle_stop_margin_m: 0.15
+      # After a zero speed command PX4's speed loop is off (setpoint 0) and the simulated motor
+      # brakes alone with its time constant of 0.485 s: from the approach's 0.30 m/s the rover runs
+      # on about 0.15 m, and the lane goal checker ends a goal 0.10 m before the place. The zero is
+      # sent 0.30 x 0.45 = 0.135 m early (plan1, design D10): lap stops 0.06-0.12 m long before,
+      # -0.005..+0.028 m with it (0.25: 0.047-0.064 m).
+      stop_run_on_s: 0.45
+      # The trajectory is checked against the local costmap far enough to stop from the top
+      # speed before an obstacle that has just appeared, and for a lane change (brake to the
+      # pass speed borrow_max_speed_mps 0.50 m/s, confirm, move out over about 1.05 m; the closed
+      # loop needs 1.6 m of checked length for it, add-lane-borrow-pass design, Approach budget):
+      #   (v^2 - v_min^2) / (2 decel) + approach + v * (speed latency + one control period
+      #   + one costmap update) + margin
+      #   = (4.0 - 0.09) / 6.0 + 0.5 + 2.0 * (0.10 + 0.10 + 0.20) + 0.15 = 2.10 m
+      # (control period: 10 Hz on wall time, at most 0.10 s of sim time at a real-time factor up
+      # to 1; costmap update: 5 Hz on wall time, at most 0.20 s). With the footprint (the outline
+      # grown by footprint_padding, front 0.287 m; 0.22 m with the circle before 2026-12-11) the
+      # check reaches 2.49 m ahead of base_link; the depth scan reaches 2.5 m from the camera,
+      # 0.198 m ahead of base_link (TF), so 2.70 m: it fits.
+      # Close up the camera sees nothing nearer than 0.15 m (the simulated D435i's least depth
+      # since 2026-12-11, 0.30 m before; every beam to an obstacle that close reads -inf, so the
+      # costmap neither marks nor clears it): an obstacle ahead leaves its sight when base_link is
+      # 0.348 m from it, the footprint's front 0.061 m and the chassis front 0.111 m. At the stop
+      # 0.15 m before the footprint's contact (base_link 0.437 m from the obstacle's lethal cells,
+      # which lie up to one cell nearer than its face) the camera is 0.24 m from them and still
+      # sees the obstacle. (With the 0.30 m least depth the last few centimetres were driven on
+      # the local costmap's memory; with the 0.22 m circle before that, the last 0.10-0.18 m.)
+      collision_check_length_m: 2.2
+
+velocity_smoother:
+  ros__parameters:
+    # The launch file sets max_velocity to [0.5, 0, 2.0] for reversible_drive:=true; this file is
+    # loaded after that. Forward up to the profile's 2.0 m/s.
+    max_velocity: [2.0, 0.0, 2.0]
+    # Linear: 6.0 m/s^2 = 2 x the profile's 3.0. The smoother runs at 20 Hz and the controller at
+    # 10 Hz, both on wall time; between two controller cycles the profile's speed changes by at
+    # most 3.0 m/s^2 x 0.1 s x the real-time factor, 0.30 m/s at a factor of 1. With 6.0 m/s^2 a
+    # smoother cycle steps 0.30 m/s, so every change of the controller's command (and the stop
+    # from 0.30 m/s to 0) passes in one smoother cycle: the smoother never reshapes the profile.
+    # Angular unchanged.
+    max_accel: [6.0, 0.0, 3.2]
+    max_decel: [-6.0, 0.0, -3.2]

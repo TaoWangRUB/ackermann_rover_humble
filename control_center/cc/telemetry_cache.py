@@ -80,7 +80,12 @@ class TelemetryCache:
                 return None, True
 
             effective_health = copy.deepcopy(health)
-            if px4 is not None and hasattr(effective_health, "px4"):
+            # Overlay the PX4 status only when it arrived after the health
+            # message. The message's own PX4 status is otherwise the fresher
+            # one, and what the page reads together (readiness and PX4 state)
+            # then comes from one message.
+            px4_is_newer = px4_updated is not None and px4_updated > health_updated
+            if px4 is not None and px4_is_newer and hasattr(effective_health, "px4"):
                 effective_health.px4.CopyFrom(px4)
 
             latest_updated = health_updated

@@ -12,6 +12,9 @@
       jetson_stale_timeout_ms: 4000
       slam_frame_id: "map"
       slam_child_frame_id: "odom"
+      # Nav2's own velocity commands, for the NAV2_REVERSING warning.
+      nav2_cmd_vel_topic: "/cmd_vel_nav"
+      nav2_cmd_vel_stamped: true
 
     # --- Probes ---
     # Camera topics are overridden by monitor.launch.py based on the
@@ -25,10 +28,22 @@
         depth_quality_sample_interval: 10
         imu_timeout_ms: 500
         frame_stutter_threshold_ms: 99.0
+        # Brightness of the colour image (the readiness verdict's light
+        # meter): one sparse sample per period, every Nth pixel in both
+        # directions; reported until the sample is older than max_age.
+        # period 0 turns the measurement off.
+        brightness_period_ms: 500
+        brightness_max_age_ms: 3000
+        brightness_pixel_stride: 16
       px4:
         heartbeat_topic: "/fmu/out/vehicle_odometry"
         heartbeat_timeout_ms: 1000
         xrce_disconnect_timeout_ms: 2000
+        # Readiness inputs count only while fresh. PX4 sends vehicle_status
+        # and failsafe_flags at least every 0.5 s, battery_status every 1 s.
+        vehicle_status_timeout_ms: 3000
+        battery_timeout_ms: 5000
+        failsafe_flags_timeout_ms: 3000
       jetson:
         publish_rate_hz: 0.5
         # Platform metrics provider: "" (auto-detect), "jetson", or "x86_mock"
@@ -41,6 +56,108 @@
           - "CPU-therm"
           - "GPU-therm"
         gpu_load_path: "/sys/devices/gpu.0/load"
+
+    # --- Ego view (Control Center) ---
+    # The rover's motion state in base_link: commanded and measured velocity,
+    # Nav2's global plan and the controller's chosen trajectory, the outline
+    # from the URDF (ego_probe, sent as rover/health/ego). Write numbers with
+    # a decimal point where the default has one.
+    ego:
+      rate_hz: 5.0            # while commanded, moving or navigating
+      idle_rate_hz: 1.0       # otherwise
+      base_frame: "ackermann/base_link"
+      map_frame: "map"
+      odom_frame: "odom"      # the odometry frame: the page's odom view and the driven trail
+      cmd_vel_topic: "/cmd_vel"           # what PX4 executes
+      odom_topic: "/t265/odom_base"       # the odometry Nav2 uses
+      global_plan_topic: "/plan"
+      local_plan_topic: "/optimal_trajectory"  # MPPI, published with visualize: true
+      robot_description_topic: "/robot_description"
+      cmd_timeout_s: 1.0      # older: "no command" (RoverManual stops after 2 s)
+      # What the drive does with the command's angular.z. RoverManual
+      # (px4_bringup) turns it into a wheel angle per unit whatever the speed,
+      # and the lane controller FollowLane sends that convention (angular_output
+      # "steering"). With cmd_angular_is_steering the probe sends, as the
+      # command's turn rate, the yaw rate the drive makes of it:
+      #   delta = cmd_steering_per_command * clamp(angular.z, +-cmd_max_steering_command),
+      #           mirrored while reversing when cmd_mirror_when_reversing,
+      #   wz = linear.x * tan(delta) / wheelbase   (0 while the command stands),
+      # so the page's arc, turn rate, radius and steering are what the rover
+      # does (ego_command.hpp; the same mapping as the collision monitor's
+      # steering adapter). false: angular.z is sent as it is (a drive that
+      # takes it as a yaw rate).
+      # monitor.launch.py sets cmd_angular_is_steering from its drive_mode
+      # argument: true for manual (RoverManual, the rover), false for speed_rate
+      # (PX4 Rover Speed Rate takes angular.z as a yaw rate; FollowLane then
+      # sends a yaw rate too).
+      # The values must be the drive's and FollowLane's; test_ego_command_params.py
+      # fails when they differ from
+      #   cmd_steering_per_command  FollowLane steering_per_angular_command
+      #                             (ackermann_nav2_bringup nav2_params_follow_lane.yaml)
+      #   cmd_max_steering_command  RoverManual max_steering_rate (px4_bringup, default 1.0)
+      #                             = monitor_steering_adapter max_steering_command
+      #   cmd_wheel_base_m          FollowLane wheel_base_m = the URDF's wheel_base; used
+      #                             only until the URDF arrives, then the URDF's
+      #   cmd_mirror_when_reversing RoverManual bidirectional_esc = reversible_drive:
+      #                             monitor.launch.py sets it from its reversible_drive
+      cmd_angular_is_steering: true
+      cmd_steering_per_command: 0.36
+      cmd_max_steering_command: 1.0
+      cmd_mirror_when_reversing: true
+      cmd_wheel_base_m: 0.174
+      odom_timeout_s: 0.5
+      global_plan_max_age_s: 5.0  # Nav2 replans about once a second while it drives
+      local_plan_max_age_s: 1.0   # MPPI sends one per control cycle (10 Hz)
+      tf_max_age_s: 5.0       # an older map -> base_link chain is not used
+      moving_speed_mps: 0.02
+      global_plan_max_points: 300
+      local_plan_max_points: 80
+      min_point_spacing_m: 0.05
+      # Nav2's local costmap (8 x 8 m at 5 cm = 25,600 cells) as one class per
+      # cell, zlib-compressed: about 1-3 KB per message. Sent as
+      # rover/health/ego_costmap only when Nav2 changed it. Empty topic: off.
+      costmap_topic: "/local_costmap/costmap"
+      costmap_updates_topic: "/local_costmap/costmap_updates"
+      costmap_rate_hz: 1.0        # while commanded, moving or navigating
+      costmap_idle_period_s: 5.0  # otherwise; 0.0 sends none while idle
+      costmap_max_age_s: 5.0      # unchanged for longer: not sent, pose invalid
+      costmap_downsample: 1       # 2 merges cells 2 x 2 (10 cm) for a slow link
+      # The semantic map: what the rover was given about the place it drives
+      # in (a course's painted lines, stop lines, lane centres, junction
+      # paths, parking bays, floor, objects, markers, named places), drawn
+      # under the rover in the ego view. Read from a MarkerArray (course_map's
+      # course_localizer publishes one when robot_bringup has a course) and
+      # sent as rover/health/ego_semantic_map: when it arrives or changes,
+      # then every semantic_map_period_s for a Control Center that connected
+      # later. Each rover/health/ego message carries the rover's pose in the
+      # map's frame; while that frame cannot be placed (on a course: until
+      # the rover has seen enough markers) the pose is invalid and the map is
+      # still sent. The hall course (163 outlines, 716 points) is 9,818 bytes
+      # per message (measured), so about 1 KB per second at the 10 s period.
+      # Empty topic: off.
+      #
+      # Rules for any publisher on semantic_map_topic:
+      #  - reliable + transient local, depth 1: one message holds the whole map;
+      #  - one LINE_STRIP marker per outline, action ADD, at least 2 points,
+      #    identity pose; points in header.frame_id, the map's fixed frame
+      #    (for a course: "course"), the same frame for all markers;
+      #  - ns = kind ("line", "stop_line", "lane_centre", "junction_path",
+      #    "bay", "floor", "obstacle", "marker", "place"; a page draws a kind
+      #    it does not know as a thin line), text = label (may be empty),
+      #    color r/g/b = colour (alpha is not sent), scale.x = width in metres;
+      #  - a closed outline (an area) repeats its first point at the end;
+      #  - an empty array means "no map".
+      # Other marker types, markers with another pose and markers in another
+      # frame than the first are left out (one warning per rule).
+      semantic_map_topic: "/semantic_map/markers"
+      semantic_map_period_s: 10.0     # 0.0: only when it arrives or changes
+      semantic_map_max_points: 4000   # a bigger map is refused with a warning, never cut short
+
+    # --- Telemetry (telemetry_publisher) ---
+    # Broker, QoS and the rest are in publisher.yaml. The ego view goes out
+    # as rover/health/ego, rover/health/ego_costmap and the semantic map as:
+    publisher:
+      ego_semantic_map_topic: "rover/health/ego_semantic_map"   # empty: not sent
 
     # --- Alert thresholds ---
     alerts:
@@ -55,3 +172,44 @@
       jetson_disk_error_gb: 1.0
       slam_latency_warn_ms: 2000.0
       wifi_signal_warn_dbm: -75.0
+      # NAV2_REVERSING: a Nav2 command at or below minus this speed (the
+      # RoverManual dead band; smaller ones do not drive), shown for hold_s
+      # after the last one so a short BackUp is seen.
+      nav2_reverse_threshold_mps: 0.05
+      nav2_reverse_hold_s: 3.0
+
+    # --- Readiness verdict ---
+    # Can the rover be armed from the Control Center, and if not, why
+    # (design D2 of openspec/changes/add-appliance-mode; rules in
+    # include/rover_monitor/readiness.hpp).
+    readiness:
+      # After the monitor starts, a part that has not been good once counts
+      # as "starting" for this long instead of as a fault.
+      startup_grace_s: 360
+      # Bench work: a missing drive battery and a dark room warn instead of
+      # blocking. Set by the bench_mode launch argument (ROVER_BENCH_MODE).
+      bench_mode: false
+      battery_min_pct: 20.0
+      # Below this voltage the drive battery counts as not connected (a
+      # flight controller powered over USB reads about 0.1 V).
+      battery_absent_v: 5.0
+      # Mean of the depth camera's colour image, 0..255. Measured on the
+      # rover: about 0.3 in a dark room, about 26 with the room light on.
+      dark_brightness: 8.0
+      # A map -> odom transform further than this from now: no map position.
+      map_stale_s: 5.0
+      # The mode whose /px4_modes/drive_mode_status this verdict follows. The
+      # rover's (RoverManual); monitor.launch.py sets it from its drive_mode
+      # argument ("Rover Speed Rate" for speed_rate, the simulator session).
+      drive_mode_name: "RoverManual"
+      # The mode node repeats its status every 2 s; older than this: silent.
+      drive_mode_stale_s: 6.0
+      # Written by the supervisor on the host every 2 s (/dev/shm is shared
+      # with the container). Missing or older than supervisor_stale_s: no
+      # supervisor. An empty path turns the lookup off.
+      supervisor_state_file: "/dev/shm/rover_units/supervisor.state"
+      supervisor_stale_s: 15
+      # Which camera is which; monitor.launch.py sets both from its
+      # depth_camera and tracking_camera arguments ("" = no tracking camera).
+      depth_camera_id: "d435i"
+      tracking_camera_id: "t265"

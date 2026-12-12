@@ -25,7 +25,7 @@ status: Draft | Accepted | Superseded
 owner: <Name or Team>
 last_updated: 2026-02-17
 doc_type: requirement | ADR | architecture | prompt | context
-ros_distro: humble
+ros_distro: jazzy
 ---
 ```
 

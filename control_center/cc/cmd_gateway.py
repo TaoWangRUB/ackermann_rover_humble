@@ -1,5 +1,6 @@
 """CC-6b: Command Gateway — serialize and publish RoverCommand to MQTT."""
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -26,6 +27,8 @@ CMD_TYPE_MAP = {
     "record": 9,    # CMD_RECORD
     "register_mode": 10,    # CMD_REGISTER_MODE
     "unregister_mode": 11,  # CMD_UNREGISTER_MODE
+    "set_ekf_origin": 12,   # CMD_SET_EKF_ORIGIN
+    "set_network_mode": 13,  # CMD_SET_NETWORK_MODE
 }
 
 TOPIC_MAP = {
@@ -39,7 +42,28 @@ TOPIC_MAP = {
     "record": "rover/cmd/record",
     "register_mode": "rover/cmd/register_mode",
     "unregister_mode": "rover/cmd/unregister_mode",
+    "set_ekf_origin": "rover/cmd/ekf_origin",
+    # Config copies written before cmd_gateway.topics.network existed (the
+    # TX1's, the rover's generated one) rely on this default.
+    "set_network_mode": "rover/cmd/network",
 }
+
+
+def parse_ekf_origin(params: dict[str, Any]) -> tuple[float, float, float]:
+    """Return (lat, lon, alt) from command params, or raise ValueError."""
+    try:
+        lat = float(params["latitude_deg"])
+        lon = float(params["longitude_deg"])
+        alt = float(params.get("altitude_m", 0.0))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"EKF origin needs numeric latitude_deg, longitude_deg, altitude_m: {exc}")
+    if not -90.0 <= lat <= 90.0:
+        raise ValueError(f"latitude_deg out of range [-90, 90]: {lat}")
+    if not -180.0 <= lon <= 180.0:
+        raise ValueError(f"longitude_deg out of range [-180, 180]: {lon}")
+    if not -500.0 <= alt <= 9000.0:
+        raise ValueError(f"altitude_m out of range [-500, 9000]: {alt}")
+    return lat, lon, alt
 
 
 class CommandGateway:
@@ -70,6 +94,10 @@ class CommandGateway:
             "record": "record",
             "register_mode": "register_mode",
             "unregister_mode": "unregister_mode",
+            "ekf_origin": "set_ekf_origin",
+            "set_ekf_origin": "set_ekf_origin",
+            "network": "set_network_mode",
+            "set_network_mode": "set_network_mode",
         }
 
         for key, value in configured_topics.items():
@@ -95,7 +123,6 @@ class CommandGateway:
         cmd.cmd_id = cmd_id
         cmd.cmd_type = CMD_TYPE_MAP.get(cmd_type, 0)
         cmd.issued_by = issued_by
-        import time
         cmd.timestamp = int(time.time() * 1000)
 
         # Populate type-specific fields
@@ -104,14 +131,22 @@ class CommandGateway:
             cmd.nav_goal.longitude = params.get("longitude", 0.0)
             cmd.nav_goal.altitude = params.get("altitude", 0.0)
             cmd.nav_goal.yaw_deg = params.get("yaw_deg", 0.0)
+            # The frame of the pose; empty means "map" (the Navigation card).
+            cmd.nav_goal.frame_id = str(params.get("frame_id", "") or "")
         elif cmd_type == "set_mode":
             cmd.set_mode.mode_name = params.get("mode_name", "")
         elif cmd_type == "set_param":
             cmd.set_param.param_name = params.get("param_name", "")
             cmd.set_param.param_value = params.get("param_value", "")
         elif cmd_type == "drive":
-            cmd.drive.speed_ms = float(params.get("speed_ms", 0.0))
-            cmd.drive.steering = float(params.get("steering", 0.0))
+            speed = float(params.get("speed_ms", 0.0))
+            steering = float(params.get("steering", 0.0))
+            if not -10.0 <= speed <= 10.0:
+                raise ValueError(f"speed_ms out of range [-10, 10]: {speed}")
+            if not -1.0 <= steering <= 1.0:
+                raise ValueError(f"steering out of range [-1, 1]: {steering}")
+            cmd.drive.speed_ms = speed
+            cmd.drive.steering = steering
         elif cmd_type == "record":
             action = str(params.get("action", "toggle")).lower()
             if action not in ("start", "stop", "toggle"):
@@ -121,6 +156,14 @@ class CommandGateway:
             cmd.register_mode.mode_name = params.get("mode_name", "")
         elif cmd_type == "unregister_mode":
             cmd.unregister_mode.mode_name = params.get("mode_name", "")
+        elif cmd_type == "set_ekf_origin":
+            lat, lon, alt = parse_ekf_origin(params)
+            cmd.set_ekf_origin.latitude_deg = lat
+            cmd.set_ekf_origin.longitude_deg = lon
+            cmd.set_ekf_origin.altitude_m = alt
+        elif cmd_type == "set_network_mode":
+            # The safety gate let only auto, rover or home through.
+            cmd.set_network_mode.mode = str(params.get("mode", ""))
 
         # Serialize and publish
         payload = cmd.SerializeToString()

@@ -4,14 +4,23 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rover_monitor/msg/rover_health.hpp>
 #include <rover_monitor/msg/nav2_status.hpp>
+#include <rover_monitor/msg/ego_costmap.hpp>
+#include <rover_monitor/msg/ego_semantic_map.hpp>
+#include <rover_monitor/msg/ego_state.hpp>
+#include <rover_monitor/network_files.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <action_msgs/msg/goal_status_array.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
+#include <px4_msgs/msg/vehicle_command_ack.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
 #include <px4_msgs/msg/register_ext_component_reply.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <array>
+#include <optional>
+#include <utility>
+#include <vector>
 
 #include <mqtt/async_client.h>
 
@@ -39,6 +48,19 @@ private:
 
   // --- Outbound telemetry ---
   void on_health(rover_monitor::msg::RoverHealth::ConstSharedPtr msg);
+  // The ego view (EgoProbe, /monitor/ego): sent on as it comes, at the
+  // probe's rate, on ego_topic_ (QoS telemetry_qos_, not retained).
+  void on_ego(rover_monitor::msg::EgoState::ConstSharedPtr msg);
+  std::string serialise_ego(const rover_monitor::msg::EgoState & msg) const;
+  // The ego view's costmap layer (EgoProbe, /monitor/ego_costmap): sent on
+  // as it comes on ego_costmap_topic_ (QoS telemetry_qos_, not retained).
+  void on_ego_costmap(rover_monitor::msg::EgoCostmap::ConstSharedPtr msg);
+  std::string serialise_ego_costmap(const rover_monitor::msg::EgoCostmap & msg) const;
+  // The ego view's semantic map (EgoProbe, /monitor/ego_semantic_map): sent
+  // on as it comes on ego_semantic_map_topic_ (QoS telemetry_qos_, not
+  // retained). The probe repeats it every ego.semantic_map_period_s.
+  void on_ego_semantic_map(rover_monitor::msg::EgoSemanticMap::ConstSharedPtr msg);
+  std::string serialise_ego_semantic_map(const rover_monitor::msg::EgoSemanticMap & msg) const;
   void connect_mqtt();
   void on_nav2_status_timer();
   void publish_nav2_status();
@@ -67,13 +89,39 @@ private:
   void handle_record(const std::string & cmd_id, const std::string & payload);
   void handle_register_mode(const std::string & cmd_id, const std::string & payload);
   void handle_unregister_mode(const std::string & cmd_id, const std::string & payload);
+  void handle_set_ekf_origin(const std::string & cmd_id, const std::string & payload);
+  void handle_set_network_mode(const std::string & cmd_id, const std::string & payload);
+
+  // EKF global origin. The rover has no GPS, so PX4 has no global position
+  // and cannot run Hold (its RC-loss failsafe then falls back to Land and
+  // disarms). rover_monitor sends a fixed origin (publisher.ekf_origin.*, or
+  // one set from the Control Center) whenever PX4 connects without one,
+  // re-sending every retry period until EKF2 acknowledges it. PX4 keeps the
+  // origin until it reboots; a gap in vehicle_status marks it as lost.
+  void send_ekf_origin();
+  void on_ekf_origin_timer();
+  void on_vehicle_command_ack(px4_msgs::msg::VehicleCommandAck::ConstSharedPtr msg);
+  void finish_ekf_origin_request(int status, const std::string & message);
 
   // Dedup
   bool is_duplicate(const std::string & cmd_id);
 
   // Publish a VehicleCommand to PX4
   void publish_vehicle_command(uint32_t command, float param1 = 0.0f,
-    float param2 = 0.0f);
+    float param2 = 0.0f, double param5 = 0.0, double param6 = 0.0,
+    float param7 = 0.0f);
+
+  // Disarm / E-STOP with confirmation. A single VehicleCommand can be lost on
+  // the serial XRCE-DDS link (seen on the rover on 2026-11-14: the Control
+  // Center showed "accepted" while PX4 stayed armed), so the forced disarm is
+  // re-sent every disarm_retry_period_s until PX4's own vehicle_status reports
+  // disarmed, or until disarm_timeout_s. The ACK then reports what PX4 did.
+  void start_disarm(const std::string & cmd_id, int cmd_type);
+  void send_disarm_attempt();
+  void on_disarm_timer();
+  void finish_disarm(int status, const std::string & message);
+  void on_vehicle_status(px4_msgs::msg::VehicleStatus::ConstSharedPtr msg);
+  void publish_zero_twist();
 
   // Snoop PX4 mode registration replies to learn name → nav_state ID.
   // Each rover mode (rover_speed_steering, rover_speed_attitude, rover_manual)
@@ -90,8 +138,15 @@ private:
   // queue, so messages can be missed if multiple modes register together.
   void on_mode_announce(std_msgs::msg::String::ConstSharedPtr msg);
 
-  // ROS subscriber
+  // ROS subscribers
   rclcpp::Subscription<rover_monitor::msg::RoverHealth>::SharedPtr health_sub_;
+  rclcpp::Subscription<rover_monitor::msg::EgoState>::SharedPtr ego_sub_;
+  std::string ego_topic_{"rover/health/ego"};
+  rclcpp::Subscription<rover_monitor::msg::EgoCostmap>::SharedPtr ego_costmap_sub_;
+  std::string ego_costmap_topic_{"rover/health/ego_costmap"};
+  rclcpp::Subscription<rover_monitor::msg::EgoSemanticMap>::SharedPtr ego_semantic_map_sub_;
+  std::string ego_semantic_map_topic_{"rover/health/ego_semantic_map"};
+  uint32_t ego_semantic_map_logged_id_{0};  // the last map whose size was logged
 
   // Callback group
   rclcpp::CallbackGroup::SharedPtr cb_group_;
@@ -123,6 +178,62 @@ private:
 
   // E-stop twist publisher
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_pub_;
+
+  // Disarm confirmation (see start_disarm). All of this runs in cb_group_
+  // (mutually exclusive), like the command handlers, so it needs no lock.
+  struct PendingDisarm
+  {
+    std::vector<std::pair<std::string, int>> cmds;  // cmd_id, cmd_type awaiting the result
+    std::chrono::steady_clock::time_point started;  // first request; later ones join, no restart
+    int sends{0};
+  };
+  std::optional<PendingDisarm> pending_disarm_;
+  rclcpp::TimerBase::SharedPtr disarm_timer_;
+  std::vector<rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr>
+  vehicle_status_subs_;
+  bool px4_armed_{false};
+  std::chrono::steady_clock::time_point px4_status_time_{};
+  // E-STOP ignores drive commands until the next Arm command from the
+  // Control Center, so a drive slider still sending cannot restart the rover.
+  bool estop_latched_{false};
+  double disarm_retry_period_s_{0.1};
+  double disarm_timeout_s_{3.0};
+
+  // EKF global origin (see send_ekf_origin). Runs in cb_group_, no lock.
+  bool ekf_origin_auto_set_{true};
+  double ekf_origin_lat_deg_{0.0};
+  double ekf_origin_lon_deg_{0.0};
+  float ekf_origin_alt_m_{0.0f};
+  double ekf_origin_retry_period_s_{2.0};
+  double ekf_origin_timeout_s_{5.0};
+  bool ekf_origin_set_{false};  // EKF2 acknowledged the current origin
+  std::chrono::steady_clock::time_point ekf_origin_last_send_{};
+  // Control Center request waiting for EKF2's ACK (empty when none).
+  std::string ekf_origin_cmd_id_;
+  std::chrono::steady_clock::time_point ekf_origin_cmd_started_{};
+  rclcpp::TimerBase::SharedPtr ekf_origin_timer_;
+  std::vector<rclcpp::Subscription<px4_msgs::msg::VehicleCommandAck>::SharedPtr>
+  vehicle_command_ack_subs_;
+
+  // Rover network (design D6 of add-appliance-mode). rover-network.service on
+  // the host owns the Wi-Fi; this node hands it the operator's choice (the
+  // request file), tells it every heartbeat whether the rover is armed (the
+  // vehicle file) and reports its state file to the Control Center. The file
+  // formats are in network_files.hpp. Runs in cb_group_, no lock.
+  void write_vehicle_state();
+  void read_network_state();
+  // vehicle_status arrived within kPx4StatusGap.
+  bool px4_status_fresh(std::chrono::steady_clock::time_point now) const;
+  std::string network_request_file_;
+  std::string network_state_file_;
+  std::string vehicle_state_file_;
+  double network_state_stale_s_{15.0};
+  // The service's state from the last heartbeat; unset when there was no
+  // fresh one, and RoverHealth.network is then left out.
+  std::optional<network::NetworkState> network_state_;
+  std::string network_state_summary_;  // logged when it changes, not every heartbeat
+  std::string vehicle_state_error_;    // likewise; empty while the file is written
+  std::chrono::steady_clock::time_point start_time_{};
 
   // Record-control publisher — bridges MQTT rover/cmd/record to record_bag.sh
   // (which subscribes to /record/cmd as a String: "start" | "stop" | "toggle").

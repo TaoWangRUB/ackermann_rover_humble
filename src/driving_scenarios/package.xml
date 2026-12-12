@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>driving_scenarios</name>
+  <version>0.1.0</version>
+  <description>
+    Driving scenarios for the simulator: one YAML file per scenario (OpenSCENARIO's
+    names where a concept matches; not OpenSCENARIO XML), a runner that drives the
+    real stack (Nav2 lane goals, PX4 arm and disarm, the course localizer) and
+    judges Gazebo's true pose of base_link, and the first scenarios on the hall
+    course. Simulator only: the runner refuses to run without Gazebo's pose feed.
+  </description>
+  <maintainer email="dev@example.com">Dev</maintainer>
+  <license>Apache-2.0</license>
+
+  <!-- The runner: ROS side (goals, arming, localizer, TF). -->
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>action_msgs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>px4_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>tf2_ros_py</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <!-- Course, places, lane map and the lane deviation measure. -->
+  <exec_depend>course_map</exec_depend>
+  <!-- Gazebo's true pose and the boxes (Python bindings gz.transport13, gz.msgs10). -->
+  <exec_depend>gz_transport_vendor</exec_depend>
+  <exec_depend>gz_msgs_vendor</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+  <!-- The session_wait.py test starts a small graph of its own. -->
+  <test_depend>lifecycle_msgs</test_depend>
+  <test_depend>rosidl_runtime_py</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

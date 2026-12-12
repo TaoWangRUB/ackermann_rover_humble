@@ -205,6 +205,7 @@ ament_target_dependencies(odom_tf_relay
   rclcpp nav_msgs geometry_msgs tf2_ros tf2_geometry_msgs
 )
 target_include_directories(odom_tf_relay PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   ${EIGEN3_INCLUDE_DIRS}
 )
 
@@ -226,5 +227,26 @@ install(
   DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_odom_validity test/test_odom_validity.cpp)
+  target_include_directories(test_odom_validity PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  ament_target_dependencies(test_odom_validity nav_msgs)
+  ament_add_gtest(test_pose_twist test/test_pose_twist.cpp)
+  target_include_directories(test_pose_twist PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  ament_add_gtest(test_planar_origin test/test_planar_origin.cpp)
+  target_include_directories(test_planar_origin PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  ament_add_gtest(test_odom_drift test/test_odom_drift.cpp)
+  target_include_directories(test_odom_drift PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+endif()
 
 ament_package()

@@ -14,6 +14,9 @@ message CamStatus {
   int64 timestamp = 10;
   bool stream_available = 11;
   bool odom_active = 12;
+  // Mean brightness of the colour image, 0..255 (-1: not measured). The
+  // D435i runs at fixed exposure, so this works as a light meter.
+  float brightness = 13;
 }
 
 message Px4Status {
@@ -29,6 +32,17 @@ message Px4Status {
   int32 error_code = 10;
   string error_msg = 11;
   int64 timestamp = 12;
+  float cpu_load_pct = 13;
+  float ram_usage_pct = 14;
+  // EKF global origin. The rover has no GPS, so PX4 only has a global position
+  // (needed by Hold, RTL and missions) once rover_monitor has set this origin.
+  bool ekf_origin_set = 15;        // PX4 acknowledged the origin below
+  double ekf_origin_lat_deg = 16;  // origin rover_monitor sends (default or Control Center)
+  double ekf_origin_lon_deg = 17;
+  float ekf_origin_alt_m = 18;     // AMSL
+  // A remote control transmitter is on and PX4 receives it (RC kill switch
+  // and mode switch work). False also when PX4 does not report it.
+  bool rc_connected = 19;
 }
 
 message JetsonStatus {
@@ -80,6 +94,248 @@ message RoverHealth {
   repeated string active_alerts = 8;
   repeated CamStatus cameras = 9;
   Nav2Status nav2 = 10;
+  Readiness readiness = 11;
+  NetworkStatus network = 12;
+}
+
+// --- v1.3.0: appliance mode ---
+
+// One reason why the rover is not ready, or a warning, in plain words for an
+// operator who does not know how the rover is built.
+message ReadinessItem {
+  string code = 1;      // stable id: "BATTERY", "PX4_LINK", "TOO_DARK", ...
+  // "blocker"  arming from the Control Center is refused
+  // "warning"  arming is allowed, something is limited
+  // "starting" the part has not come up yet since power-on
+  string severity = 2;
+  string part = 3;      // the part to check: "Battery", "Depth camera", ...
+  string message = 4;   // what is wrong
+  string action = 5;    // what the operator can do; empty when nothing
+  bool healing = 6;     // the rover is working on this itself (supervisor)
+}
+
+// The rover's own verdict on whether it can be armed, with the reasons.
+// Evaluated on the rover (rover_monitor aggregator), so every Control Center
+// shows the same answer.
+message Readiness {
+  // "STARTING"   power-on, parts still coming up
+  // "READY"      disarmed, no blocker
+  // "ARMED"
+  // "CHECK"      a blocker needs the operator
+  // "RECOVERING" a blocker the rover is fixing itself
+  string state = 1;
+  bool ready_to_arm = 2;
+  repeated ReadinessItem items = 3;
+  // Drive mode the rover selects by itself (see px4_bringup auto_activate).
+  string drive_mode = 4;         // e.g. "RoverManual"; empty when unknown
+  // "off" | "waiting" | "selecting" | "active" | "rc" | "operator" | "armed" | "failed"
+  string drive_mode_state = 5;
+  string drive_mode_detail = 6;  // for developers (attempt count, PX4 answer); may be empty
+  // "off" | "watching" | "acting" | "gave_up" | "paused" | "dry-run"
+  string supervisor_state = 7;
+  // True when the rover-side blockers are downgraded to warnings for bench
+  // work (no battery, dark room). PX4's own checks still apply.
+  bool bench_mode = 8;
+}
+
+// --- v1.4.0: rover network (appliance mode, design D6) ---
+
+// The rover's Wi-Fi: a known network ("home") or its own access point
+// ("rover"), managed by rover-network.service on the rover. Unset when the
+// rover reports no network service.
+message NetworkStatus {
+  // The operator's choice: "auto" (home Wi-Fi when a known network connects,
+  // otherwise the rover's own network), "rover" (always its own network),
+  // "home" (never its own network).
+  string mode = 1;
+  string active = 2;        // what runs now: "home" | "rover" | "switching" | "none"
+  string ssid = 3;          // network the rover is on, or offers
+  string address = 4;       // the rover's address on it, e.g. 10.43.0.1
+  int32 clients = 5;        // devices joined to the rover's own network
+  string detail = 6;        // plain words for the operator; may be empty
+  int32 revert_in_s = 7;    // > 0: switching back in this many seconds
+  string last_result = 8;   // last request: "" | "ok" | "reverted" | "failed" | "refused"
+}
+
+message SetNetworkMode {
+  string mode = 1;  // "auto" | "rover" | "home"
+}
+
+// --- v1.5.0: ego view ---
+
+// The rover's motion state for the Control Center's ego view, sent by
+// rover_monitor (ego_probe -> telemetry_publisher) on rover/health/ego, about
+// five times a second while the rover moves or is commanded, once a second
+// otherwise. Every position is in the rover's own frame at the time of the
+// message: base_link, x forward, y left, metres, origin at the rear axle.
+
+// A path thinned out for the page (a few hundred points at most).
+message EgoPath {
+  repeated float x = 1;
+  repeated float y = 2;
+  // "ok"            the latest path, in base_link
+  // "none"          no path, or the latest is older than the rover's limit
+  // "no_transform"  there is a path, but its frame cannot be placed yet
+  //                 (a plan in "map" before SLAM gives a map position)
+  string status = 3;
+  int32 age_ms = 4;     // since the path arrived; -1 when none ever did
+  string frame_id = 5;  // the path's own frame, e.g. "map" or "odom"
+}
+
+message EgoWheel {
+  float x = 1;          // centre of the wheel, in base_link
+  float y = 2;
+  float radius = 3;
+  float width = 4;
+  bool steerable = 5;   // a steering joint sits between it and base_link
+}
+
+// The rover's outline, read from its URDF (/robot_description).
+message EgoGeometry {
+  string robot_name = 1;
+  repeated EgoWheel wheels = 2;
+  // Body: the boxes of base_link's collision model, as one rectangle.
+  bool has_body = 3;
+  float body_min_x = 4;
+  float body_max_x = 5;
+  float body_min_y = 6;
+  float body_max_y = 7;
+  float wheelbase_m = 8;    // front axle to rear axle; 0 when unknown
+  float max_steer_rad = 9;  // smallest steering joint limit; 0 when unknown
+}
+
+message EgoState {
+  int32 seq = 1;
+  int64 timestamp = 2;      // ms
+  string base_frame = 3;    // e.g. "ackermann/base_link"
+  // Commanded velocity: the last message on cmd_topic, which PX4 executes.
+  // Valid while it is younger than the rover's command timeout; the values
+  // are the last command either way.
+  bool cmd_valid = 4;
+  float cmd_vx = 5;         // m/s, forward positive
+  // rad/s, left (counter-clockwise) positive: the yaw rate the drive makes of
+  // the command at cmd_vx (rover_monitor EgoState.msg; on the rover /cmd_vel
+  // angular.z is a steering command and the probe converts it).
+  float cmd_wz = 6;
+  int32 cmd_age_ms = 7;     // -1 when no command ever arrived
+  string cmd_topic = 8;
+  // Measured velocity: the odometry twist in base_link (odom_topic).
+  bool odom_valid = 9;
+  float odom_vx = 10;
+  float odom_vy = 11;
+  float odom_wz = 12;
+  int32 odom_age_ms = 13;
+  string odom_topic = 14;
+  // Where the rover is on the map (map -> base_link), when SLAM gives it.
+  bool map_valid = 15;
+  float map_x = 16;
+  float map_y = 17;
+  float map_yaw = 18;       // rad, counter-clockwise from the map's x axis
+  EgoPath global_plan = 19; // Nav2 planner (/plan)
+  EgoPath local_plan = 20;  // Nav2 controller's chosen trajectory (/optimal_trajectory)
+  // The end of the global plan, while the plan is shown.
+  bool goal_valid = 21;
+  float goal_x = 22;
+  float goal_y = 23;
+  float goal_yaw = 24;      // rad, in base_link
+  EgoGeometry geometry = 25;  // unset until the URDF has been read
+  // base_link in the costmap's frame (EgoCostmap, rover/health/ego_costmap),
+  // to place the latest costmap under the rover at this message's rate.
+  // costmap_frame is empty while no costmap has arrived; the pose is invalid
+  // while the costmap is older than the rover's limit or its frame cannot be
+  // placed.
+  bool costmap_pose_valid = 26;
+  string costmap_frame = 27;
+  float costmap_x = 28;
+  float costmap_y = 29;
+  float costmap_yaw = 30;   // rad
+  // base_link in the odometry frame (ego.odom_frame, "odom"): continuous,
+  // unlike the map pose, so the page keeps the driven trail in it and can
+  // draw its view in it. odom_frame is always set; the pose is invalid while
+  // odom -> base_link cannot be looked up.
+  bool odom_pose_valid = 31;
+  string odom_frame = 32;
+  float odom_pose_x = 33;
+  float odom_pose_y = 34;
+  float odom_pose_yaw = 35;  // rad
+  // base_link in the semantic map's frame (EgoSemanticMap,
+  // rover/health/ego_semantic_map), to place that map under the rover at this
+  // message's rate. semantic_map_frame is empty and semantic_map_id is 0 while
+  // the rover holds no semantic map. The pose is invalid while the map's frame
+  // cannot be placed (on a course: until the rover has seen enough markers).
+  bool semantic_map_pose_valid = 36;
+  string semantic_map_frame = 37;
+  uint32 semantic_map_id = 38;  // EgoSemanticMap.id of the map the rover holds
+  float semantic_map_x = 39;
+  float semantic_map_y = 40;
+  float semantic_map_yaw = 41;  // rad
+}
+
+// Nav2's costmap around the rover (ego_probe, rover/health/ego_costmap): once
+// a second while the rover is active, every few seconds otherwise, and not at
+// all while Nav2 leaves it unchanged. It stays in its own frame (the local
+// costmap is in "odom"), so it is not resent when only the rover moves.
+message EgoCostmap {
+  int32 seq = 1;
+  int64 timestamp = 2;      // ms
+  string source_topic = 3;  // e.g. "/local_costmap/costmap"
+  string frame_id = 4;      // e.g. "odom"
+  float resolution = 5;     // m per cell, after merging cells on the rover
+  uint32 width = 6;         // cells along frame_id's x
+  uint32 height = 7;        // cells along frame_id's y
+  float origin_x = 8;       // the outer corner of cell (0, 0) in frame_id
+  float origin_y = 9;
+  float origin_yaw = 10;    // rad
+  int32 age_ms = 11;        // since Nav2 last changed the costmap
+  // "zlib-classes-1": zlib (RFC 1950) of one byte per cell, row by row from
+  // cell (0, 0), x fastest. 0 free, 1 near an obstacle (some cost), 2 too
+  // close (inscribed: the rover's centre here would touch an obstacle),
+  // 3 obstacle (lethal), 4 unknown.
+  string encoding = 12;
+  bytes cells = 13;
+}
+
+// One outline of the semantic map, seen from above.
+message EgoSemanticShape {
+  // What the outline is. A page draws a kind it does not know as a thin line.
+  //   "line"           a painted line
+  //   "stop_line"      a painted stop line
+  //   "lane_centre"    the middle of a driving lane (not painted)
+  //   "junction_path"  the middle of a turn through a junction (not painted)
+  //   "bay"            a parking bay; label: its name
+  //   "floor"          the floor the rover can use (a hall inside its walls);
+  //                    label: the name of the place or course
+  //   "obstacle"       a fixed object on the floor (a pillar); label: its name
+  //   "marker"         a visual marker's plate: two points, its two side
+  //                    edges; label: its id
+  //   "place"          a named pose: two points, the position and a point
+  //                    0.25 m ahead of it; label: its name
+  string kind = 1;
+  string label = 2;         // may be empty
+  // 0xRRGGBB as the source gave it: for "line" and "stop_line" the paint's
+  // colour. For the other kinds a page may choose its own.
+  uint32 rgb = 3;
+  float width = 4;          // m: the painted width of a line; 0 when not given
+  // x0, y0, x1, y1, ... in EgoSemanticMap.frame_id, metres. An outline whose
+  // last point repeats its first is closed (an area).
+  repeated float xy = 5;
+}
+
+// What the rover was given about the place it drives in (a course's lanes,
+// stop lines, parking bays, markers and named places), as outlines in the
+// map's own fixed frame (ego_probe, rover/health/ego_semantic_map). It is
+// given, not sensed, and does not change while the rover drives: sent when it
+// arrives or changes, and again every ego.semantic_map_period_s for a Control
+// Center that connected later. Each EgoState carries base_link's pose in
+// frame_id (semantic_map_*), so the page places the map under the rover.
+message EgoSemanticMap {
+  // A checksum of frame_id and the shapes, never 0: the same map keeps its id
+  // across restarts. EgoState.semantic_map_id names the map the rover holds.
+  uint32 id = 1;
+  int64 timestamp = 2;      // ms, when this message was sent
+  string source_topic = 3;  // e.g. "/semantic_map/markers"
+  string frame_id = 4;      // the map's fixed frame, e.g. "course"
+  repeated EgoSemanticShape shapes = 5;
 }
 
 // --- v1.2.0: Command System ---
@@ -97,6 +353,8 @@ enum CommandType {
   CMD_RECORD = 9;
   CMD_REGISTER_MODE = 10;
   CMD_UNREGISTER_MODE = 11;
+  CMD_SET_EKF_ORIGIN = 12;
+  CMD_SET_NETWORK_MODE = 13;
 }
 
 message DriveCmd {
@@ -118,10 +376,15 @@ enum AckStatus {
 }
 
 message NavGoal {
+  // The goal pose. Despite the names, the Control Center sends metres:
+  // latitude = x, longitude = y, altitude = z (0).
   double latitude = 1;
   double longitude = 2;
   double altitude = 3;
   float yaw_deg = 4;
+  // The frame the pose is in; empty means "map". The ego view sends "odom"
+  // while SLAM gives no map position; Nav2 transforms the goal itself.
+  string frame_id = 5;
 }
 
 message SetMode {
@@ -134,6 +397,12 @@ message RegisterMode {
 
 message UnregisterMode {
   string mode_name = 1;
+}
+
+message SetEkfOrigin {
+  double latitude_deg = 1;   // WGS-84
+  double longitude_deg = 2;  // WGS-84
+  float altitude_m = 3;      // AMSL
 }
 
 message SetParam {
@@ -153,6 +422,8 @@ message RoverCommand {
   RecordCmd record = 9;
   RegisterMode register_mode = 10;
   UnregisterMode unregister_mode = 11;
+  SetEkfOrigin set_ekf_origin = 12;
+  SetNetworkMode set_network_mode = 13;
 }
 
 message CommandAck {

@@ -4,7 +4,7 @@ status: Accepted
 owner: taowang
 last_updated: 2026-03-16
 doc_type: ADR
-ros_distro: humble
+ros_distro: jazzy
 ---
 
 ## Context

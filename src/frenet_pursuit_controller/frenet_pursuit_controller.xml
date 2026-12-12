@@ -1,0 +1,16 @@
+<library path="frenet_pursuit_controller">
+  <class type="frenet_pursuit_controller::FrenetPursuitController" base_class_type="nav2_core::Controller">
+    <description>
+      Frenet planner (quintic lateral offset to the lane centre, horizon 2-8 s, held and
+      re-planned every N cycles) with pure pursuit on the held trajectory and latency
+      compensation. Forward only; meant for lane routes.
+    </description>
+  </class>
+  <class type="frenet_pursuit_controller::LaneWaitProgressChecker" base_class_type="nav2_core::ProgressChecker">
+    <description>
+      Nav2's SimpleProgressChecker for the lane trees: a wait of FollowLane before a blocked lane
+      (or at the lane edge for the view) counts as progress, up to FollowLane's
+      borrow_wait_limit_s.
+    </description>
+  </class>
+</library>

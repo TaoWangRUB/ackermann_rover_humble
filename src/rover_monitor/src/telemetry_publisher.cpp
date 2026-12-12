@@ -50,6 +50,31 @@ geometry_msgs::msg::Quaternion quaternion_from_yaw_deg(double yaw_deg)
   return quaternion;
 }
 
+// The rover's host services stamp their files with the wall clock.
+int64_t epoch_now_s()
+{
+  return std::chrono::duration_cast<std::chrono::seconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// A number that the YAML file may write as 15 or as 15.0.
+double declare_number(rclcpp::Node & node, const std::string & name, double default_value)
+{
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.dynamic_typing = true;
+  const rclcpp::ParameterValue value =
+    node.declare_parameter(name, rclcpp::ParameterValue(default_value), descriptor);
+  if (value.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+    return value.get<double>();
+  }
+  if (value.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
+    return static_cast<double>(value.get<int64_t>());
+  }
+  RCLCPP_ERROR(node.get_logger(), "Parameter %s is not a number: using %.1f",
+    name.c_str(), default_value);
+  return default_value;
+}
+
 }  // namespace
 
 TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
@@ -70,6 +95,16 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
   this->declare_parameter("publisher.keep_alive_s", 15);
   this->declare_parameter("publisher.connect_timeout_s", 5);
   this->declare_parameter("publisher.heartbeat_interval_s", 1.0);
+  this->declare_parameter("publisher.disarm_retry_period_s", 0.1);
+  this->declare_parameter("publisher.disarm_timeout_s", 3.0);
+  // EKF global origin, sent to PX4 because the rover has no GPS (see
+  // send_ekf_origin). The default is the same point the SITL setup uses.
+  this->declare_parameter("publisher.ekf_origin.auto_set", true);
+  this->declare_parameter("publisher.ekf_origin.latitude_deg", 51.4934);
+  this->declare_parameter("publisher.ekf_origin.longitude_deg", 7.4120);
+  this->declare_parameter("publisher.ekf_origin.altitude_m", 100.0);
+  this->declare_parameter("publisher.ekf_origin.retry_period_s", 2.0);
+  this->declare_parameter("publisher.ekf_origin.timeout_s", 5.0);
 
   broker_host_ = this->get_parameter("publisher.broker_host").as_string();
   broker_port_ = this->get_parameter("publisher.broker_port").as_int();
@@ -82,6 +117,52 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
   keep_alive_s_ = this->get_parameter("publisher.keep_alive_s").as_int();
   connect_timeout_s_ = this->get_parameter("publisher.connect_timeout_s").as_int();
   heartbeat_interval_s_ = this->get_parameter("publisher.heartbeat_interval_s").as_double();
+  disarm_retry_period_s_ = this->get_parameter("publisher.disarm_retry_period_s").as_double();
+  disarm_timeout_s_ = this->get_parameter("publisher.disarm_timeout_s").as_double();
+  ekf_origin_auto_set_ = this->get_parameter("publisher.ekf_origin.auto_set").as_bool();
+  ekf_origin_lat_deg_ = this->get_parameter("publisher.ekf_origin.latitude_deg").as_double();
+  ekf_origin_lon_deg_ = this->get_parameter("publisher.ekf_origin.longitude_deg").as_double();
+  ekf_origin_alt_m_ = static_cast<float>(
+    this->get_parameter("publisher.ekf_origin.altitude_m").as_double());
+  ekf_origin_retry_period_s_ =
+    this->get_parameter("publisher.ekf_origin.retry_period_s").as_double();
+  ekf_origin_timeout_s_ = this->get_parameter("publisher.ekf_origin.timeout_s").as_double();
+
+  // Rover network (design D6): files shared with rover-network.service on the
+  // host through /dev/shm. An empty path turns that part off.
+  network_request_file_ = this->declare_parameter(
+    "publisher.network.request_file", std::string("/dev/shm/rover_units/network.request"));
+  network_state_file_ = this->declare_parameter(
+    "publisher.network.state_file", std::string("/dev/shm/rover_units/network.state"));
+  vehicle_state_file_ = this->declare_parameter(
+    "publisher.network.vehicle_state_file", std::string("/dev/shm/rover_units/vehicle.state"));
+  network_state_stale_s_ = declare_number(*this, "publisher.network.state_stale_s", 15.0);
+  if (!std::isfinite(network_state_stale_s_) || network_state_stale_s_ <= 0.0) {
+    RCLCPP_ERROR(this->get_logger(),
+      "publisher.network.state_stale_s must be a number above 0: using 15");
+    network_state_stale_s_ = 15.0;
+  }
+  RCLCPP_INFO(this->get_logger(),
+    "Rover network: request file '%s', state file '%s' (stale after %.0f s), "
+    "vehicle file '%s'", network_request_file_.c_str(), network_state_file_.c_str(),
+    network_state_stale_s_, vehicle_state_file_.c_str());
+  // The service treats the vehicle file as stale after 5 s (design D6); one
+  // missed write must not get there.
+  if (!vehicle_state_file_.empty() && heartbeat_interval_s_ > 2.5) {
+    RCLCPP_WARN(this->get_logger(),
+      "The vehicle file is rewritten only every %.1f s (publisher.heartbeat_interval_s): "
+      "rover-network.service treats it as stale after 5 s", heartbeat_interval_s_);
+  }
+  start_time_ = std::chrono::steady_clock::now();
+
+  // The ego view goes under rover/health/ so that every Control Center
+  // subscription (rover/health/#) and the rover-hosted Control Center's
+  // mirror bridge take it without a change. An empty topic turns it off.
+  ego_topic_ = this->declare_parameter("publisher.ego_topic", std::string("rover/health/ego"));
+  ego_costmap_topic_ = this->declare_parameter("publisher.ego_costmap_topic",
+    std::string("rover/health/ego_costmap"));
+  ego_semantic_map_topic_ = this->declare_parameter("publisher.ego_semantic_map_topic",
+    std::string("rover/health/ego_semantic_map"));
 
   // ROS subscriber for health telemetry
   rclcpp::SubscriptionOptions sub_opts;
@@ -91,9 +172,57 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
     "/monitor/health", 1,
     std::bind(&TelemetryPublisher::on_health, this, std::placeholders::_1), sub_opts);
 
+  if (!ego_topic_.empty()) {
+    ego_sub_ = this->create_subscription<rover_monitor::msg::EgoState>(
+      "/monitor/ego", 1,
+      std::bind(&TelemetryPublisher::on_ego, this, std::placeholders::_1), sub_opts);
+  }
+  if (!ego_costmap_topic_.empty()) {
+    ego_costmap_sub_ = this->create_subscription<rover_monitor::msg::EgoCostmap>(
+      "/monitor/ego_costmap", 1,
+      std::bind(&TelemetryPublisher::on_ego_costmap, this, std::placeholders::_1), sub_opts);
+  }
+  if (!ego_semantic_map_topic_.empty()) {
+    ego_semantic_map_sub_ = this->create_subscription<rover_monitor::msg::EgoSemanticMap>(
+      "/monitor/ego_semantic_map", 1,
+      std::bind(&TelemetryPublisher::on_ego_semantic_map, this, std::placeholders::_1),
+      sub_opts);
+  }
+
   // PX4 vehicle command publisher
   vehicle_cmd_pub_ = this->create_publisher<px4_msgs::msg::VehicleCommand>(
     versioned_px4_topic<px4_msgs::msg::VehicleCommand>("/fmu/in/vehicle_command"), 10);
+
+  // PX4 arming state, to confirm Disarm and E-STOP. Same topics and QoS as
+  // px4_probe: the versioned name on current PX4, the plain one on older builds.
+  rclcpp::QoS px4_status_qos(10);
+  px4_status_qos.best_effort();
+  std::vector<std::string> status_topics{
+    versioned_px4_topic<px4_msgs::msg::VehicleStatus>("/fmu/out/vehicle_status")};
+  if (status_topics.front() != "/fmu/out/vehicle_status") {
+    status_topics.emplace_back("/fmu/out/vehicle_status");
+  }
+  for (const auto & topic : status_topics) {
+    vehicle_status_subs_.push_back(
+      this->create_subscription<px4_msgs::msg::VehicleStatus>(
+        topic, px4_status_qos,
+        std::bind(&TelemetryPublisher::on_vehicle_status, this, std::placeholders::_1),
+        sub_opts));
+  }
+
+  // EKF2's answer to the EKF origin command (see send_ekf_origin).
+  std::vector<std::string> ack_topics{
+    versioned_px4_topic<px4_msgs::msg::VehicleCommandAck>("/fmu/out/vehicle_command_ack")};
+  if (ack_topics.front() != "/fmu/out/vehicle_command_ack") {
+    ack_topics.emplace_back("/fmu/out/vehicle_command_ack");
+  }
+  for (const auto & topic : ack_topics) {
+    vehicle_command_ack_subs_.push_back(
+      this->create_subscription<px4_msgs::msg::VehicleCommandAck>(
+        topic, px4_status_qos,
+        std::bind(&TelemetryPublisher::on_vehicle_command_ack, this, std::placeholders::_1),
+        sub_opts));
+  }
 
   // PX4 ext-component-registration snoop. The QoS matches the px4_ros2 lib's
   // own subscription so we co-exist with the rover_*_mode nodes.
@@ -206,6 +335,21 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
       }
     }, cb_group_);
 
+  // Disarm confirmation timer: re-sends the forced disarm while one is pending.
+  disarm_timer_ = this->create_wall_timer(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::duration<double>(disarm_retry_period_s_)),
+    std::bind(&TelemetryPublisher::on_disarm_timer, this), cb_group_);
+
+  // EKF origin: sends the origin while PX4 lacks it, times out CC requests.
+  ekf_origin_timer_ = this->create_wall_timer(
+    std::chrono::milliseconds(500),
+    std::bind(&TelemetryPublisher::on_ekf_origin_timer, this), cb_group_);
+  RCLCPP_INFO(this->get_logger(),
+    "EKF origin: %s, %.7f, %.7f, %.1f m (Control Center can change it)",
+    ekf_origin_auto_set_ ? "auto-set" : "manual only",
+    ekf_origin_lat_deg_, ekf_origin_lon_deg_, static_cast<double>(ekf_origin_alt_m_));
+
   // Periodic heartbeat timer — publishes cached health at a low rate for dashboards
   heartbeat_timer_ = this->create_wall_timer(
     std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -238,6 +382,8 @@ TelemetryPublisher::TelemetryPublisher(const rclcpp::NodeOptions & options)
         mqtt_client_->subscribe("rover/cmd/record", cmd_qos_);
         mqtt_client_->subscribe("rover/cmd/register_mode", cmd_qos_);
         mqtt_client_->subscribe("rover/cmd/unregister_mode", cmd_qos_);
+        mqtt_client_->subscribe("rover/cmd/ekf_origin", cmd_qos_);
+        mqtt_client_->subscribe("rover/cmd/network", cmd_qos_);
       } catch (const mqtt::exception & e) {
         RCLCPP_WARN(this->get_logger(), "MQTT subscribe failed: %s", e.what());
       }
@@ -299,6 +445,8 @@ void TelemetryPublisher::connect_mqtt()
       mqtt_client_->subscribe("rover/cmd/record", cmd_qos_);
       mqtt_client_->subscribe("rover/cmd/register_mode", cmd_qos_);
       mqtt_client_->subscribe("rover/cmd/unregister_mode", cmd_qos_);
+      mqtt_client_->subscribe("rover/cmd/ekf_origin", cmd_qos_);
+      mqtt_client_->subscribe("rover/cmd/network", cmd_qos_);
       RCLCPP_INFO(this->get_logger(), "Subscribed to rover/cmd/* topics (QoS %d)",
         cmd_qos_);
     } catch (const mqtt::exception & e) {
@@ -413,6 +561,12 @@ void TelemetryPublisher::dispatch_command(const std::string & cmd_id, int cmd_ty
     case rover_monitor_proto::CMD_UNREGISTER_MODE:
       handle_unregister_mode(cmd_id, payload);
       break;
+    case rover_monitor_proto::CMD_SET_EKF_ORIGIN:
+      handle_set_ekf_origin(cmd_id, payload);
+      break;
+    case rover_monitor_proto::CMD_SET_NETWORK_MODE:
+      handle_set_network_mode(cmd_id, payload);
+      break;
     default:
       RCLCPP_WARN(this->get_logger(), "Unknown command type %d for cmd_id=%s",
         cmd_type, cmd_id.c_str());
@@ -422,9 +576,23 @@ void TelemetryPublisher::dispatch_command(const std::string & cmd_id, int cmd_ty
   }
 }
 
+// PX4 refuses a plain disarm while it believes the vehicle is not landed (the
+// rover logs "Takeoff detected" on arming). param2 = 21196 forces the disarm,
+// which is what a ground rover's Disarm and E-STOP must always do.
+static constexpr float kForceDisarmMagic = 21196.0f;
+// vehicle_status arrives at ~2 Hz or faster; a longer gap means PX4 rebooted
+// or the XRCE link dropped.
+static constexpr auto kPx4StatusGap = std::chrono::seconds(3);
+
 void TelemetryPublisher::handle_arm(const std::string & cmd_id)
 {
   RCLCPP_INFO(this->get_logger(), "ARM command: cmd_id=%s", cmd_id.c_str());
+  if (pending_disarm_) {
+    send_ack(cmd_id, rover_monitor_proto::CMD_ARM, rover_monitor_proto::ACK_REJECTED,
+      "Disarm in progress: arm again once PX4 has confirmed it");
+    return;
+  }
+  estop_latched_ = false;
   publish_vehicle_command(
     px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
     1.0f);  // param1=1 -> arm
@@ -435,31 +603,104 @@ void TelemetryPublisher::handle_arm(const std::string & cmd_id)
 void TelemetryPublisher::handle_disarm(const std::string & cmd_id)
 {
   RCLCPP_INFO(this->get_logger(), "DISARM command: cmd_id=%s", cmd_id.c_str());
-  publish_vehicle_command(
-    px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
-    0.0f);  // param1=0 -> disarm
-  send_ack(cmd_id, rover_monitor_proto::CMD_DISARM,
-    rover_monitor_proto::ACK_ACCEPTED, "Disarm command sent to PX4");
+  start_disarm(cmd_id, rover_monitor_proto::CMD_DISARM);
 }
 
 void TelemetryPublisher::handle_estop(const std::string & cmd_id)
 {
   RCLCPP_WARN(this->get_logger(), "E-STOP command: cmd_id=%s", cmd_id.c_str());
+  estop_latched_ = true;
+  start_disarm(cmd_id, rover_monitor_proto::CMD_ESTOP);
+}
 
-  // 1. Publish zero twist to stop movement
-  auto twist = geometry_msgs::msg::TwistStamped();
-  twist.header.stamp = this->now();
-  twist.header.frame_id = "base_link";
-  // All velocities default to 0
-  twist_pub_->publish(twist);
+void TelemetryPublisher::start_disarm(const std::string & cmd_id, int cmd_type)
+{
+  // A request while one is pending joins it and gets the same answer. The
+  // window is not restarted, so every request is answered within
+  // disarm_timeout_s of the first, inside the Control Center's ACK timeout.
+  if (!pending_disarm_) {
+    pending_disarm_.emplace();
+    pending_disarm_->started = std::chrono::steady_clock::now();
+  }
+  pending_disarm_->cmds.emplace_back(cmd_id, cmd_type);
+  send_disarm_attempt();
+}
 
-  // 2. Disarm
+void TelemetryPublisher::send_disarm_attempt()
+{
+  // Hold /cmd_vel at zero too, so RoverManual sends stop throttle even before
+  // PX4 disarms.
+  publish_zero_twist();
   publish_vehicle_command(
     px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
-    0.0f);
+    0.0f, kForceDisarmMagic);  // param1=0 -> disarm, forced (see kForceDisarmMagic)
+  ++pending_disarm_->sends;
+}
 
-  send_ack(cmd_id, rover_monitor_proto::CMD_ESTOP,
-    rover_monitor_proto::ACK_COMPLETED, "E-stop executed: zero twist + disarm");
+void TelemetryPublisher::on_disarm_timer()
+{
+  if (!pending_disarm_) {
+    return;
+  }
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - pending_disarm_->started).count();
+  // Only a status message received after the latest request counts.
+  const bool fresh_status = px4_status_time_ > pending_disarm_->started;
+  const std::string sent = std::to_string(pending_disarm_->sends) +
+    (pending_disarm_->sends == 1 ? " disarm command sent" : " disarm commands sent");
+
+  if (fresh_status && !px4_armed_) {
+    finish_disarm(rover_monitor_proto::ACK_COMPLETED,
+      "PX4 confirmed disarmed (" + sent + ", " + std::to_string(elapsed_ms) + " ms)");
+    return;
+  }
+  const auto timeout_ms = static_cast<int64_t>(disarm_timeout_s_ * 1000.0);
+  if (elapsed_ms >= timeout_ms) {
+    finish_disarm(rover_monitor_proto::ACK_FAILED, fresh_status ?
+      "PX4 still armed after " + std::to_string(timeout_ms) + " ms (" + sent + ")" :
+      "No status from PX4 for " + std::to_string(timeout_ms) + " ms (" + sent +
+      "): arming state unknown");
+    return;
+  }
+  send_disarm_attempt();
+}
+
+void TelemetryPublisher::finish_disarm(int status, const std::string & message)
+{
+  if (status == rover_monitor_proto::ACK_COMPLETED) {
+    RCLCPP_INFO(this->get_logger(), "Disarm confirmed: %s", message.c_str());
+  } else {
+    RCLCPP_ERROR(this->get_logger(), "Disarm NOT confirmed: %s", message.c_str());
+  }
+  for (const auto & [cmd_id, cmd_type] : pending_disarm_->cmds) {
+    send_ack(cmd_id, cmd_type, status, message);
+  }
+  pending_disarm_.reset();
+}
+
+void TelemetryPublisher::on_vehicle_status(
+  px4_msgs::msg::VehicleStatus::ConstSharedPtr msg)
+{
+  const auto now = std::chrono::steady_clock::now();
+  // PX4 keeps the EKF origin until it reboots. A reboot (or a lost XRCE link)
+  // shows up as a gap in vehicle_status; assume the origin is gone after one.
+  if (ekf_origin_set_ && px4_status_time_.time_since_epoch().count() != 0 &&
+    now - px4_status_time_ > kPx4StatusGap)
+  {
+    ekf_origin_set_ = false;
+    RCLCPP_WARN(this->get_logger(),
+      "PX4 vehicle_status resumed after a gap: re-sending the EKF origin");
+  }
+  px4_armed_ = msg->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+  px4_status_time_ = now;
+}
+
+void TelemetryPublisher::publish_zero_twist()
+{
+  auto twist = geometry_msgs::msg::TwistStamped();  // all velocities 0
+  twist.header.stamp = this->now();
+  twist.header.frame_id = "base_link";
+  twist_pub_->publish(twist);
 }
 
 void TelemetryPublisher::handle_nav_goal(const std::string & cmd_id,
@@ -475,10 +716,13 @@ void TelemetryPublisher::handle_nav_goal(const std::string & cmd_id,
   }
 
   const auto & goal = cmd.nav_goal();
+  // The ego view sends the frame it placed the goal in; the Navigation card
+  // sends none and means "map".
+  const std::string goal_frame = goal.frame_id().empty() ? std::string("map") : goal.frame_id();
   RCLCPP_INFO(this->get_logger(),
-    "NAV_GOAL command: cmd_id=%s x=%.3f y=%.3f z=%.3f yaw=%.1f",
+    "NAV_GOAL command: cmd_id=%s x=%.3f y=%.3f z=%.3f yaw=%.1f in %s",
     cmd_id.c_str(), goal.latitude(), goal.longitude(),
-    goal.altitude(), goal.yaw_deg());
+    goal.altitude(), goal.yaw_deg(), goal_frame.c_str());
 
   if (!nav2_client_->wait_for_action_server(std::chrono::seconds(1))) {
     {
@@ -508,7 +752,7 @@ void TelemetryPublisher::handle_nav_goal(const std::string & cmd_id,
 
   NavigateToPose::Goal nav_goal;
   nav_goal.pose.header.stamp = this->now();
-  nav_goal.pose.header.frame_id = "map";
+  nav_goal.pose.header.frame_id = goal_frame;
   nav_goal.pose.pose.position.x = goal.latitude();
   nav_goal.pose.pose.position.y = goal.longitude();
   nav_goal.pose.pose.position.z = goal.altitude();
@@ -984,6 +1228,14 @@ void TelemetryPublisher::handle_drive(const std::string & cmd_id,
     return;
   }
 
+  if (estop_latched_ || pending_disarm_) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+      "Drive command ignored: %s", estop_latched_ ?
+      "E-STOP is active (arm from the Control Center to drive again)" :
+      "disarm in progress");
+    return;
+  }
+
   float speed = cmd.drive().speed_ms();
   float steering = cmd.drive().steering();
 
@@ -991,7 +1243,10 @@ void TelemetryPublisher::handle_drive(const std::string & cmd_id,
   twist.header.stamp = this->now();
   twist.header.frame_id = "base_link";
   twist.twist.linear.x = speed;
-  twist.twist.angular.z = steering;
+  // The slider means wheel direction (positive = wheels left). RoverManual
+  // reads angular.z as a turn rate and, with a reversible ESC, mirrors the
+  // wheels when reversing; mirror here too so the slider keeps its meaning.
+  twist.twist.angular.z = speed < 0.0f ? -steering : steering;
   twist_pub_->publish(twist);
 
   // No ACK for drive — high-frequency, fire-and-forget
@@ -1028,14 +1283,251 @@ void TelemetryPublisher::handle_record(const std::string & cmd_id,
     "Record action forwarded to /record/cmd");
 }
 
+void TelemetryPublisher::handle_set_ekf_origin(const std::string & cmd_id,
+  const std::string & payload)
+{
+  rover_monitor_proto::RoverCommand cmd;
+  cmd.ParseFromString(payload);
+  if (!cmd.has_set_ekf_origin()) {
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_EKF_ORIGIN,
+      rover_monitor_proto::ACK_REJECTED, "Missing set_ekf_origin field");
+    return;
+  }
+
+  const auto & origin = cmd.set_ekf_origin();
+  const double lat = origin.latitude_deg();
+  const double lon = origin.longitude_deg();
+  const float alt = origin.altitude_m();
+  if (!std::isfinite(lat) || !std::isfinite(lon) || !std::isfinite(alt) ||
+    lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0 ||
+    alt < -500.0f || alt > 9000.0f)
+  {
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_EKF_ORIGIN,
+      rover_monitor_proto::ACK_REJECTED,
+      "Origin out of range (lat -90..90, lon -180..180, alt -500..9000 m)");
+    return;
+  }
+
+  // Moving the origin re-references PX4's global position; never while it drives.
+  if (px4_armed_) {
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_EKF_ORIGIN,
+      rover_monitor_proto::ACK_REJECTED, "Disarm before changing the EKF origin");
+    return;
+  }
+  if (std::chrono::steady_clock::now() - px4_status_time_ > kPx4StatusGap) {
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_EKF_ORIGIN,
+      rover_monitor_proto::ACK_REJECTED, "PX4 not connected");
+    return;
+  }
+
+  if (!ekf_origin_cmd_id_.empty()) {
+    send_ack(ekf_origin_cmd_id_, rover_monitor_proto::CMD_SET_EKF_ORIGIN,
+      rover_monitor_proto::ACK_FAILED, "Replaced by a newer origin request");
+  }
+
+  RCLCPP_INFO(this->get_logger(),
+    "SET_EKF_ORIGIN command: cmd_id=%s lat=%.7f lon=%.7f alt=%.1f m",
+    cmd_id.c_str(), lat, lon, static_cast<double>(alt));
+  ekf_origin_lat_deg_ = lat;
+  ekf_origin_lon_deg_ = lon;
+  ekf_origin_alt_m_ = alt;
+  ekf_origin_set_ = false;
+  ekf_origin_cmd_id_ = cmd_id;
+  ekf_origin_cmd_started_ = std::chrono::steady_clock::now();
+  send_ekf_origin();
+  send_ack(cmd_id, rover_monitor_proto::CMD_SET_EKF_ORIGIN,
+    rover_monitor_proto::ACK_ACCEPTED, "Origin sent to PX4, waiting for EKF2");
+}
+
+void TelemetryPublisher::send_ekf_origin()
+{
+  publish_vehicle_command(
+    px4_msgs::msg::VehicleCommand::VEHICLE_CMD_SET_GPS_GLOBAL_ORIGIN,
+    0.0f, 0.0f, ekf_origin_lat_deg_, ekf_origin_lon_deg_, ekf_origin_alt_m_);
+  ekf_origin_last_send_ = std::chrono::steady_clock::now();
+  RCLCPP_INFO(this->get_logger(), "Sent EKF origin to PX4: %.7f, %.7f, %.1f m",
+    ekf_origin_lat_deg_, ekf_origin_lon_deg_, static_cast<double>(ekf_origin_alt_m_));
+}
+
+void TelemetryPublisher::on_ekf_origin_timer()
+{
+  const auto now = std::chrono::steady_clock::now();
+
+  if (!ekf_origin_cmd_id_.empty() &&
+    now - ekf_origin_cmd_started_ > std::chrono::duration<double>(ekf_origin_timeout_s_))
+  {
+    finish_ekf_origin_request(rover_monitor_proto::ACK_FAILED,
+      "PX4 did not acknowledge the EKF origin");
+  }
+
+  const bool px4_connected = px4_status_time_.time_since_epoch().count() != 0 &&
+    now - px4_status_time_ <= kPx4StatusGap;
+  const bool wanted = ekf_origin_auto_set_ || !ekf_origin_cmd_id_.empty();
+  if (ekf_origin_set_ || !wanted || !px4_connected || px4_armed_) {
+    return;
+  }
+  if (now - ekf_origin_last_send_ >= std::chrono::duration<double>(ekf_origin_retry_period_s_)) {
+    send_ekf_origin();
+  }
+}
+
+void TelemetryPublisher::on_vehicle_command_ack(
+  px4_msgs::msg::VehicleCommandAck::ConstSharedPtr msg)
+{
+  if (msg->command != px4_msgs::msg::VehicleCommand::VEHICLE_CMD_SET_GPS_GLOBAL_ORIGIN) {
+    return;
+  }
+  if (msg->result == px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED) {
+    if (!ekf_origin_set_) {
+      RCLCPP_INFO(this->get_logger(), "PX4 accepted the EKF origin %.7f, %.7f, %.1f m",
+        ekf_origin_lat_deg_, ekf_origin_lon_deg_, static_cast<double>(ekf_origin_alt_m_));
+    }
+    ekf_origin_set_ = true;
+    finish_ekf_origin_request(rover_monitor_proto::ACK_COMPLETED,
+      "PX4 accepted the EKF origin");
+    return;
+  }
+  RCLCPP_WARN(this->get_logger(), "PX4 refused the EKF origin (result %u)",
+    static_cast<unsigned>(msg->result));
+  finish_ekf_origin_request(rover_monitor_proto::ACK_FAILED,
+    "PX4 refused the EKF origin (result " + std::to_string(msg->result) + ")");
+}
+
+void TelemetryPublisher::finish_ekf_origin_request(int status, const std::string & message)
+{
+  if (ekf_origin_cmd_id_.empty()) {
+    return;
+  }
+  send_ack(ekf_origin_cmd_id_, rover_monitor_proto::CMD_SET_EKF_ORIGIN, status, message);
+  ekf_origin_cmd_id_.clear();
+}
+
+void TelemetryPublisher::handle_set_network_mode(const std::string & cmd_id,
+  const std::string & payload)
+{
+  rover_monitor_proto::RoverCommand cmd;
+  cmd.ParseFromString(payload);
+  if (!cmd.has_set_network_mode()) {
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_REJECTED, "Missing set_network_mode field");
+    return;
+  }
+
+  const std::string & mode = cmd.set_network_mode().mode();
+  if (!network::is_valid_mode(mode)) {
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_REJECTED, network::unknown_mode_message(mode));
+    return;
+  }
+
+  // A switch drops the page's connection, Disarm and E-STOP included, so never
+  // while armed. What PX4 last reported counts: armed and then silent is still
+  // armed. rover-network.service checks the vehicle file again (rule 8).
+  if (px4_armed_) {
+    const bool heard = px4_status_fresh(std::chrono::steady_clock::now());
+    RCLCPP_WARN(this->get_logger(), "SET_NETWORK_MODE refused: cmd_id=%s mode=%s, PX4 %s",
+      cmd_id.c_str(), mode.c_str(), heard ? "armed" : "armed when last heard, silent now");
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_REJECTED,
+      heard ? network::kRefusedArmed : network::kRefusedArmedNoStatus);
+    return;
+  }
+
+  // Without the service nobody picks the request up, and "accepted" would
+  // promise a switch that never comes.
+  const int64_t now_epoch_s = epoch_now_s();
+  const std::optional<network::NetworkState> state =
+    network::load_network_state(network_state_file_, now_epoch_s, network_state_stale_s_);
+  if (!state) {
+    RCLCPP_WARN(this->get_logger(),
+      "SET_NETWORK_MODE refused: cmd_id=%s mode=%s, no fresh state in '%s'",
+      cmd_id.c_str(), mode.c_str(), network_state_file_.c_str());
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_REJECTED, network::kRefusedNoService);
+    return;
+  }
+
+  const std::string error = network::write_file_atomically(
+    network_request_file_, network::format_request(cmd_id, mode, now_epoch_s));
+  if (!error.empty()) {
+    RCLCPP_ERROR(this->get_logger(), "SET_NETWORK_MODE failed: cmd_id=%s mode=%s: %s",
+      cmd_id.c_str(), mode.c_str(), error.c_str());
+    send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+      rover_monitor_proto::ACK_FAILED,
+      "The request could not be handed to the rover's network service: " + error);
+    return;
+  }
+
+  RCLCPP_INFO(this->get_logger(),
+    "SET_NETWORK_MODE command: cmd_id=%s mode=%s (was mode=%s, active=%s): request in %s",
+    cmd_id.c_str(), mode.c_str(), state->mode.c_str(), state->active.c_str(),
+    network_request_file_.c_str());
+  // The only answer: the page loses its connection during a switch and
+  // follows the outcome in RoverHealth.network.
+  send_ack(cmd_id, rover_monitor_proto::CMD_SET_NETWORK_MODE,
+    rover_monitor_proto::ACK_ACCEPTED, network::accepted_message(mode, state));
+}
+
+bool TelemetryPublisher::px4_status_fresh(std::chrono::steady_clock::time_point now) const
+{
+  return px4_status_time_.time_since_epoch().count() != 0 &&
+         now - px4_status_time_ <= kPx4StatusGap;
+}
+
+void TelemetryPublisher::write_vehicle_state()
+{
+  if (vehicle_state_file_.empty()) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  // Just after a start PX4 has not reported yet, and "armed=0" would be a
+  // guess. The previous file stays until PX4 has had the time to report.
+  if (px4_status_time_.time_since_epoch().count() == 0 && now - start_time_ < kPx4StatusGap) {
+    return;
+  }
+  const std::string error = network::write_file_atomically(vehicle_state_file_,
+    network::format_vehicle_state(epoch_now_s(), px4_armed_, px4_status_fresh(now)));
+  if (error != vehicle_state_error_) {
+    if (error.empty()) {
+      RCLCPP_INFO(this->get_logger(), "Vehicle file %s is written again",
+        vehicle_state_file_.c_str());
+    } else {
+      RCLCPP_WARN(this->get_logger(),
+        "Vehicle file not written (%s): rover-network.service cannot tell whether the "
+        "rover is armed", error.c_str());
+    }
+    vehicle_state_error_ = error;
+  }
+}
+
+void TelemetryPublisher::read_network_state()
+{
+  network_state_ =
+    network::load_network_state(network_state_file_, epoch_now_s(), network_state_stale_s_);
+  std::string summary = "no fresh state, the page shows no network";
+  if (network_state_) {
+    summary = "mode=" + network_state_->mode + " active=" + network_state_->active +
+      " ssid='" + network_state_->ssid + "' clients=" +
+      std::to_string(network_state_->clients) + " last_result=" + network_state_->last_result;
+  }
+  if (summary != network_state_summary_) {
+    RCLCPP_INFO(this->get_logger(), "Rover network (%s): %s",
+      network_state_file_.c_str(), summary.c_str());
+    network_state_summary_ = summary;
+  }
+}
+
 void TelemetryPublisher::publish_vehicle_command(uint32_t command, float param1,
-  float param2)
+  float param2, double param5, double param6, float param7)
 {
   auto msg = px4_msgs::msg::VehicleCommand();
   msg.timestamp = this->now().nanoseconds() / 1000;  // PX4 uses microseconds
   msg.command = command;
   msg.param1 = param1;
   msg.param2 = param2;
+  msg.param5 = param5;
+  msg.param6 = param6;
+  msg.param7 = param7;
   msg.target_system = 1;
   msg.target_component = 1;
   msg.source_system = 1;
@@ -1099,6 +1591,7 @@ std::string TelemetryPublisher::serialise_health(
     cam->set_error_code(cam_msg.error_code);
     cam->set_error_msg(cam_msg.error_msg);
     cam->set_timestamp(cam_msg.timestamp);
+    cam->set_brightness(cam_msg.brightness);
   }
 
   // PX4
@@ -1115,6 +1608,11 @@ std::string TelemetryPublisher::serialise_health(
   px4->set_error_code(msg.px4.error_code);
   px4->set_error_msg(msg.px4.error_msg);
   px4->set_timestamp(msg.px4.timestamp);
+  px4->set_ekf_origin_set(ekf_origin_set_);
+  px4->set_ekf_origin_lat_deg(ekf_origin_lat_deg_);
+  px4->set_ekf_origin_lon_deg(ekf_origin_lon_deg_);
+  px4->set_ekf_origin_alt_m(ekf_origin_alt_m_);
+  px4->set_rc_connected(msg.px4.rc_connected);
 
   // Jetson
   auto * jetson = pb.mutable_jetson();
@@ -1153,6 +1651,45 @@ std::string TelemetryPublisher::serialise_health(
   nav2->set_error_msg(msg.nav2.error_msg);
   nav2->set_timestamp(msg.nav2.timestamp);
 
+  // Readiness verdict. A health message without one (empty state: it does not
+  // come from this aggregator) is sent without the field, so that the Control
+  // Center treats it like an older rover instead of as "never ready".
+  if (!msg.readiness.state.empty()) {
+    auto * readiness = pb.mutable_readiness();
+    readiness->set_state(msg.readiness.state);
+    readiness->set_ready_to_arm(msg.readiness.ready_to_arm);
+    for (const auto & item_msg : msg.readiness.items) {
+      auto * item = readiness->add_items();
+      item->set_code(item_msg.code);
+      item->set_severity(item_msg.severity);
+      item->set_part(item_msg.part);
+      item->set_message(item_msg.message);
+      item->set_action(item_msg.action);
+      item->set_healing(item_msg.healing);
+    }
+    readiness->set_drive_mode(msg.readiness.drive_mode);
+    readiness->set_drive_mode_state(msg.readiness.drive_mode_state);
+    readiness->set_drive_mode_detail(msg.readiness.drive_mode_detail);
+    readiness->set_supervisor_state(msg.readiness.supervisor_state);
+    readiness->set_bench_mode(msg.readiness.bench_mode);
+  }
+
+  // Rover network (design D6). Left out without a fresh state from
+  // rover-network.service, so the Control Center can tell "no network
+  // service" from a real state.
+  if (network_state_) {
+    const int32_t revert_in_s = network::revert_in_s(network_state_->revert_at, epoch_now_s());
+    auto * network_status = pb.mutable_network();
+    network_status->set_mode(network_state_->mode);
+    network_status->set_active(network_state_->active);
+    network_status->set_ssid(network_state_->ssid);
+    network_status->set_address(network_state_->address);
+    network_status->set_clients(network_state_->clients);
+    network_status->set_detail(network_state_->detail);
+    network_status->set_revert_in_s(revert_in_s);
+    network_status->set_last_result(network_state_->last_result);
+  }
+
   std::string payload;
   pb.SerializeToString(&payload);
   return payload;
@@ -1190,8 +1727,201 @@ void TelemetryPublisher::on_health(rover_monitor::msg::RoverHealth::ConstSharedP
   }
 }
 
+std::string TelemetryPublisher::serialise_ego(const rover_monitor::msg::EgoState & msg) const
+{
+  rover_monitor_proto::EgoState pb;
+  pb.set_seq(msg.seq);
+  pb.set_timestamp(msg.timestamp);
+  pb.set_base_frame(msg.base_frame);
+
+  pb.set_cmd_valid(msg.cmd_valid);
+  pb.set_cmd_vx(msg.cmd_vx);
+  pb.set_cmd_wz(msg.cmd_wz);
+  pb.set_cmd_age_ms(msg.cmd_age_ms);
+  pb.set_cmd_topic(msg.cmd_topic);
+
+  pb.set_odom_valid(msg.odom_valid);
+  pb.set_odom_vx(msg.odom_vx);
+  pb.set_odom_vy(msg.odom_vy);
+  pb.set_odom_wz(msg.odom_wz);
+  pb.set_odom_age_ms(msg.odom_age_ms);
+  pb.set_odom_topic(msg.odom_topic);
+
+  pb.set_map_valid(msg.map_valid);
+  pb.set_map_x(msg.map_x);
+  pb.set_map_y(msg.map_y);
+  pb.set_map_yaw(msg.map_yaw);
+
+  auto copy_path = [](const rover_monitor::msg::EgoPath & in, rover_monitor_proto::EgoPath * out) {
+      out->mutable_x()->Reserve(static_cast<int>(in.x.size()));
+      out->mutable_y()->Reserve(static_cast<int>(in.y.size()));
+      for (const float x : in.x) {out->add_x(x);}
+      for (const float y : in.y) {out->add_y(y);}
+      out->set_status(in.status);
+      out->set_age_ms(in.age_ms);
+      out->set_frame_id(in.frame_id);
+    };
+  copy_path(msg.global_plan, pb.mutable_global_plan());
+  copy_path(msg.local_plan, pb.mutable_local_plan());
+
+  pb.set_goal_valid(msg.goal_valid);
+  pb.set_goal_x(msg.goal_x);
+  pb.set_goal_y(msg.goal_y);
+  pb.set_goal_yaw(msg.goal_yaw);
+
+  // Left out until the probe has read the URDF: the page then draws a
+  // placeholder instead of an outline it would have to guess.
+  if (msg.geometry.valid) {
+    auto * geometry = pb.mutable_geometry();
+    geometry->set_robot_name(msg.geometry.robot_name);
+    for (const auto & wheel_msg : msg.geometry.wheels) {
+      auto * wheel = geometry->add_wheels();
+      wheel->set_x(wheel_msg.x);
+      wheel->set_y(wheel_msg.y);
+      wheel->set_radius(wheel_msg.radius);
+      wheel->set_width(wheel_msg.width);
+      wheel->set_steerable(wheel_msg.steerable);
+    }
+    geometry->set_has_body(msg.geometry.has_body);
+    geometry->set_body_min_x(msg.geometry.body_min_x);
+    geometry->set_body_max_x(msg.geometry.body_max_x);
+    geometry->set_body_min_y(msg.geometry.body_min_y);
+    geometry->set_body_max_y(msg.geometry.body_max_y);
+    geometry->set_wheelbase_m(msg.geometry.wheelbase_m);
+    geometry->set_max_steer_rad(msg.geometry.max_steer_rad);
+  }
+
+  pb.set_costmap_pose_valid(msg.costmap_pose_valid);
+  pb.set_costmap_frame(msg.costmap_frame);
+  pb.set_costmap_x(msg.costmap_x);
+  pb.set_costmap_y(msg.costmap_y);
+  pb.set_costmap_yaw(msg.costmap_yaw);
+  pb.set_odom_pose_valid(msg.odom_pose_valid);
+  pb.set_odom_frame(msg.odom_frame);
+  pb.set_odom_pose_x(msg.odom_pose_x);
+  pb.set_odom_pose_y(msg.odom_pose_y);
+  pb.set_odom_pose_yaw(msg.odom_pose_yaw);
+  pb.set_semantic_map_pose_valid(msg.semantic_map_pose_valid);
+  pb.set_semantic_map_frame(msg.semantic_map_frame);
+  pb.set_semantic_map_id(msg.semantic_map_id);
+  pb.set_semantic_map_x(msg.semantic_map_x);
+  pb.set_semantic_map_y(msg.semantic_map_y);
+  pb.set_semantic_map_yaw(msg.semantic_map_yaw);
+
+  std::string payload;
+  pb.SerializeToString(&payload);
+  return payload;
+}
+
+std::string TelemetryPublisher::serialise_ego_semantic_map(
+  const rover_monitor::msg::EgoSemanticMap & msg) const
+{
+  rover_monitor_proto::EgoSemanticMap pb;
+  pb.set_id(msg.id);
+  pb.set_timestamp(msg.timestamp);
+  pb.set_source_topic(msg.source_topic);
+  pb.set_frame_id(msg.frame_id);
+  pb.mutable_shapes()->Reserve(static_cast<int>(msg.shapes.size()));
+  for (const auto & shape_msg : msg.shapes) {
+    auto * shape = pb.add_shapes();
+    shape->set_kind(shape_msg.kind);
+    shape->set_label(shape_msg.label);
+    shape->set_rgb(shape_msg.rgb);
+    shape->set_width(shape_msg.width);
+    shape->mutable_xy()->Reserve(static_cast<int>(shape_msg.xy.size()));
+    for (const float v : shape_msg.xy) {shape->add_xy(v);}
+  }
+
+  std::string payload;
+  pb.SerializeToString(&payload);
+  return payload;
+}
+
+void TelemetryPublisher::on_ego_semantic_map(
+  rover_monitor::msg::EgoSemanticMap::ConstSharedPtr msg)
+{
+  mqtt_connected_ = mqtt_client_ && mqtt_client_->is_connected();
+  if (!mqtt_connected_) { return; }
+
+  const std::string payload = serialise_ego_semantic_map(*msg);
+  try {
+    mqtt_client_->publish(ego_semantic_map_topic_, payload.data(), payload.size(),
+      telemetry_qos_, false);
+  } catch (const mqtt::exception & e) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+      "MQTT ego semantic map publish failed: %s", e.what());
+    mqtt_connected_ = false;
+    return;
+  }
+  if (msg->id != ego_semantic_map_logged_id_) {
+    ego_semantic_map_logged_id_ = msg->id;
+    RCLCPP_INFO(this->get_logger(), "Semantic map %08x sent on %s: %zu outlines, %zu bytes",
+      msg->id, ego_semantic_map_topic_.c_str(), msg->shapes.size(), payload.size());
+  }
+}
+
+std::string TelemetryPublisher::serialise_ego_costmap(
+  const rover_monitor::msg::EgoCostmap & msg) const
+{
+  rover_monitor_proto::EgoCostmap pb;
+  pb.set_seq(msg.seq);
+  pb.set_timestamp(msg.timestamp);
+  pb.set_source_topic(msg.source_topic);
+  pb.set_frame_id(msg.frame_id);
+  pb.set_resolution(msg.resolution);
+  pb.set_width(msg.width);
+  pb.set_height(msg.height);
+  pb.set_origin_x(msg.origin_x);
+  pb.set_origin_y(msg.origin_y);
+  pb.set_origin_yaw(msg.origin_yaw);
+  pb.set_age_ms(msg.age_ms);
+  pb.set_encoding(msg.encoding);
+  pb.set_cells(msg.cells.data(), msg.cells.size());
+
+  std::string payload;
+  pb.SerializeToString(&payload);
+  return payload;
+}
+
+void TelemetryPublisher::on_ego_costmap(rover_monitor::msg::EgoCostmap::ConstSharedPtr msg)
+{
+  mqtt_connected_ = mqtt_client_ && mqtt_client_->is_connected();
+  if (!mqtt_connected_) { return; }
+
+  const std::string payload = serialise_ego_costmap(*msg);
+  try {
+    mqtt_client_->publish(ego_costmap_topic_, payload.data(), payload.size(), telemetry_qos_,
+      false);
+  } catch (const mqtt::exception & e) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+      "MQTT ego costmap publish failed: %s", e.what());
+    mqtt_connected_ = false;
+  }
+}
+
+void TelemetryPublisher::on_ego(rover_monitor::msg::EgoState::ConstSharedPtr msg)
+{
+  mqtt_connected_ = mqtt_client_ && mqtt_client_->is_connected();
+  if (!mqtt_connected_) { return; }
+
+  const std::string payload = serialise_ego(*msg);
+  try {
+    mqtt_client_->publish(ego_topic_, payload.data(), payload.size(), telemetry_qos_, false);
+  } catch (const mqtt::exception & e) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+      "MQTT ego publish failed: %s", e.what());
+    mqtt_connected_ = false;
+  }
+}
+
 void TelemetryPublisher::on_heartbeat_timer()
 {
+  // The rover network files wait neither for the broker nor for health data:
+  // rover-network.service needs the armed state also while no page can reach
+  // the rover, which is when the rover's own network matters most.
+  write_vehicle_state();
+  read_network_state();
+
   if (!latest_health_) { return; }
 
   mqtt_connected_ = mqtt_client_ && mqtt_client_->is_connected();
@@ -1280,54 +2010,59 @@ void TelemetryPublisher::on_nav2_action_status(
 {
   using action_msgs::msg::GoalStatus;
 
-  std::lock_guard<std::mutex> lock(nav2_mutex_);
-  // RCC path owns its goal; don't interfere.
-  if (active_nav2_goal_handle_ || !external_goal_active_) {
-    return;
-  }
-
-  for (const auto & status : msg->status_list) {
-    if (status.goal_info.goal_id.uuid != external_goal_uuid_) {
-      continue;
-    }
-    const auto s = status.status;
-    if (s == GoalStatus::STATUS_EXECUTING || s == GoalStatus::STATUS_ACCEPTED) {
-      // Feedback callback handles the progressive updates.
+  // publish_nav2_status() takes nav2_mutex_ itself, and std::mutex is not
+  // recursive: update under the lock, publish after releasing it. Publishing
+  // with the lock held deadlocked the whole monitor container as soon as a
+  // goal sent from the CLI or RViz finished.
+  {
+    std::lock_guard<std::mutex> lock(nav2_mutex_);
+    // RCC path owns its goal; don't interfere.
+    if (active_nav2_goal_handle_ || !external_goal_active_) {
       return;
     }
 
-    std::string label;
-    std::string feedback;
-    int32_t error_code = 0;
-    switch (s) {
-      case GoalStatus::STATUS_SUCCEEDED:
-        label = "SUCCEEDED"; feedback = "succeeded"; break;
-      case GoalStatus::STATUS_CANCELED:
-        label = "CANCELED";  feedback = "canceled";  break;
-      case GoalStatus::STATUS_CANCELING:
-        label = "CANCELING"; feedback = "canceling";
-        // Still active — don't clear external_goal_active_.
-        nav2_status_.goal_status_label = std::move(label);
-        nav2_status_.feedback_status = std::move(feedback);
-        publish_nav2_status();
+    for (const auto & status : msg->status_list) {
+      if (status.goal_info.goal_id.uuid != external_goal_uuid_) {
+        continue;
+      }
+      const auto s = status.status;
+      if (s == GoalStatus::STATUS_EXECUTING || s == GoalStatus::STATUS_ACCEPTED) {
+        // Feedback callback handles the progressive updates.
         return;
-      case GoalStatus::STATUS_ABORTED:
-        label = "ABORTED"; feedback = "aborted"; error_code = 4; break;
-      default:
-        label = "UNKNOWN"; feedback = "unknown"; error_code = 5; break;
-    }
+      }
+      if (s == GoalStatus::STATUS_CANCELING) {
+        // Still active — don't clear external_goal_active_.
+        nav2_status_.goal_status_label = "CANCELING";
+        nav2_status_.feedback_status = "canceling";
+        break;
+      }
 
-    nav2_status_.navigating = false;
-    nav2_status_.goal_status_label = std::move(label);
-    nav2_status_.feedback_status = std::move(feedback);
-    nav2_status_.distance_remaining_m = 0.0f;
-    nav2_status_.eta_seconds = 0.0f;
-    nav2_status_.number_of_poses_remaining = 0;
-    nav2_status_.error_code = error_code;
-    nav2_status_.error_msg.clear();
-    external_goal_active_ = false;
-    external_goal_uuid_.fill(0);
-    break;
+      std::string label;
+      std::string feedback;
+      int32_t error_code = 0;
+      switch (s) {
+        case GoalStatus::STATUS_SUCCEEDED:
+          label = "SUCCEEDED"; feedback = "succeeded"; break;
+        case GoalStatus::STATUS_CANCELED:
+          label = "CANCELED";  feedback = "canceled";  break;
+        case GoalStatus::STATUS_ABORTED:
+          label = "ABORTED"; feedback = "aborted"; error_code = 4; break;
+        default:
+          label = "UNKNOWN"; feedback = "unknown"; error_code = 5; break;
+      }
+
+      nav2_status_.navigating = false;
+      nav2_status_.goal_status_label = std::move(label);
+      nav2_status_.feedback_status = std::move(feedback);
+      nav2_status_.distance_remaining_m = 0.0f;
+      nav2_status_.eta_seconds = 0.0f;
+      nav2_status_.number_of_poses_remaining = 0;
+      nav2_status_.error_code = error_code;
+      nav2_status_.error_msg.clear();
+      external_goal_active_ = false;
+      external_goal_uuid_.fill(0);
+      break;
+    }
   }
   publish_nav2_status();
 }

@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Generate RTAB-Map marker settings, course_localizer parameters, the lane
+map (format 2 courses) and, with --base-world, a simulation world and a
+preview from a course file.
+
+  course_gen <course.yaml> --out-dir DIR [--base-world BASE.sdf] [--preview | --no-preview]
+
+--base-world: format 1 or a course without a hall: the world the markers are
+added to. A course with a hall (sim.hall): the world whose shell (physics,
+plugins, lights, coordinates; not its models) the generated hall uses, e.g.
+src/description_robot/worlds/warehouse.sdf.
+"""
+import argparse
+import sys
+
+from course_map.course import CourseError
+from course_map.generate import generate
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('course')
+    ap.add_argument('--out-dir', required=True)
+    ap.add_argument('--base-world', help='Gazebo world: markers are added to it, or its shell is used (hall)')
+    pv = ap.add_mutually_exclusive_group()
+    pv.add_argument('--preview', dest='preview', action='store_true', default=None,
+                    help='write preview.png (default: with a world)')
+    pv.add_argument('--no-preview', dest='preview', action='store_false')
+    a = ap.parse_args()
+    try:
+        out = generate(a.course, a.out_dir, a.base_world, a.preview)
+    except (CourseError, OSError, ValueError) as e:
+        print(f'course_gen: {e}', file=sys.stderr)
+        return 1
+    for k, v in out.items():
+        print(f'{k}: {v}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

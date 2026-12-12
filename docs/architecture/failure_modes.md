@@ -5,7 +5,7 @@ owner: architecture_team
 agent: Copilot
 last_updated: 2026-02-17
 doc_type: architecture
-ros_distro: humble
+ros_distro: jazzy
 ---
 ## Visual-Inertial Odometry (RTAB-Map)
 

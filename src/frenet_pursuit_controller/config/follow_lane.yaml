@@ -1,0 +1,248 @@
+# Frenet planner + pure pursuit (frenet_pursuit_controller::FrenetPursuitController).
+#
+# Reference block for the controller_server; every value here is the plugin's default, so a
+# parameter left out behaves the same. The values the rover stack runs with are in
+# src/ackermann_nav2_bringup/config/nav2_params_follow_lane.yaml (plugin id FollowLane, beside
+# MPPI; only what differs from these defaults, each from a measurement).
+# The control period starts as the controller_server's controller_frequency and is then
+# measured from the calls on the node clock (the server paces its loop on wall time, so in a
+# simulation slower than real time a cycle is shorter in sim time; control_period.hpp).
+#
+# Units are in the names. The path may come in any frame (the lane route comes in `course`);
+# the planner works in the path's frame and gets the rover's pose there from TF each cycle.
+# Only the collision check uses the local costmap's frame.
+controller_server:
+  ros__parameters:
+    FollowLane:
+      plugin: "frenet_pursuit_controller::FrenetPursuitController"
+
+      # --- Speeds and limits -----------------------------------------------------------------
+      max_speed_mps: 0.5            # target speed on the lane (setSpeedLimit scales or caps it)
+      min_speed_mps: 0.30           # a commanded speed is 0 or at least this (the real ESC does
+                                    # not move below about 0.27 m/s); the profile never crawls
+      max_accel_mps2: 0.5           # speed profile acceleration limit
+      max_decel_mps2: 0.5           # speed profile deceleration limit (path end, curves, obstacle)
+      max_obstacle_decel_mps2: 0.0  # the same for the profiles that stop before an obstacle (the
+                                    # obstacle stop, a borrow's approach, wait and commit points);
+                                    # 0: max_decel_mps2
+      max_lateral_accel_mps2: 1.0   # speed limit in curves: v <= sqrt(a_lat / |curvature|)
+      stop_approach_m: 0.0          # the last metres before a stop (path end, obstacle) at
+                                    # min_speed_mps, so the stop is commanded from that speed;
+                                    # 0: the profile reaches min_speed_mps at the stop point
+      min_turning_radius_m: 0.45    # curvature limit 1 / r for candidates and for pure pursuit
+
+      # --- Frenet planner (Werling et al. 2010, low-speed form d(s)) -------------------------
+      horizon_min_s: 2.0            # candidate horizons T from horizon_min_s ...
+      horizon_max_s: 8.0            # ... to horizon_max_s ...
+      horizon_step_s: 0.5           # ... in this step (13 candidates per end offset)
+      lateral_end_offsets_m: [0.0]  # end offsets from the lane centre; v1 plans to the centre only
+      weight_jerk: 1.0              # cost: weight_jerk * integral of d'''(s)^2 ds
+      weight_time: 1.0              #     + weight_time * T
+      weight_end_offset: 100.0      #     + weight_end_offset * d_end^2
+      min_lateral_length_m: 0.3     # shortest arc length over which an offset is removed
+      lateral_length_speed_mps: 0.0 # > 0: an offset is removed over at most T * this speed, the
+                                    # lengths of that speed also when driving faster (the
+                                    # curvature and lateral acceleration limits decide); 0: over
+                                    # the distance the speed profile covers in T
+      collision_check: true         # check the trajectory's footprint in the local costmap
+      collision_check_length_m: 2.0 # arc length of the trajectory checked for collisions
+      obstacle_stop_margin_m: 0.10  # stop this far before the first footprint in collision
+      obstacle_restart_distance_m: 0.10  # stopped for an obstacle: drive again only when the
+                                         # way is free or the stop point has moved this far on
+
+      # --- Hold and re-plan ------------------------------------------------------------------
+      replan_every_n_cycles: 5      # the held trajectory is re-planned every n control cycles;
+                                    # at once on a new path, a changed speed limit, a collision
+                                    # on the held trajectory, or a tracking error beyond:
+      replan_max_lateral_error_m: 0.10
+      replan_max_heading_error_rad: 0.35
+      start_from_held_max_lateral_error_m: 0.04     # a re-plan starts from the held trajectory's
+      start_from_held_max_heading_error_rad: 0.15   # state while the error is below both, else
+                                                    # from the measured state
+      max_heading_error_rad: 1.2    # heading off the path beyond this: no valid control
+      max_distance_from_path_m: 1.0 # farther from the path than this: no valid control
+
+      # --- Pure pursuit (Coulter 1992), reference point = rear axle --------------------------
+      lookahead_time_s: 0.6         # look-ahead L = clamp(v * lookahead_time_s, min, max)
+      lookahead_min_m: 0.25
+      lookahead_max_m: 0.6
+      latency_s: 0.25               # the pose is predicted this far ahead (measured speed and
+                                    # yaw rate) before the target point is chosen; the default
+                                    # is the robust choice for an unmeasured drive (dead time
+                                    # 0.10 s + lag 0.15 s assumed): measure and set it
+      speed_latency_s: -1.0         # prediction used for the speed and the stop; negative means
+                                    # the same as latency_s
+      speed_hold_periods: 0.0       # the speed command is the profile's lowest speed over this
+                                    # many measured periods of travel after speed_latency_s (a
+                                    # limit ahead holds until the next command; the stop keeps
+                                    # its half-cycle rule); 0: the speed at the predicted station
+      stop_run_on_s: 0.0            # the drive's run-on after a zero speed command, as a time:
+                                    # the stop is commanded v x stop_run_on_s earlier (v the
+                                    # measured speed, at most min_speed_mps); 0: half a cycle's
+                                    # travel only
+      # The pure pursuit and speed profile values above (look-ahead, latencies, speed hold,
+      # stop_run_on_s, the accelerations and decelerations, stop_approach_m) can be changed at
+      # run time with ros2 param set (tuning); the files stay the record.
+
+      # --- Steering law ------------------------------------------------------------------------
+      steering_law: "pure_pursuit"  # "pure_pursuit": the look-ahead above; "feedforward_feedback":
+                                    # the held trajectory's curvature fed forward where the
+                                    # command acts plus feedback on the lateral and heading error
+                                    # of the predicted pose (latency_s) against the trajectory
+                                    # (feedforward_feedback.hpp); the look-ahead values are then
+                                    # unused. The speed command and the stop are the same for both
+      ff_lead_s: 0.05               # feed-forward window centred this far (s of travel) ...
+      ff_lead_periods: 1.0          # ... plus this many control periods beyond the predicted
+                                    # station (the hold and the velocity smoother's tick)
+      ff_window_s: 0.30             # mean curvature over this much travel (s): a lane's curvature
+                                    # step becomes a ramp, the reference line's ripple between the
+                                    # route's nodes averages out
+      fb_length_time_s: 0.5         # feedback response length l = clamp(v * time, min, max):
+      fb_length_min_m: 0.25         # k_lateral = 1 / l^2, k_heading = 2 fb_damping / l (pure
+      fb_length_max_m: 0.6          # pursuit with look-ahead L: l = L / 1.41, damping 0.71)
+      fb_damping: 0.8
+      fb_max_approach_rad: 0.35     # largest heading the feedback aims at against the trajectory
+                                    # (large lateral errors approach at this angle)
+      yaw_rate_speed: "command"     # the speed the yaw rate is made for (yaw rate = speed x
+                                    # curvature): "command" (Nav2's convention) or "predicted"
+                                    # (the measured speed moved toward the command by the speed
+                                    # response: v + (v_cmd - v)(1 - exp(-latency_s /
+                                    # speed_latency_s)))
+      # The ff_ and fb_ values can be changed at run time too, and so can steering_law itself
+      # (ros2 param set ... FollowLane.steering_law feedforward_feedback; from the next cycle,
+      # another value is refused with the reason).
+
+      # --- Angular command ---------------------------------------------------------------------
+      angular_output: "yaw_rate"    # "yaw_rate": v * curvature (Nav2's convention);
+                                    # "steering": atan(wheel_base_m * curvature) /
+                                    # steering_per_angular_command, for a drive that turns the
+                                    # angular command into a fixed steering angle per unit
+                                    # whatever the speed (PX4 RoverManual through px4_bringup)
+      wheel_base_m: 0.174
+      steering_per_angular_command: 0.4   # steering angle (rad) per unit of angular command
+
+      # --- Passing a blocked lane through the oncoming lane -----------------------------------
+      lane_borrow: false            # off: the planner keeps to lateral_end_offsets_m and nothing
+                                    # below in this block is used. On: end offsets every
+                                    # lateral_sample_step_m across the own lane and, where
+                                    # allowed, the oncoming lane; among the trajectories free of
+                                    # contact that keep the body inside its lines: the fewest
+                                    # poses inside pass_clearance_m, then the smallest offset, at
+                                    # equal size the one away from the oncoming lane, then the
+                                    # lowest cost. None valid: the lane-centre plan above
+                                    # (obstacle stop)
+      lateral_sample_step_m: 0.05   # grid of the end offsets between the corridor's bounds at the
+                                    # rover (0 is always one of them)
+      lane_width_m: 0.0             # line centre to line centre; 0 = unknown: no corridor, as
+      line_width_m: 0.0             # lane_borrow off (the launch file sets both from the lane map)
+      oncoming_lane_side: "left"    # side of the oncoming lane ("left" for right-hand traffic;
+                                    # the launch file sets it from the lane map)
+      line_margin_m: 0.02           # the body outline stays this far inside the lines' inner faces
+      outline_front_m: 0.237        # body outline from base_link (rear axle centre): front, rear
+      outline_rear_m: 0.066         # and half width (the rover's chassis); used for the corridor
+      outline_half_width_m: 0.087   # only; collisions use the costmap footprint (the same
+                                    # outline grown by footprint_padding, nav2_params.yaml)
+      no_borrow_before_path_end_m: 1.0  # never in the oncoming lane on a path's last metres
+      borrow_zone_margin_m: 0.30    # the no-borrow zones grow by this along the path, both ends
+      borrow_confirm_s: 1.0         # a borrow starts only after every plan for this long (node
+                                    # clock) found the own lane blocked (no own-lane candidate
+                                    # free: the obstacle stop) ...
+      borrow_confirm_station_tolerance_m: 0.15  # ... with the first contact within this of the
+                                    # same station; one free plan starts the count again. Until
+                                    # then the rover approaches and brakes for the stop
+      borrow_max_speed_mps: 0.50    # speed cap of a trajectory outside the own lane, and of the
+                                    # approach while the own lane is blocked (the pass speed); the
+                                    # rover brakes down to it (max_decel_mps2) from the first
+                                    # blocked plan on; a slower target speed is kept
+      borrow_move_out_curvature_share: 0.8  # a move out of the own lane only within this share
+                                    # of the curvature limit (1 / min_turning_radius_m); the rest
+                                    # is steering authority to correct the tracking error. A box
+                                    # that leaves less room is stopped for in the lane
+      pass_clearance_m: 0.10        # clearance kept beyond the costmap footprint where it can
+                                    # (the footprint grown by this, as Nav2's padFootprint; a
+                                    # circle in radius): one costmap cell, so a held pass survives
+                                    # the obstacle's picture growing by a cell, plus the largest
+                                    # tracking error in a pass plus what the footprint can cut
+                                    # between two check poses, see the change's design (D12)
+      borrow_view_scan_topic: "/scan"  # the view rule (D17), on with lane borrowing; "" switches
+                                    # it off (unseen space then counts as free). A pass leaves
+                                    # the own lane only once this scan has
+                                    # seen the space it moves into: every pose of the move out
+                                    # whose body is outside the own lane, up to the own lane's
+                                    # first contact + borrow_view_beyond_contact_m, needs every
+                                    # cell under the costmap footprint's area there (the padded
+                                    # polygon at the pose's heading, inside as well as along its
+                                    # edges) seen within borrow_view_memory_s. Until then the
+                                    # same move out stops at the commit point (the last station
+                                    # with the stopped body inside the own lane, less
+                                    # borrow_view_stop_margin_m) and the rover waits there while
+                                    # the lane stays blocked. Seen space: a grid in the local
+                                    # costmap's frame and cell size, every scan marking the cells
+                                    # along its rays up to the hit (its cell included) or up to
+                                    # borrow_view_max_range_m (+inf), with the sensor pose from TF
+                                    # at the scan's stamp, and the footprint's area where the
+                                    # rover stood then; NaN, -inf and returns nearer than range_min mark
+                                    # nothing, a scan without a transform marks nothing
+      borrow_view_max_range_m: 2.5  # rays mark at most this far from the sensor (the local
+                                    # costmap's obstacle_max_range: beyond it an obstacle would not
+                                    # be in the costmap, so the space does not count as seen)
+      borrow_view_memory_s: 150.0   # a cell counts as seen this long after a scan saw it (static
+                                    # world; does not cover something that enters seen space from
+                                    # outside the camera's view). At least borrow_wait_limit_s
+                                    # (below; the plugin warns at configure when it is shorter): a
+                                    # wait of up to the limit must be able to end in a pass whose
+                                    # move out beside the obstacle was seen on the approach;
+                                    # shorter, the pass stops at the lane edge for good (design
+                                    # D19, Findings 21). 150 s = the wait limit 120 s + 30 s. The
+                                    # stack has no model of oncoming traffic yet; when it gets one
+                                    # this memory is revisited with it
+      borrow_view_beyond_contact_m: 0.29  # the stretch that must have been seen ends this far
+                                    # beyond the own lane's first contact (the costmap footprint's
+                                    # front, 0.237 m + footprint_padding 0.05 m: base_link abreast
+                                    # of the obstacle's near face)
+      borrow_view_stop_margin_m: 0.0  # the commit point lies this far before the last station
+                                    # with the stopped body inside the own lane
+      borrow_wait_gap_m: 0.85       # with the own lane blocked where borrowing is allowed and
+                                    # no pass possible now (both lanes blocked), the rover stops
+                                    # this far before the blockage instead of
+                                    # obstacle_stop_margin_m and waits there, so that a pass can
+                                    # still start from standstill once the oncoming lane clears:
+                                    # along the path, base_link's station to the station where the
+                                    # costmap footprint first touches the blockage. The room a
+                                    # pass needs from standstill (closed loop) plus a margin (the
+                                    # change's design, D18); 0: off (the stop of version 1)
+      borrow_wait_limit_s: 120.0    # while the rover stands held at the wait point (above) or at
+                                    # the lane edge for the view (D17), the wait counts as
+                                    # progress for Nav2 (the lane trees' progress checker,
+                                    # frenet_pursuit_controller::LaneWaitProgressChecker) for at
+                                    # most this long (node clock); beyond it the goal ends with
+                                    # "the lane has been blocked for ... s" (FOLLOW_PATH error
+                                    # 107, not retried by the lane trees), the rover standing.
+                                    # 0: a wait is no progress (Nav2's 10 s rule ends it), and
+                                    # FollowLane ends nothing (design D19). Not longer than
+                                    # borrow_view_memory_s (above; warned at configure): after a
+                                    # wait longer than the memory the space beside the obstacle
+                                    # counts as unseen again, and the pass stops at the lane edge
+                                    # (design Findings 21)
+      borrow_block_memory_s: 30.0   # what is known about a blockage (its place, since when, the
+                                    # wait) outlives the path and the controller server's reset
+                                    # after a goal: a new path over that place takes it over if
+                                    # it was last found at most this long ago, so the rover does
+                                    # not drive past the wait point while the block is confirmed
+                                    # again (design D19); a path in another frame drops it
+      no_borrow_zones: ""           # polygons [[[x, y], [x, y], ...], ...] where the oncoming lane
+                                    # is never used (junctions; the launch file computes them
+                                    # from the lane map)
+      no_borrow_zones_frame: ""     # frame of the zones; empty = no zones given: no borrowing,
+                                    # end offsets inside the own lane only. A path in another
+                                    # frame is driven without borrowing (one warning)
+
+      # --- Reference line from the Nav2 path -------------------------------------------------
+      path_simplify_tolerance_m: 0.003  # Douglas-Peucker tolerance before the spline
+      path_knot_spacing_m: 0.25         # longest distance between spline knots
+
+      # --- Outputs ---------------------------------------------------------------------------
+      trajectory_topic: "optimal_trajectory"        # nav_msgs/Path, path frame (Control Center
+                                                    # ego view reads /optimal_trajectory)
+      lookahead_topic: "FollowLane/lookahead_point" # visualization_msgs/Marker (default is
+                                                    # <plugin id>/lookahead_point)

@@ -23,4 +23,15 @@ rover_manual_mode:
   ros__parameters:
     skip_message_compatibility_check: true
     use_stamped: true
-    bidirectional_esc: false
+    bidirectional_esc: false   # launch arg reversible_drive overrides this
+    # Only used with a bidirectional ESC (reversible_drive:=true), so the
+    # forward-only ESC of the simulation keeps the plain mapping. Throttle
+    # maps to PWM 1500 + 400 * throttle. Measured on the rover's floor
+    # 2026-12-04: the ESC starts the motor at 1600 us forward (0.25) and
+    # 1400 us reverse; below that the wheels do not turn at all, which is why
+    # slow Nav2 commands (<= 0.3 m/s = 1560 us) only steered.
+    reversible_esc:
+      min_throttle: 0.25           # every command >= speed_deadband starts the motor
+      max_throttle_forward: 0.4    # 1660 us = 0.8 m/s commanded (max_speed 2.0)
+      max_throttle_reverse: 0.3    # 1380 us = 0.6 m/s commanded
+      speed_deadband: 0.05         # |linear.x| below this [m/s] is a stop

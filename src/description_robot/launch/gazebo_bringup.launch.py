@@ -32,6 +32,7 @@ def generate_launch_description() -> LaunchDescription:
     x_pos = LaunchConfiguration('x')
     y_pos = LaunchConfiguration('y')
     z_pos = LaunchConfiguration('z')
+    yaw_pos = LaunchConfiguration('yaw')
     gz_args = LaunchConfiguration('gz_args')
     depth_camera = LaunchConfiguration('depth_camera')
     enable_t265 = LaunchConfiguration('enable_t265')
@@ -69,6 +70,8 @@ def generate_launch_description() -> LaunchDescription:
     declare_x = DeclareLaunchArgument('x', default_value='0.0', description='Initial X position in meters.')
     declare_y = DeclareLaunchArgument('y', default_value='0.0', description='Initial Y position in meters.')
     declare_z = DeclareLaunchArgument('z', default_value='0.1', description='Initial Z position in meters.')
+    declare_yaw = DeclareLaunchArgument('yaw', default_value='0.0',
+                                        description='Initial heading in radians (0 = facing +x).')
     declare_depth_camera = DeclareLaunchArgument(
         'depth_camera', default_value='l515',
         description='Depth camera for RTAB-Map (l515 or d435i); drives bridge topics and URDF TF frames.')
@@ -176,6 +179,7 @@ def generate_launch_description() -> LaunchDescription:
             '-x', x_pos,
             '-y', y_pos,
             '-z', z_pos,
+            '-Y', yaw_pos,
         ],
         output='screen',
     )
@@ -219,6 +223,7 @@ def generate_launch_description() -> LaunchDescription:
             declare_x,
             declare_y,
             declare_z,
+            declare_yaw,
             declare_depth_camera,
             declare_enable_t265,
             declare_enable_rplidar,
