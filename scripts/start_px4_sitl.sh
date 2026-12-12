@@ -187,6 +187,24 @@ fi
 # 1.9-2.0/s (3.3-3.9 with 0.05), lane max 0.023-0.026 m, stops within
 # 0.014 m; a 0.3 rad/s kick at 2 m/s overshoots 7 % (29 % with 0.05) and
 # stays quiet; standing armed with a yaw-rate command the steering stays 0.
+# RA_STOP_BRAKE 1 (PX4 patch 6a81d7c484 on the fork's main; a PX4 without
+# it ignores the parameter): at a zero speed setpoint PX4's speed
+# controller keeps braking with its proportional term until the measured speed
+# is below RO_SPEED_TH, instead of throttle 0 and the motor braking alone (time
+# constant 0.485 s). Needs RA_RATE_SPD_SRC 1 (with the throttle's speed the
+# yaw-rate controller steers the wrong way while braking) and the reversible
+# mapping (otherwise a negative throttle is a slower forward wheel). Measured
+# in the sim on 2026-12-12 (log/scenario_checks/px4brake/), Rover Speed Rate,
+# a zero on /cmd_vel: from 0.30 m/s the rover stands after 0.062 m (0.153 m
+# before), from 1 m/s after 0.18-0.20 m, from 2 m/s after 0.53-0.65 m (0.99 m;
+# throttle at -1 for 0.01-0.02 s, two wheels slip for 0.6-0.8 s, heading
+# within 0.1 deg); decay time constant 0.16-0.17 s (0.21-0.23 s from 2 m/s);
+# no reverse motion, no hunting, standing armed the throttle stays 0, a push
+# to 0.23 m/s is braked out in 0.3 s; a start right after a stop: dead time
+# 0.046 s, t90 0.40 s (0.027 / 0.37 s without). Once (1 of 7) PX4's speed
+# estimate read -0.03 m/s at the threshold after a 2 m/s stop and the brake
+# pushed the rover 0.017 m on. Every other set keeps 0 (--rover-speed mirrors
+# the rover's firmware, which has no such option).
 if [[ "${FAST_WHEELS}" == "1" ]]; then
     SPEED_P=0.5
     SPEED_I=0.05
@@ -195,6 +213,7 @@ if [[ "${FAST_WHEELS}" == "1" ]]; then
     YAW_RATE_TH=0.5
     RATE_SPD_SRC=1
     RATE_SPD_MIN=0.3
+    STOP_BRAKE=${REVERSIBLE_DRIVE}
 else
     # The airframe's yaw-rate values and the 2026-12-05 speed loop; PX4's
     # default speed source (the throttle) for the yaw-rate controller.
@@ -205,6 +224,7 @@ else
     YAW_RATE_TH=3.0
     RATE_SPD_SRC=0
     RATE_SPD_MIN=0.2
+    STOP_BRAKE=0
 fi
 if [[ "${OFFICIAL_MODEL}" == "1" ]]; then
     ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.5
@@ -213,7 +233,8 @@ if [[ "${OFFICIAL_MODEL}" == "1" ]]; then
       export PX4_PARAM_RO_SPEED_I=0.01
       export PX4_PARAM_RO_SPEED_TH=0.1
       export PX4_PARAM_RA_RATE_SPD_SRC=0
-      export PX4_PARAM_RA_RATE_SPD_MIN=0.2"
+      export PX4_PARAM_RA_RATE_SPD_MIN=0.2
+      export PX4_PARAM_RA_STOP_BRAKE=0"
 else
     ROVER_PARAM_EXPORTS="export PX4_PARAM_RA_WHEEL_BASE=0.174
       export PX4_PARAM_RO_MAX_THR_SPEED=${WHEEL_FULL_SPEED}
@@ -225,7 +246,8 @@ else
       export PX4_PARAM_RO_YAW_RATE_TH=${YAW_RATE_TH}
       export PX4_PARAM_RO_YAW_RATE_CORR=1.0
       export PX4_PARAM_RA_RATE_SPD_SRC=${RATE_SPD_SRC}
-      export PX4_PARAM_RA_RATE_SPD_MIN=${RATE_SPD_MIN}"
+      export PX4_PARAM_RA_RATE_SPD_MIN=${RATE_SPD_MIN}
+      export PX4_PARAM_RA_STOP_BRAKE=${STOP_BRAKE}"
 fi
 SITL_PARAM_EXPORTS="export PX4_PARAM_SIM_GZ_WH_MIN1=${WHEEL_MIN1}
       export PX4_PARAM_SIM_GZ_WH_MAX1=${WHEEL_MAX1}

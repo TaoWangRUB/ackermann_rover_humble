@@ -80,9 +80,11 @@ inline const std::vector<std::string> kRoverFiles = {
 // The simulator's drive since 2026-12-12 (add-sim-speed-rate-drive D8 / D9 / D10): PX4's Rover
 // Speed Rate (the session's default drive mode) on the motor drive. It closes the yaw rate at its
 // own speed (yaw_rate_closed); the speed follows the command after 0.05 s with a lag of 0.16 s
-// (speed loop t90 0.37 s, ramps followed 0.15-0.18 s late, measured), after a zero command the
-// motor brakes alone (0.485 s); the steering follows after 0.05 s (smoother and monitor hop
-// 0.03-0.04 s, PX4 0.01-0.02 s, measured) with a lag of 0.03 s (yaw-rate steps t90 0.03-0.10 s).
+// (speed loop t90 0.37 s, ramps followed 0.15-0.18 s late, measured), after a zero command PX4
+// brakes to standstill (RA_STOP_BRAKE 1: time constant 0.16-0.17 s from 0.30 and 1 m/s, 0.21-0.23 s
+// from 2 m/s, measured 2026-12-12, px4brake; 0.485 s before, the motor braking alone); the
+// steering follows after 0.05 s (smoother and monitor hop 0.03-0.04 s, PX4 0.01-0.02 s,
+// measured) with a lag of 0.03 s (yaw-rate steps t90 0.03-0.10 s).
 // Not modelled: PX4's feed-forward with the throttle's speed, which over-steers while braking
 // (the reason the simulator brakes for curves at 1.5 m/s^2, D10). The controller sends a yaw rate
 // (the launch file's angular_output for drive_mode speed_rate): use simController().
@@ -98,7 +100,7 @@ inline VehicleModelParams simPlant()
   v.steer_lag_s = 0.03;
   v.speed_delay_s = 0.05;
   v.speed_lag_s = 0.16;
-  v.speed_lag_at_zero_s = 0.485;
+  v.speed_lag_at_zero_s = 0.16;
   return v;
 }
 

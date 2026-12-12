@@ -228,7 +228,9 @@ TEST_F(SimSpeed, FilesGiveTheAskedLimits)
   // steers with the measured speed; add-sim-speed-rate-drive design D10).
   EXPECT_DOUBLE_EQ(sim.planner.speed.decel_max, 3.0);
   EXPECT_DOUBLE_EQ(sim.planner.speed.obstacle_decel_max, 3.0);
-  EXPECT_DOUBLE_EQ(sim.pursuit.stop_run_on_s, 0.45);
+  // The stop's run-on with PX4's RA_STOP_BRAKE 1 (0.062 m from 0.30 m/s; 0.45 with the motor
+  // braking alone, D10).
+  EXPECT_DOUBLE_EQ(sim.pursuit.stop_run_on_s, 0.21);
   EXPECT_DOUBLE_EQ(sim.pursuit.latency_s, 0.05);
   EXPECT_DOUBLE_EQ(sim.planner.speed.lateral_accel_max, 1.0);
   EXPECT_EQ(sim.angular_output, AngularOutput::kSteering);
@@ -290,9 +292,11 @@ TEST_F(SimSpeed, StopsBeforeAnObstacleFrom2)
       EXPECT_GE(o.v_when_seen, 1.9);
       EXPECT_FALSE(o.touched);
       EXPECT_GE(o.clearance, 0.05);
-      // 0.15 m before the run-on (stop_run_on_s, D10): with it the stop ends up to 1.7 cm farther
-      // from the box at a 0.1 s period (real-time factor 1), 10-13 cm at the shorter ones.
-      EXPECT_LE(o.clearance, 0.17);
+      // Designed 0.15 m before the contact. With PX4's RA_STOP_BRAKE (0.16 s after the zero) and
+      // stop_run_on_s 0.21 this model stops 13.4-17.7 cm from the box (its runs of 2026-12-12;
+      // 10-16.7 cm with the motor braking alone and 0.45, D10). The limit is the largest of them
+      // rounded up to the next cm: it catches a stop that ends farther from the box than now.
+      EXPECT_LE(o.clearance, 0.18);
     }
   }
 }

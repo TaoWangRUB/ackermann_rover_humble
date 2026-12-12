@@ -40,9 +40,9 @@ zero speed command, as a time: the zero is commanded `min(v, min_speed_mps) x st
 earlier, v the measured speed; 0, the default, keeps half a cycle's travel). Its tracking and
 speed-profile values (look-ahead, latencies, speed hold, `stop_run_on_s`, the accelerations and
 decelerations, `stop_approach_m`) SHALL take changes at run time. The simulator's speed profile
-(`nav2_params_sim_speed.yaml`) SHALL brake for curves, junctions and path ends at 1.5 m/s^2 and
-for obstacles at 3.0 m/s^2, and SHALL set `stop_run_on_s` 0.45; the rover's parameter files SHALL
-not set either parameter.
+(`nav2_params_sim_speed.yaml`) SHALL brake for curves, junctions, path ends and obstacles at
+3.0 m/s^2, and SHALL set `stop_run_on_s` 0.21 (the run-on with PX4's `RA_STOP_BRAKE` 1, which the
+simulator's PX4 start sets); the rover's parameter files SHALL not set either parameter.
 
 #### Scenario: The rover's launch
 - **WHEN** Nav2 is launched without `speed_params`
@@ -51,6 +51,6 @@ not set either parameter.
 
 #### Scenario: A lap in the simulator
 - **WHEN** the lap `lane_keep_lap` runs at the 2 m/s profile in PX4's speed and rate mode
-- **THEN** the rover SHALL brake into the junctions at 1.5 m/s^2 and stand within 0.10 m of each
+- **THEN** the rover SHALL brake into the junctions at 3.0 m/s^2 and stand within 0.10 m of each
   place, and an obstacle seen within the checked length from 2 m/s SHALL still be stopped for at
   3.0 m/s^2

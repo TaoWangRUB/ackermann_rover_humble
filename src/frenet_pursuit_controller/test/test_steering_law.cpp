@@ -1,7 +1,7 @@
 // The two steering laws (pure pursuit, feed-forward plus feedback: feedforward_feedback.hpp)
 // compared in the closed-loop model on the simulator's drive as it is now: PX4's speed and rate
 // mode (simPlant(): the yaw rate closed at the true speed, steering 0.05 s + 0.03 s, speed 0.05 s
-// + 0.16 s, 0.485 s after a zero command), with the command chain of delay_chain.hpp in front of
+// + 0.16 s, 0.16 s after a zero command), with the command chain of delay_chain.hpp in front of
 // it (simChain()), the files' controller values (pluginParams(kSimFiles), yaw-rate output as the
 // session sets it), control periods 0.025 / 0.05 / 0.1 s and three seeds.
 //

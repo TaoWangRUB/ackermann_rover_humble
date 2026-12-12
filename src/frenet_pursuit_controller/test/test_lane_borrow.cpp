@@ -2615,8 +2615,9 @@ const FrenetPursuitParams & simFileParams()
   // plan1 (2026-12-12): these tests keep the drive they were made on (roverManualSimPlant), so
   // they keep the braking, stop and latency they were made with too: 3.0 m/s^2 for every stop
   // (the files' obstacle value), no run-on, latency 0.10 s. The simulator's drive now is PX4's
-  // Rover Speed Rate (add-sim-speed-rate-drive D10: curves and path ends at 1.5 m/s^2, run-on
-  // 0.45 s, latency 0.05 s); the lane-borrow scenarios on it are left for the lane-borrow work.
+  // Rover Speed Rate (add-sim-speed-rate-drive D10, D12, D14: braking at 3.0 m/s^2, run-on 0.21 s
+  // with RA_STOP_BRAKE, latency 0.05 s); the lane-borrow scenarios on it are left for the
+  // lane-borrow work.
   static const FrenetPursuitParams p = [] {
       FrenetPursuitParams q = pluginParams(kSimFiles, "lane_borrow");
       q.planner.speed.decel_max = q.planner.speed.forObstacle().decel_max;

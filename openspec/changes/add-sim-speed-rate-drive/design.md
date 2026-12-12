@@ -595,6 +595,7 @@ had failed (D10: 0.058-0.077 m).
 
 **Not changed, still there.** A speed setpoint of 0 switches PX4's speed PID off (D9, limit 2):
 every stop is the motor braking alone, covered on the planning side by `stop_run_on_s` (D10).
+(Since D14 an option of PX4 brakes to standstill; the simulator uses it.)
 The rate status message does not log the speed the controller steered with (the figures above
 rebuild it from the speed status). `AckermannAttControl` keeps its own throttle figure for a
 yaw-rate limit. The rover's firmware is not touched: whether the rover gets the patch needs a
@@ -734,6 +735,108 @@ deg/s^2, the airframe's value) as an alternative. **Seen and not pursued:** at t
 real-time factor one lap of two fails on `position_state` alone, with 0.05 and with 0.02 (13
 and 23 samples "unconfirmed" while standing after the final stop); the steering is not involved.
 The rover's parameters are not touched.
+
+### D14. PX4 brakes to standstill at a zero speed setpoint (`RA_STOP_BRAKE`, simulator only)
+
+Measured 2026-12-12, evidence `log/scenario_checks/px4brake/` (`NOTES.md`, `table_stops.md`,
+`table_laps.md`). Every run in PX4's speed and rate mode with pure pursuit and D13's
+`RO_YAW_RATE_P` 0.02.
+
+**PX4 patch 2 (fork, 6a81d7c484).** `RoverControl::speedControl` takes `brake_at_zero`
+(default false). While the rate-limited speed setpoint is 0 and the measured speed is not, the
+throttle is the speed PID's proportional term against the measured speed; the integral stays
+reset (a kept integral would push the rover on after the stop: the lead's model, not measured).
+The Ackermann module passes the new boolean parameter `RA_STOP_BRAKE` (default 0, PX4's
+behaviour: throttle 0, the motor brakes alone, D9 limit 2); its measured speed is 0 below
+`RO_SPEED_TH`, so the brake ends there. The differential and mecanum modules call the function
+with the default. After an independent review: the brake runs only while the speed estimate is
+valid (`v_xy_valid`, after the first attitude sample) and less than 500 ms old, the rule of D11's
+measured speed (a frozen estimate would otherwise hold a throttle at a stop command); the
+parameter text and the docs say to use it with `RA_RATE_SPD_SRC` 1 (with the throttle's speed the
+yaw-rate controller takes the braking throttle for reversing and steers the wrong way) and with
+`RO_SPEED_TH` above the estimate's error at standstill. One unit test
+(`speedControl.zeroSetpointWhileMoving`: throttle and integral with and without the option, the
+brake's sign both ways, saturation, standstill), one docs item with a warning to check the ESC's
+brake and reverse behaviour first. `scripts/start_px4_sitl.sh` sets 1 with `--fast-wheels` and
+the reversible mapping only (without it a negative throttle is a slower forward wheel).
+
+**Straight stops by a zero on `/cmd_vel` (measured; my recount from Gazebo's pose agrees
+within 0.01 m):**
+
+| from | `RA_STOP_BRAKE` 0 | `RA_STOP_BRAKE` 1 |
+|---|---|---|
+| 0.30 m/s | 0.153 m, time constant 0.48 s | 0.062, 0.062 m, 0.16 s |
+| 1.0 m/s | (0.49 m, D9) | 0.178, 0.195 m, 0.16-0.17 s |
+| 2.0 m/s | 0.988 m, 0.48 s | 0.590, 0.646 m, 0.21-0.23 s; 0.533, 0.547 m in the confirmation below |
+| 1.0 m/s with 0.5 rad/s held | not run | 0.159 m |
+
+No reverse motion after a stop (at most 0.0001 m), no hunting (the last 5 s of every stop at
+most 0.0004 m/s, throttle 0), pitch 0.00 deg. From 2 m/s the throttle is at -1 for 0.01-0.02 s
+and two diagonal wheels spin backward for 0.6-0.8 s while the body still rolls forward; heading
+within 0.1 deg. Standing armed for 10 s: throttle 0 in all 999 samples. A push to 0.23 m/s is
+braked out within 0.3 s (0.33 m/s and 1.2 s with 0). A start right after a stop: dead time
+0.046 s, t90 0.40 s (0.027 / 0.37 s with 0, from a rover still rolling at 0.016 m/s).
+
+**The planning side.** `stop_run_on_s` of the simulator's profile 0.45 -> 0.21 (the run-on
+0.062 m from 0.30 m/s, divided by 0.30). Three laps of `lane_keep_lap` at 2 m/s: PASS, lane
+deviation max 0.023-0.025 m, stops along -0.021..+0.016 m (mean -0.001), servo 1.9-2.0
+direction changes a second in the junction, lap 19.3 s (20.0-20.2 s in D12). Scenarios once
+each (real-time factor 0.33-0.52, most runs indicative):
+
+| scenario | now | round 6 |
+|---|---|---|
+| `stop_on_cancel` (2 m/s copy) | PASS, 0.622 m from 1.96 m/s | PASS, 0.863 m |
+| `stop_for_box` (2 m/s copy) | PASS, 0.227 m before the box | 0.231 / 0.205 m |
+| `drive_and_stop` (2 m/s copy) | PASS, lane max 0.025 m | PASS, 0.029 m |
+| `box_appears_after_curve` | PASS, 0.214 m | PASS, 0.187 m |
+| `box_ahead_brakes` | PASS, 0.196 m | PASS, 0.197 m |
+| `crossing_box_nearside` | FAIL, 0.0024 m at 1.10 m/s, pitch 0.00 deg | FAIL, 0.004 / -0.001 m, pitch up to 5.79 deg |
+| `crossing_box_behind_parked` | FAIL, 0.0067 m at 0.94 m/s, pitch 0.00 deg | FAIL, -0.002 / -0.022 m |
+| `pass_box_on_straight` (borrowing) | PASS, 0.183 m | PASS, 0.186 m |
+| `both_lanes_blocked_then_clear` (borrowing) | PASS | PASS |
+
+A session started from the files (nothing set at run time): `RA_STOP_BRAKE` read back 1,
+`stop_run_on_s` 0.21; a lap PASS (lane max 0.022 m), `stop_for_box` PASS (0.241 m).
+
+**Confirmation on the merged code** (`main` 4a1131c with the review's changes, PX4 6a81d7c484;
+evidence `log/scenario_checks/confirm24/`): builds and tests pass (`ackermann_nav2_bringup`
+170, `frenet_pursuit_controller` 198, `driving_scenarios` 369; `unit-RoverControl` 6 of 6);
+the session comes up, Gazebo's odometry TF topics are gone and one node publishes
+`odom -> ackermann/base_link`; stops from 0.30 m/s 0.061 / 0.063 m, from 2 m/s 0.533 / 0.547 m
+(no reverse, pitch 0); PX4's speed estimate while standing at most 0.009 m/s, the brake's speed
+0 in all samples; two laps PASS (lane max 0.025 m, stops -0.020..+0.007 m, servo 1.9-2.0 a
+second), `box_appears_after_curve` PASS (0.218 m), `stop_for_box` PASS (0.212 m),
+`pass_box_on_straight` PASS (0.182 m). The laptop was loaded (real-time factor 0.26-0.38,
+`sim_doctor` FAIL on it; only `pass_box_on_straight` at 0.46 is valid): these runs are
+indicative. The 2 m/s stops end 0.05-0.10 m shorter than above, with less wheel slip (0.43-0.45
+s against 0.59-0.77 s); the review's change can only brake less (from code), so the difference
+comes from the run's conditions (hypothesis: the speed estimate's delay in simulated time
+changes with the real-time factor, and with it the slip; not tested).
+
+**The closed-loop model** (test code): the plant's lag after a zero speed command 0.485 ->
+0.16 s (measured above). The obstacle-stop test's upper bound 0.17 -> 0.18 m:
+the model's largest stop distance with the faster brake (0.177 m) rounded up, as 0.17 was before
+(the user: a reasonable value, no more); the lower bound (0.05 m, never touched) is unchanged.
+`ClosedLoop.SpeedRateDriveStopRunOn` keeps the drive without the option (0.485 s, 0.45), now
+labelled as that.
+
+**Open findings.**
+1. When the measured speed reaches 0 while a yaw rate is still commanded, PX4's steering
+   setpoint points against the turn for one 10 ms sample (+0.54 against -0.18 rad/s before):
+   the rate controller still sees the brake's negative throttle of the previous cycle, and D11's
+   `steeringSpeed` takes it for a start in reverse. The true yaw rate never went against the
+   turn (0 of 93 samples). In this stack the yaw-rate command is v x curvature, 0 with the zero
+   speed command (from code); a residue from the velocity smoother's ramp is possible
+   (inference).
+2. Once in seven stops (from 2 m/s) PX4's speed estimate read -0.030 m/s, at `RO_SPEED_TH`, for
+   0.66 s after the stop; the brake pushed along the motion (+0.015 throttle) and the rover
+   moved 0.017 m on. `RO_SPEED_TH` has to be above the estimate's error at standstill; not
+   tuned.
+
+**Not changed:** the rover's firmware and parameter files; `--rover-speed` (the rover's
+firmware) and `--official` keep 0. **Not measured:** the 1.0 m/s and the turn stop with 0,
+stops while reversing, a turn stop from 2 m/s, the option with `RA_RATE_SPD_SRC` 0, laps at the
+rover's control period, the kick at 2.5 m/s, the rest of the suite, the real rover.
 
 ## Baseline of PX4's loops and the laps (measured 2026-12-11, before any tuning)
 

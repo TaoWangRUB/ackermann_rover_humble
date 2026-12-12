@@ -157,10 +157,11 @@ def test_sim_speed_params_come_last(arguments):
     assert controller['FollowLane.min_speed_mps'] == 0.30
     assert controller['FollowLane.max_accel_mps2'] == 3.0
     # Curves, path ends and obstacles braked at 3.0 (1.5 before PX4's RA_RATE_SPD_SRC patch,
-    # add-sim-speed-rate-drive design D10), the stop's run-on (plan1, 2026-12-12).
+    # add-sim-speed-rate-drive design D10), the stop's run-on with PX4's RA_STOP_BRAKE (px4brake,
+    # 2026-12-12; 0.45 with the motor braking alone, plan1).
     assert controller['FollowLane.max_decel_mps2'] == 3.0
     assert controller['FollowLane.max_obstacle_decel_mps2'] == 3.0
-    assert controller['FollowLane.stop_run_on_s'] == 0.45
+    assert controller['FollowLane.stop_run_on_s'] == 0.21
     assert controller['FollowLane.max_lateral_accel_mps2'] == 1.0
     # The launch file's drive limit for reversible_drive comes before the file, so the file wins
     # forward and the reverse limit stays.

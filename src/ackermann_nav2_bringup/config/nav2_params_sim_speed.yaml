@@ -76,12 +76,12 @@ controller_server:
       # measured). Costs about 1.7 s per stop.
       stop_approach_m: 0.5
       obstacle_stop_margin_m: 0.15
-      # After a zero speed command PX4's speed loop is off (setpoint 0) and the simulated motor
-      # brakes alone with its time constant of 0.485 s: from the approach's 0.30 m/s the rover runs
-      # on about 0.15 m, and the lane goal checker ends a goal 0.10 m before the place. The zero is
-      # sent 0.30 x 0.45 = 0.135 m early (plan1, design D10): lap stops 0.06-0.12 m long before,
-      # -0.005..+0.028 m with it (0.25: 0.047-0.064 m).
-      stop_run_on_s: 0.45
+      # After a zero speed command PX4's speed controller brakes to standstill (RA_STOP_BRAKE 1 in
+      # scripts/start_px4_sitl.sh --fast-wheels): from the approach's 0.30 m/s the rover runs on
+      # 0.062 m (measured, px4brake 2026-12-12), so the zero is sent 0.30 x 0.21 = 0.063 m early:
+      # lap stops -0.021..+0.016 m along. Before, with the motor braking alone (0.485 s, 0.15 m
+      # run-on), 0.45 (plan1, design D10): lap stops 0.06-0.12 m long without it.
+      stop_run_on_s: 0.21
       # The trajectory is checked against the local costmap far enough to stop from the top
       # speed before an obstacle that has just appeared, and for a lane change (brake to the
       # pass speed borrow_max_speed_mps 0.50 m/s, confirm, move out over about 1.05 m; the closed

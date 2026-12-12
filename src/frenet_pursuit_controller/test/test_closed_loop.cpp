@@ -360,7 +360,9 @@ namespace
 // plan1 (2026-12-12): a drive like PX4's Rover Speed Rate on the simulator's motor drive: it closes
 // the yaw rate at its own speed (VehicleModelParams::yaw_rate_closed), the speed follows after
 // 0.05 s with a lag of 0.16 s (speed loop t90 0.37 s measured), the steering 0.05 s + 0.03 s, and
-// after a zero speed command the motor brakes alone (0.485 s). The 2 m/s profile of the simulator.
+// after a zero speed command the motor brakes alone (0.485 s): PX4 without RA_STOP_BRAKE (the
+// simulator before add-sim-speed-rate-drive D14, a firmware without the option; the simulator's
+// drive with it is simPlant() in sim_speed_params.hpp). The 2 m/s profile of the simulator.
 // Not modelled: PX4's feed-forward with the throttle's speed (over-steer while braking).
 SimConfig speedRateDrive()
 {
@@ -392,8 +394,9 @@ SimConfig speedRateDrive()
 
 TEST(ClosedLoop, SpeedRateDriveStopRunOn)
 {
-  // H4: after the zero command the motor brakes alone (0.485 s): from the approach speed 0.30 m/s
-  // the drive runs on about 0.15 m; stop_run_on_s commands the zero that much earlier.
+  // H4: after the zero command the motor brakes alone (0.485 s, PX4 without RA_STOP_BRAKE): from the
+  // approach speed 0.30 m/s the drive runs on about 0.15 m; stop_run_on_s commands the zero that
+  // much earlier (0.45 there; 0.21 with RA_STOP_BRAKE, the simulator's file).
   Scenario sc;
   sc.name = "stop on a straight";
   sc.route = {hall::straight(0.0, 0.0, 0.0, 6.0)};
