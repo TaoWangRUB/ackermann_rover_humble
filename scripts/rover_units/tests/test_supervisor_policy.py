@@ -223,6 +223,41 @@ class EveryRowAfterItsTime(PolicyCase):
             ['reset-failed rover-recorder.service', 'start --no-block rover-recorder.service'])
         self.assertEqual(action.text, 'starting the recorder again (try 1 of 3)')
 
+    def test_a_unit_it_does_not_know_still_gets_the_unit_rows(self):
+        # The counterpart of the lidar test below: without UNSUPERVISED the
+        # supervisor would start a failed rover-lidar like any unit.
+        rover = Rover()
+        rover.unit('rover-extra.service', active='failed', sub='failed', result='exit-code')
+        self.assert_acts_after(
+            rover, 10, 'extra',
+            ['reset-failed rover-extra.service', 'start --no-block rover-extra.service'])
+
+    def test_the_lidar_is_never_acted_on_nor_shown(self):
+        # rover-lidar (optional, ROVER_LIDAR=rplidar) is systemd's business:
+        # failed, stopped or waiting for its adapter, for an hour, the
+        # supervisor does nothing and the state file never names it.
+        self.assertIn('rover-lidar.service', sp.UNSUPERVISED)
+        for state in (dict(active='failed', sub='failed', result='start-limit-hit'),
+                      dict(active='inactive', sub='dead'),
+                      dict(active='activating', sub='start-pre')):
+            rover = Rover()
+            rover.unit('rover-lidar.service', **state)
+            for _ in range(3600):
+                decision = rover.tick()
+                self.assertEqual(state_of(decision), 'watching', state)
+                self.assertNotIn('lidar', decision.state.waiting)
+                self.assertNotIn('lidar', decision.state.gave_up)
+            self.assertEqual(rover.actions, [], state)
+            self.assertEqual(rover.intents, [], state)
+            self.assertFalse([line for line in rover.logs if 'lidar' in line], state)
+
+    def test_the_lidar_down_does_not_hold_up_a_camera_restart(self):
+        rover = Rover()
+        rover.unit('rover-lidar.service', active='failed', sub='failed', result='exit-code')
+        rover.set('cams.d435i.fps', 0.0)
+        self.assert_acts_after(rover, 45, 'depth_camera',
+                               ['restart --no-block rover-d435i.service'])
+
     def test_inactive_unit_30s_is_start(self):
         rover = Rover()
         rover.unit(NAV2, active='inactive', sub='dead')

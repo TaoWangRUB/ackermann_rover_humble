@@ -1,0 +1,75 @@
+[Unit]
+Description=Rover: RPLidar driver (optional, ROVER_LIDAR=rplidar; scan on /rplidar/scan, which nothing in the stack uses yet)
+# Optional. scripts/install_rover_service.sh installs this unit on every board
+# but enables it (WantedBy= rover-stack.target) only where
+# /etc/default/rover-stack sets ROVER_LIDAR=rplidar. A disabled unit is not
+# in the target, so neither rover-supervisor nor `./run check` of the deploy
+# repository looks at it, and nothing starts it.
+#
+# Nothing else depends on it: SLAM and Nav2 take /scan from the depth camera
+# (depthimage_to_laserscan), not this. A missing or failing lidar is this unit
+# down, nothing more. rover-supervisor leaves it alone (UNSUPERVISED in
+# supervisor_policy.py); systemd retries it below.
+PartOf=rover-stack.target
+Requires=rover-container.service
+# Not ordered after the cameras: a camera that is not plugged in waits for its
+# device without a time limit, and the lidar would wait with it. Its adapter
+# shares a USB hub with the T265 on the Nano, and the T265 re-enumerates at
+# every start: the wait for its own USB device below (and serial_port.sh's
+# wait for the port) cover an adapter that drops off the hub for a moment.
+After=rover-container.service
+StartLimitIntervalSec=900
+StartLimitBurst=4
+
+[Service]
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@REPO@
+# ROVER_LIDAR            none (off) or rplidar. Read by the installer (enable
+#                        or disable this unit) and by rover-base (the lidar's
+#                        frame rplidar_link in the robot description).
+# ROVER_LIDAR_USB_ID     USB id of the lidar's serial adapter (the RPLidar's
+#                        CP2102). The port is /dev/rover-lidar when that udev
+#                        name exists (ackermann_rover_deploy makes it), else
+#                        the one tty of this USB id.
+# ROVER_LIDAR_DEVICE     a path here is the port instead (not looked up).
+# ROVER_LIDAR_BAUD       115200 for an A1 or A2M8; 256000 for an A2M12, A3 or
+#                        S1 (scripts/rover_units/rplidar_info.py tells the model).
+# ROVER_LIDAR_STANDBY    true: the motor turns only while something subscribes
+#                        to the scan (the driver's auto_standby); the lidar
+#                        then draws little from the USB hub it shares. false:
+#                        the motor always turns.
+Environment=ROVER_LIDAR=none ROVER_LIDAR_USB_ID=10c4:ea60 ROVER_LIDAR_DEVICE= ROVER_LIDAR_BAUD=115200 ROVER_LIDAR_STANDBY=true
+EnvironmentFile=-/etc/default/rover-stack
+# Started by hand on a board where it is off (ROVER_LIDAR is not rplidar):
+# ExecStart refuses, saying why, with exit status 78, and is not retried
+# (RestartPreventExitStatus=78). The refusal is in ExecStart, not in an
+# ExecStartPre: systemd judges RestartPreventExitStatus= by the main process
+# only, and retries a failed ExecStartPre under Restart=on-failure (tested on
+# systemd 237). Where it is off, the wait for the adapter below passes at once.
+# Its own adapter, with no time limit, as the cameras: a lidar plugged in
+# later starts as soon as it appears.
+ExecStartPre=/bin/sh -c 'test "$$0" = rplidar || exit 0; exec "$$@"' ${ROVER_LIDAR} @REPO@/scripts/rover_units/wait_for.sh usb lidar=${ROVER_LIDAR_USB_ID} --timeout 0
+# serial_port.sh waits up to 20 s for the port to open to this user and runs
+# the driver with serial_port:=<port> as its last argument. The driver logs
+# the lidar's serial number, firmware and hardware revision, then checks its
+# health. A lidar that does not answer (wrong baud rate, no power) leaves the
+# driver running without a scan, which ExecStartPost catches.
+ExecStart=/bin/sh -c 'test "$$0" = rplidar || { echo "rover-lidar: ROVER_LIDAR=$$0, not rplidar: the lidar is off on this board. Set ROVER_LIDAR=rplidar in /etc/default/rover-stack, then run scripts/install_rover_service.sh."; exit 78; }; exec "$$@"' ${ROVER_LIDAR} @REPO@/scripts/rover_units/serial_port.sh ${ROVER_LIDAR_USB_ID} --device=${ROVER_LIDAR_DEVICE} --name=rover-lidar --timeout 20 --arg-prefix=serial_port:= -- @REPO@/scripts/rover_units/unit_exec.sh lidar -- ros2 run rplidar_ros rplidar_composition --ros-args -p frame_id:=rplidar_link -p topic_name:=/rplidar/scan -p serial_baudrate:=${ROVER_LIDAR_BAUD} -p angle_compensate:=true -p auto_standby:=${ROVER_LIDAR_STANDBY} -p
+# Started = a scan arrived. With ROVER_LIDAR_STANDBY=true this subscription
+# turns the motor on, and it stops again once the check has its scan.
+ExecStartPost=@REPO@/scripts/rover_units/wait_for.sh topic /rplidar/scan sensor_msgs/msg/LaserScan --timeout 90
+# ExecStopPost also runs when the start failed (ExecStop= does not).
+ExecStop=@REPO@/scripts/rover_units/unit_stop.sh lidar
+ExecStopPost=@REPO@/scripts/rover_units/unit_stop.sh lidar
+# 130/143: stopped by SIGINT/SIGTERM (unit_stop.sh), not a failure.
+SuccessExitStatus=130 143
+Restart=on-failure
+# 78: refused because the lidar is off on this board (ExecStart above).
+RestartPreventExitStatus=78
+RestartSec=15
+TimeoutStartSec=infinity
+TimeoutStopSec=30
+
+[Install]
+WantedBy=rover-stack.target

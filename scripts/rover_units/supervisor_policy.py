@@ -50,6 +50,12 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 # ── Thresholds ───────────────────────────────────────────────────────────
 TARGET = 'rover-stack.target'
 SELF_UNIT = 'rover-supervisor.service'
+# Units of the target the supervisor never looks at. rover-lidar is optional
+# and nothing in the stack uses its scan: restarting it is systemd's own
+# business (Restart= in the unit). Any action here would put a "restarting"
+# blocker in the readiness (rover_monitor) and take the one action slot from
+# a part the rover needs, for a part it does not.
+UNSUPERVISED = ('rover-lidar.service',)
 
 # A feed line older than this is no information. The feed prints one a second.
 FEED_FRESH_S = 5.0
@@ -738,7 +744,8 @@ class Policy(object):
     def _observe(self, view):
         # type: (View) -> 'OrderedDict[str, _Obs]'
         names = [n for n in self._specs if n in view.units]
-        names += sorted(n for n in view.units if n not in self._specs and n != SELF_UNIT)
+        names += sorted(n for n in view.units if n not in self._specs
+                        and n != SELF_UNIT and n not in UNSUPERVISED)
         obs = OrderedDict()     # type: OrderedDict[str, _Obs]
         for name in names:
             cls = view.unit_class(name)

@@ -9,6 +9,11 @@ set -uo pipefail
 units=(rover-container rover-base rover-t265 rover-d435i rover-xrce
        rover-mavlink rover-px4-hw-monitor rover-px4-bringup rover-monitor
        rover-slam rover-nav2 rover-recorder rover-supervisor)
+# The optional lidar, listed only where it is on (enabled) or running.
+if [[ "$(systemctl is-enabled rover-lidar.service 2>/dev/null)" == enabled ]] \
+        || systemctl is-active --quiet rover-lidar.service 2>/dev/null; then
+    units+=(rover-lidar)
+fi
 run_dir=/dev/shm/rover_units
 
 printf '%-21s %-9s %-13s %s\n' UNIT ACTIVE SUB "LAST GATE / ERROR"

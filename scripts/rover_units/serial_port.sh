@@ -5,7 +5,8 @@
 # hub) numbers them in the order they enumerate, which changes from boot to
 # boot and after usb_reset.sh, so a fixed /dev/ttyUSB0 may be the wrong one.
 #
-#   serial_port.sh VID:PID [--device PATH] [--timeout S] [-- COMMAND [ARGS...]]
+#   serial_port.sh VID:PID [--device PATH] [--name NAME] [--timeout S]
+#                  [--arg-prefix TEXT] [-- COMMAND [ARGS...]]
 #
 # Waits up to S seconds (default 20; 0: look once) until exactly one tty of a
 # USB device VID:PID exists in sysfs, its device node exists and the running
@@ -17,6 +18,12 @@
 # and be readable and writable (through a link such as /dev/rover-px4: its
 # target); the USB id is not looked up (the override of a board's settings
 # file).
+# --name NAME (non-empty): when /dev/NAME exists (a udev name such as
+# /dev/rover-lidar), use it as --device would; else look the USB id up. For a
+# board that may or may not have the udev rule that makes the name.
+# --arg-prefix TEXT: the COMMAND gets TEXTNODE as its last argument instead of
+# NODE, for a command that takes the port as name:=value (ROS 2 parameters:
+# --arg-prefix serial_port:= gives serial_port:=/dev/ttyUSB1).
 # Fails (exit 1) with the reason on stderr when no usable tty appears in time,
 # or at once when more than one tty matches (it names them all rather than
 # guess).
@@ -25,17 +32,23 @@
 # and /dev) point it at a fake tree for the tests.
 set -uo pipefail
 
-usage="usage: serial_port.sh VID:PID [--device PATH] [--timeout S] [-- COMMAND [ARGS...]]"
+usage="usage: serial_port.sh VID:PID [--device PATH] [--name NAME] [--timeout S] [--arg-prefix TEXT] [-- COMMAND [ARGS...]]"
 sysfs="${ROVER_SYSFS_ROOT:-/sys}"
 devroot="${ROVER_DEV_ROOT:-/dev}"
 usb_id=""
 device=""
+name=""
+arg_prefix=""
 timeout_s=20
 command=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --device) device="${2-}"; shift ;;
         --device=*) device="${1#--device=}" ;;
+        --name) name="${2-}"; shift ;;
+        --name=*) name="${1#--name=}" ;;
+        --arg-prefix) arg_prefix="${2-}"; shift ;;
+        --arg-prefix=*) arg_prefix="${1#--arg-prefix=}" ;;
         --timeout) timeout_s="${2-}"; shift ;;
         --timeout=*) timeout_s="${1#--timeout=}" ;;
         --) shift; command=("$@"); break ;;
@@ -46,6 +59,10 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 [[ "${timeout_s}" =~ ^[0-9]+$ ]] || { echo "serial_port: bad --timeout '${timeout_s}'" >&2; exit 2; }
+if [[ -n "${name}" && ! "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    echo "serial_port: bad --name '${name}' (a name in /dev, e.g. rover-lidar)" >&2
+    exit 2
+fi
 if [[ -z "${device}" && ! "${usb_id}" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]]; then
     echo "serial_port: need a VID:PID or --device PATH; ${usage}" >&2
     exit 2
@@ -97,6 +114,13 @@ while true; do
             found_node="${device}"
             break
         fi
+    elif [[ -n "${name}" && -e "${devroot}/${name}" ]]; then
+        state="${devroot}/${name} is there"
+        if accessible "${devroot}/${name}"; then
+            log "using ${devroot}/${name} (its udev name; USB id not looked up)"
+            found_node="${devroot}/${name}"
+            break
+        fi
     else
         mapfile -t matches < <(find_ttys | sort -u)
         if [[ ${#matches[@]} -gt 1 ]]; then
@@ -125,6 +149,6 @@ while true; do
 done
 
 if [[ ${#command[@]} -gt 0 ]]; then
-    exec "${command[@]}" "${found_node}"
+    exec "${command[@]}" "${arg_prefix}${found_node}"
 fi
 echo "${found_node}"

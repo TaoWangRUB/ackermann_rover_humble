@@ -532,6 +532,13 @@ class Parsing(unittest.TestCase):
                            'rover-d435i.service other.target rover-xrce.service\n'),
             ['rover-xrce.service', 'rover-d435i.service'])
 
+    def test_wants_leaves_the_lidar_out(self):
+        # rover-lidar is in the target where ROVER_LIDAR=rplidar enabled it,
+        # but the supervisor does not watch it (UNSUPERVISED).
+        self.assertEqual(
+            sv.parse_wants('Wants=rover-lidar.service rover-xrce.service rover-t265.service\n'),
+            ['rover-xrce.service', 'rover-t265.service'])
+
 
 class FeedReader(unittest.TestCase):
     """supervisor.Feed against a stand-in process (sh), not the container."""
