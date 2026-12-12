@@ -526,6 +526,78 @@ where the stop's zero comes at the curve's end (curve maxima 0.011-0.035 m in th
 Taking the rate controller's speed from `vehicle_local_position` and keeping the PID while braking
 (5.1a) is expected to let the profile brake at 3.0 m/s^2 again (not measured yet).
 
+### D11. PX4 patch: the yaw-rate controller steers with the measured speed (simulator only)
+
+The user's decision of 2026-12-12 on task 5.1a. PX4 tree, branch `fix/rover-rate-measured-speed`
+(commit d36afee52e, on the user's local `main`; not upstream: official main of 2026-12-11 still
+has the throttle figure and no open change for it). Evidence `log/scenario_checks/px4patch/`
+(`NOTES.md`, `table_phases.md`, `table_safety.md`, `table_laps.md`). Every run in PX4's speed and
+rate mode.
+
+**What it changes (code).** `AckermannRateControl` took one speed figure from the throttle output
+(`actuator_motors` x `RO_MAX_THR_SPEED`) for the steering feed-forward, the yaw-rate limit and the
+PID's switch (D9, limit 1). New parameters: `RA_RATE_SPD_SRC` (0 = the throttle figure, PX4's
+default and unchanged behaviour: Acro mode needs no speed estimate, PX4's docs; 1 = the measured
+forward speed from `vehicle_local_position`, rotated into the body frame, while it is valid and
+younger than 0.5 s, else the throttle figure) and `RA_RATE_SPD_MIN` (the lowest speed magnitude
+steered with, default 0.2 m/s). The rule is one function, `RoverControl::steeringSpeed`, with unit
+tests: the direction is the measured one once the rover moves faster than `RO_SPEED_TH` (also
+against a reversed throttle), the throttle's at a start, and standstill with zero throttle stays
+standstill (steering 0, integral reset, as before). `scripts/start_px4_sitl.sh` exports 1 / 0.3
+with `--fast-wheels` (0.3 m/s is the lane controller's lowest driven speed) and the defaults
+explicitly otherwise; a PX4 without the patch ignores both.
+
+**Default unchanged (measured, patched binary, source 0).** The 0.5 rad/s turn with speed ramps
+at 3 m/s^2: 1 -> 2 m/s 100 % of the yaw rate (101 % before the patch), 2 -> 1 m/s 109 % (110 %),
+1 -> 0 m/s 110 % with the feed-forward wrong or zero for 0.49 of the ramp (108 %, 0.51).
+
+**Source 0 against source 1 (measured; 0.5 rad/s held while the speed ramps at 3 m/s^2; floor
+0.30 m/s; mean (range)).**
+
+| phase | source | yaw rate, % of the command | wheel angle, % of kinematic | feed-forward wrong or zero, share | lowest yaw rate (rad/s) | the rate loop's share of the path error (m) |
+|---|---|---|---|---|---|---|
+| 2 -> 1 m/s | throttle | 110 (109..112) | 115 | 0 | +0.10 | +0.070 |
+| 2 -> 1 m/s | measured | 100 | 102 | 0 | +0.48 | +0.005 |
+| 1 -> 0 m/s | throttle | 108 (79..145) | 121 | 0.51 | -0.43 | +0.007 |
+| 1 -> 0 m/s | measured | 98 (97..98) | 105 | 0 | +0.47 | +0.001 |
+| 2 -> 0.3 m/s | throttle | 84 (66..115) | 98 | 0.27 | -0.98 | +0.087 |
+| 2 -> 0.3 m/s | measured | 96 (95..96) | 104 | 0 | +0.42 | +0.007 |
+| start in a turn, 0 -> 1 m/s | throttle | 95 | 102 | 0 | | -0.055 |
+| start in a turn, 0 -> 1 m/s | measured | 97 (95..98) | 109 | 0 | | -0.023 |
+
+The rover no longer yaws the wrong way while braking, and the repeats agree (2 -> 0.3 m/s: the end
+positions differed by 0.53 m over three runs before, by 0.006 m over two now). A floor of 0.20
+m/s gave the same on 2 -> 0.3 m/s (99 %). What is left of the path error in these runs is the
+command's: the yaw rate is sent for the commanded speed while the true speed lags.
+
+**Safety of the change (measured, source 1).** Standing armed with speed 0 and 0.3 rad/s commanded
+for 3 s: steering setpoint 0 in all 30 samples, servo 0.0000 rad, heading change 0.00 deg. A kick
+at 2 m/s: no sustained cycle (true yaw rate sd 0.0010 rad/s after it; 0.0039 on the throttle
+figure). At a steady 1 m/s with 0.3 rad/s held the steering setpoint's sd is 0.0002 rad (0.0003
+with source 0): the measured speed's noise does not reach the steering.
+
+**Laps of `lane_keep_lap` at 2 m/s, pure pursuit, D10's values (measured).**
+
+| lap | PX4 speed source | `max_decel_mps2` | verdict | lane max / p95 (m) | junction / curve max (m) | stops along (m) | yaw-rate error p95 (rad/s) | servo reversals / s, junction | lap (s) |
+|---|---|---|---|---|---|---|---|---|---|
+| L0_1 | throttle | 1.5 | PASS | 0.034 / 0.027 | 0.034 / 0.013 | +0.013, -0.006 | 0.320 | 16.7 | 20.6 |
+| L1_1 | measured | 1.5 | PASS | 0.025 / 0.020 | 0.024 / 0.020 | +0.020, +0.005 | 0.056 | 4.2 | 20.7 |
+| L1_2 | measured | 1.5 | PASS | 0.024 / 0.020 | 0.019 / 0.020 | +0.014, +0.006 | 0.060 | 3.6 | 20.6 |
+| L3_1 | measured | 3.0 | PASS | 0.023 / 0.019 | 0.011 / 0.021 | +0.007, +0.002 | 0.059 | 4.2 | 19.9 |
+| L3_2 | measured | 3.0 | PASS | 0.024 / 0.020 | 0.018 / 0.021 | +0.016, -0.014 | 0.063 | 4.6 | 20.1 |
+| P2L (fresh session, the script's values) | measured | 1.5 | PASS | 0.024 / 0.020 | 0.017 / 0.021 | +0.014, -0.003 | 0.068 | 3.6 | 20.5 |
+
+The servo's 16-19 reversals a second in the junction (D10's open finding) were the throttle
+figure's: with the measured speed 3.6-4.6. With the throttle figure the same profile at 3.0 m/s^2
+had failed (D10: 0.058-0.077 m).
+
+**Not changed, still there.** A speed setpoint of 0 switches PX4's speed PID off (D9, limit 2):
+every stop is the motor braking alone, covered on the planning side by `stop_run_on_s` (D10).
+The rate status message does not log the speed the controller steered with (the figures above
+rebuild it from the speed status). `AckermannAttControl` keeps its own throttle figure for a
+yaw-rate limit. The rover's firmware is not touched: whether the rover gets the patch needs a
+measurement of its speed estimate (T265) first and is the user's decision.
+
 ## Baseline of PX4's loops and the laps (measured 2026-12-11, before any tuning)
 
 Measured with the velocity-mode drive of before D8 (2.31 m/s at full throttle): its under-steer,
