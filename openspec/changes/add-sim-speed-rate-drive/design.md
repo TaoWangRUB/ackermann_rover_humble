@@ -516,7 +516,9 @@ Lane goals from standstill before the west half circle: lane deviation max 0.032
 0.06 m, 10 deg; baseline 0.097 m, -0.014 m, 2.6 deg). Every lap passes with the aims (max 0.06 m,
 p95 0.04 m) met; the lap takes 0.3-0.6 s longer than before (20.6-20.9 s against 20.3-20.8 s).
 
-**What the planning side does not fix (measured).** The servo still reverses 15.8-19.0 times a
+**What the planning side does not fix (measured; the servo's part resolved in D11: with PX4 on
+the measured speed 2.0-4.6 a second, the cause was the throttle's speed figure).** The servo
+still reverses 15.8-19.0 times a
 second in the junction (16-17 before): the sawtooth of PX4's I term between the command stairs;
 `RO_YAW_ACCEL_LIM` 300 deg/s^2 took about 12 % off (E6), a smoother command would need PX4 to
 interpolate the setpoint. PX4's limit 1 is still there: braking at 1.5 m/s^2 leaves the throttle's
@@ -646,8 +648,8 @@ repeated after it gave the same figures.
 | | last metre, left corner (m) | 0.082 | 0.094 |
 | `pass_box_on_arc`, lane borrowing (2 each) | verdict / min clearance (m) | 2 PASS / 0.200 | 2 PASS / 0.196 |
 | | last metre, left corner (m) | 0.084 | 0.094 |
-| `stop_for_box` at 2 m/s (2 each) | verdict | 2 FAIL | 2 FAIL |
-| | clearance at the stop (m), limit 0.20 | 0.215, 0.237 | 0.231, 0.229 |
+| `stop_for_box` at 2 m/s (2 each) | verdict | 2 FAIL (the copy's limit, below) | 2 FAIL (the same) |
+| | clearance at the stop (m), the copy's limit 0.20, the file's 0.27 | 0.215, 0.237 | 0.231, 0.229 |
 
 **Decision: pure pursuit stays** (`steering_law` unset in the simulator's files; the rule was set
 before the runs: FF only with every run passing, a lap gain of at least 0.005 m, no more than a
@@ -659,10 +661,11 @@ turns in earlier and drifts to the inside of J2; no weave). The rover is what th
 for, so the gain does not carry. FF stays an option of the plugin; a retune at the rover's
 period was not tried.
 
-**Found, not fixed.** `stop_for_box` at 2 m/s fails its own rule in this mode with both laws: the
-rover stands 0.215-0.237 m before the box, the rule (designed 0.15 m plus one costmap cell) is
-0.20 m. No creep after the stop; the same failure on 2026-12-11 with D10's values (0.216 m). It
-goes to the suite's round in this mode (task 5.3).
+**The box stop (corrected after the suite's round 6).** `stop_for_box` at 2 m/s came back FAIL
+with both laws: the rover stands 0.215-0.237 m before the box. That was the limit of the copy
+used for the 2 m/s runs (`log/scenario_checks/acc5/stop_for_box_sim.yaml`, still round 5's first
+0.20 m); the package file has had 0.27 m since round 5 and every one of these stops is within
+it. No creep after the stop. The copy now has 0.27.
 
 ## Baseline of PX4's loops and the laps (measured 2026-12-11, before any tuning)
 

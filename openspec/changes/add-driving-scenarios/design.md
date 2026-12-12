@@ -618,6 +618,75 @@ The laptop (lesson of the round, measured from the notes):
   battery below 35 % or a clock held low for 5 min. The full probe (scans, costmaps) costs 0.84
   of a core: only to explain a failure.
 
+### Round 6 (2026-12-12): the suite in PX4's speed and rate mode
+
+The first round of the whole suite in PX4's speed and rate mode (Rover Speed Rate, the session's
+default since add-sim-speed-rate-drive), on the motor drive with the patched PX4 (469563b48b:
+the yaw-rate controller on the measured speed) and that change's planning values (braking 3.0
+m/s^2, `stop_run_on_s` 0.45, `latency_s` 0.05, pure pursuit). Main tree at 00da946, sessions on
+domain 77. Every verdict before this round was RoverManual's on the old drive. Evidence
+`log/scenario_checks/suite6/` (`NOTES.md`, `res_<tag>/`, `runlogs/`). Validity classes as in
+round 5. "fwd": forward movement after the first stop.
+
+| scenario | lane borrow | runs: story RTF | verdicts (speed and rate) | round 5 (RoverManual) | key numbers, failures |
+|---|---|---|---|---|---|
+| `drive_and_stop` | off | 0.417 valid | PASS | 2026-12-10: PASS | 0.30 m/s; lane max 0.009 m; stops along +0.083, +0.094 m (limit 0.10) |
+| `stop_on_cancel` | off | 0.426 valid; 0.369 ind. | FAIL, FAIL | 2026-12-10: PASS | 0.30 m/s; stop distance 0.166 / 0.194 m against 0.123 |
+| `stop_for_box_abort` | off | 0.428 valid | PASS | 2026-12-10: PASS | 0.30 m/s; first stop 0.085 m, 6 recoveries, back-up 0.340 m (0.40) |
+| `goal_refused_unconfirmed` | off | 0.378 ind. | PASS | 2026-12-10: PASS | refused at once, moved 0.0 m |
+| `lane_keep_lap` | off | 0.432 valid | PASS | 2026-12-10: PASS | 0.30 m/s; lane max 0.008 m; stops along +0.099 (limit 0.10), +0.064 m |
+| `stop_for_box` | off | 0.409 valid | PASS | 2026-12-10: PASS | 0.30 m/s; stood 0.092 m (0.27) |
+| `drive_and_stop` (copy, 2 m/s) | off | 0.509 valid | PASS | FAIL ind. (p95 0.065) | lane max 0.029, p95 0.021 m |
+| `stop_on_cancel` (copy) | off | 0.540 valid | PASS | PASS ind. | cancel at 1.96 m/s, stop 0.863 m (0.987) |
+| `stop_for_box_abort` (copy) | off | 0.444 valid | PASS | PASS ind. | first stop 0.198 m, 6 recoveries, back-up 0.330 m |
+| `goal_refused_unconfirmed` (copy) | off | 0.544 valid | PASS | PASS valid | refused at once, moved 0.0 m |
+| `lane_keep_lap` (copy) | off | 0.451 valid | PASS | FAIL, FAIL, PASS, FAIL | lane max 0.024, p95 0.019 m; stops +0.020 / +0.004 m |
+| `stop_for_box` (copy) | off | 0.440 valid; 0.360 ind. | FAIL, FAIL (the copy's limit, below) | FAIL not valid (0.216) | stood 0.231 / 0.205 m: over the copy's 0.20, within the file's 0.27 |
+| `box_appears_after_curve` | off | 0.403 valid | PASS | PASS, PASS | stood 0.187 m (0.25) |
+| `box_ahead_brakes` | off | 0.399 ind. | PASS | PASS, PASS | stood 0.197 m (0.25) |
+| `follow_slow_box` | off | 0.406 valid | PASS | PASS, PASS | past the parked car at 0.172 m without a stand |
+| `crossing_box_behind_parked` | off | 0.479, 0.441 valid | FAIL, FAIL | FAIL, PASS | touched the walker (-0.002 / -0.022 m) at 0.70 / 0.59 m/s |
+| `crossing_box_nearside` | off | 0.511, 0.488 valid | FAIL, FAIL | PASS (not valid), FAIL, FAIL, FAIL | 0.004 / -0.001 m to the walker; run 2 pitch 5.79 deg |
+| `pass_box_on_arc` | on | 0.482 valid | PASS | PASS, PASS | clearance 0.195 m |
+| `pass_box_on_straight` | on | 0.379 ind. | PASS | PASS, PASS | clearance 0.186 m |
+| `pass_box_on_right_curve` | on | 0.399 ind. | PASS | PASS ind. | clearance 0.096 m |
+| `pass_box_at_lane_edge` | on | 0.429 valid | PASS | PASS | clearance 0.199 m |
+| `both_lanes_blocked` | on | 0.398 ind. | PASS | PASS, PASS | waited 0.844 m before the boxes |
+| `both_lanes_blocked_then_clear` | on | 0.431 valid | PASS | FAIL, PASS, PASS | waited 5.4 s at 0.904 m, passed from standstill, clearance 0.207 m |
+| `no_pass_in_junction` | on | 0.512 valid | PASS | PASS | stood 0.215 m (0.25) |
+| `no_pass_near_goal` | on | 0.385 ind. | PASS | PASS | stood 0.185 m (0.25) |
+| `park_nose_in` | off | 0.517 valid | FAIL (known gap) | not run | the goal ends on the lane: along -0.389 m, yaw 89.8 deg |
+| `park_parallel` | off | 0.496 valid | FAIL (known gap) | not run | across 0.342 m |
+| `low_object_in_lane` | off | 0.452 valid | FAIL (known gap) | not run | the box is pushed (-0.013 m) |
+| `oncoming_box_during_pass` | on | 0.369 ind. | FAIL (known gap) | not run | 0.020 m to the oncoming car while out of the lane |
+
+33 runs: 24 valid, 9 indicative, none not valid; 21 PASS, 12 FAIL (4 of them the known gaps,
+each as its file's header says). 33 arms, no PX4 failure, the rover upright before and after
+every run. No run crept forward after a stop (0.001 m at most).
+
+What the round says:
+- **Lane keeping at 2 m/s passes** where round 5 failed: `lane_keep_lap` 0.024 m (0.064-0.066),
+  `drive_and_stop` p95 0.021 m (0.065). The eight lane-borrow scenarios pass.
+- **`stop_for_box` (copy): the copy's limit, not the rover.** The copy in `acc5/` still had
+  round 5's first `clearance_at` 0.20 m; the package file has had 0.27 since round 5. The six
+  stops of this day at 2 m/s (0.205 to 0.237 m) are within it. The copy now has 0.27. Measured
+  chain of that stop: the zero command at a gap of 0.36-0.39 m and 0.30 m/s, the motor's run-on
+  0.15 m; from code the planned stop point is the first colliding check sample minus the 0.15 m
+  margin, and the zero leads it by 0.18 m (`stop_run_on_s`).
+- **`stop_on_cancel` at 0.30 m/s: the drive (PX4), open.** After the cancel the speed decays
+  with a time constant of about 0.48 s: a speed setpoint of 0 switches PX4's speed PID off and
+  the motor brakes alone (add-sim-speed-rate-drive D9, limit 2; official main of 2026-12-11 has
+  the same rule). The limit is RoverManual's chain. The same shows in the stops of the 0.30 m/s
+  profile, which has no run-on allowance: +0.083 to +0.099 m along against 0.10.
+- **The two crossing scenarios: the late sight, now with a drive that cannot stop on the spot.**
+  Measured: the rover is still at 2.0 m/s 0.45 s before the contact, the walker 0.17-0.28 m
+  from the body; the controller and the collision monitor react only when the walker is in the
+  footprint band. Round 5's hard stops (2.0 m/s to 0 in about 0.3 s) were the old drive's. Here
+  the speed falls at 2.4-2.9 m/s^2 in the mean (5.8 m/s^2 while the setpoint still falls, 1.4
+  once it is 0 and the PID is off). No braking stops from 2 m/s within 0.3 m: the scenario
+  needs the walker noticed before it is in the lane (the open item of the lead's list: an
+  object that comes toward the lane, a lower speed beside what hides one).
+
 ## Open points
 
 - D10: the lane-borrow scenarios ran in the simulator (2026-12-10 and 11, round 5
