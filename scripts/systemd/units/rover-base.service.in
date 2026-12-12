@@ -10,7 +10,11 @@ StartLimitBurst=4
 User=@USER@
 Group=@GROUP@
 WorkingDirectory=@REPO@
-ExecStart=@REPO@/scripts/rover_units/unit_exec.sh base -- ros2 launch robot_bringup robot_bringup.launch.py use_gazebo:=false use_sim_time:=false depth_camera:=d435i hw_enable_t265:=true use_t265_odom:=true hw_cameras:=false rtabmap:=false nav2:=false rviz:=false
+# ROVER_LIDAR=rplidar (optional lidar, rover-lidar.service) adds the lidar's
+# frame rplidar_link to the robot description; none leaves it out.
+Environment=ROVER_LIDAR=none
+EnvironmentFile=-/etc/default/rover-stack
+ExecStart=@REPO@/scripts/rover_units/unit_exec.sh base -- ros2 launch robot_bringup robot_bringup.launch.py use_gazebo:=false use_sim_time:=false depth_camera:=d435i hw_enable_t265:=true use_t265_odom:=true hw_cameras:=false rtabmap:=false nav2:=false rviz:=false lidar:=${ROVER_LIDAR}
 ExecStartPost=@REPO@/scripts/rover_units/wait_for.sh topic /robot_description std_msgs/msg/String --latched --timeout 60
 # ExecStopPost also runs when the start failed (ExecStop= does not).
 ExecStop=@REPO@/scripts/rover_units/unit_stop.sh base

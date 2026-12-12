@@ -118,7 +118,8 @@ def parse_show(text):
 def parse_wants(text):
     # type: (str) -> List[str]
     """The rover units the target pulls in (`systemctl show -p Wants TARGET`).
-    A unit that was disabled is not in there, and is none of our business."""
+    A unit that was disabled is not in there, and is none of our business;
+    neither are the units of policy.UNSUPERVISED."""
     wants = []      # type: List[str]
     for line in text.splitlines():
         key, sep, value = line.partition('=')
@@ -126,7 +127,7 @@ def parse_wants(text):
             for name in value.split():
                 name = name.strip('"')
                 if (_ROVER_SERVICE.match(name) and name != policy.SELF_UNIT
-                        and name not in wants):
+                        and name not in policy.UNSUPERVISED and name not in wants):
                     wants.append(name)
     return wants
 

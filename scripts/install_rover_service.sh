@@ -11,6 +11,10 @@
 #                    runs without delivering, within limits and never while
 #                    the rover is armed (pause it before working on a unit by
 #                    hand: touch /dev/shm/rover_units/supervisor.pause).
+#                    Optional units are installed on every board but
+#                    enabled only when their setting asks for them:
+#                    rover-lidar (an RPLidar) with ROVER_LIDAR=rplidar.
+#                    After changing such a setting, run this again.
 #   tmux             one unit (scripts/systemd/rover-stack.service.in) that runs
 #                    scripts/start_jetson_session.sh in the tmux session "jetson".
 # Neither ever arms the rover. Run this on the rover's Jetson as the workspace
@@ -34,10 +38,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TMUX_TEMPLATE="${SCRIPT_DIR}/systemd/rover-stack.service.in"
 UNITS_DIR="${SCRIPT_DIR}/systemd/units"
-SYSTEMD_DIR="/etc/systemd/system"
-DEFAULTS_PATH="/etc/default/rover-stack"
-LOGIND_DROPIN="/etc/systemd/logind.conf.d/10-rover-keep-ipc.conf"
-JOURNALD_DROPIN="/etc/systemd/journald.conf.d/10-rover-persistent.conf"
+# ROVER_INSTALL_ROOT: a directory the files below go into instead of /, for
+# scripts/rover_units/tests/test_install_rover_service.py only.
+ROOT="${ROVER_INSTALL_ROOT:-}"
+SYSTEMD_DIR="${ROOT}/etc/systemd/system"
+DEFAULTS_PATH="${ROOT}/etc/default/rover-stack"
+LOGIND_DROPIN="${ROOT}/etc/systemd/logind.conf.d/10-rover-keep-ipc.conf"
+JOURNALD_DROPIN="${ROOT}/etc/systemd/journald.conf.d/10-rover-persistent.conf"
+JOURNAL_DIR="${ROOT}/var/log/journal"
 DEFAULT_ARGS="--t265-odom --nav2 --with-telemetry"
 DEFAULT_BROKER_HOST="192.168.0.225"
 SESSION="jetson"
@@ -78,6 +86,22 @@ as_user() { if [[ "${EUID}" -eq 0 ]]; then sudo -u "${SERVICE_USER}" -H "$@"; el
 unit_names() { local f; for f in "${UNITS_DIR}"/*.in; do basename "${f%.in}"; done; }
 component_services() { unit_names | grep '\.service$'; }
 
+# A setting as the units get it: the last NAME= line of the settings file,
+# read as systemd's EnvironmentFile= reads it (surrounding blanks and one pair
+# of surrounding quotes removed); empty when it is not there.
+setting() {
+    sed -n "s/^$1=//p" "${DEFAULTS_PATH}" 2>/dev/null | tail -n 1 \
+        | sed -e 's/^[[:space:]]*//; s/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+# Optional units: enabled (in rover-stack.target) only when their setting asks
+# for them, else disabled and stopped. Every other unit is always enabled.
+unit_wanted() {
+    case "$1" in
+        rover-lidar.service) [[ "$(setting ROVER_LIDAR)" == rplidar ]] ;;
+        *) return 0 ;;
+    esac
+}
+
 # systemd before 244 (Ubuntu 18.04 has 237, a Jetson on L4T 32) refuses to
 # load a Type=oneshot unit that sets Restart=: "Service has Restart= setting
 # other than no, which isn't allowed for Type=oneshot services". Every unit
@@ -117,7 +141,7 @@ if [[ "${ACTION}" == "uninstall" ]]; then
     as_root rm -f "${LOGIND_DROPIN}" "${JOURNALD_DROPIN}"
     as_root systemctl daemon-reload
     echo "Removed the rover units (both modes), ${LOGIND_DROPIN} and ${JOURNALD_DROPIN}."
-    echo "${DEFAULTS_PATH} and the logs in /var/log/journal were kept;"
+    echo "${DEFAULTS_PATH} and the logs in ${JOURNAL_DIR} were kept;"
     echo "lingering for ${SERVICE_USER} was left on (loginctl disable-linger ${SERVICE_USER} turns it off)."
     exit 0
 fi
@@ -165,6 +189,11 @@ ROVER_STACK_START_DELAY_S=20
 # what it would do) or off. Pause it for work by hand with
 # touch /dev/shm/rover_units/supervisor.pause.
 #ROVER_SUPERVISOR_MODE=active
+# Optional RPLidar (rover-lidar; scan on /rplidar/scan): none (off) or
+# rplidar. Run scripts/install_rover_service.sh again after changing it.
+# Baud rate: 115200 for an A1 or A2M8, 256000 for an A2M12, A3 or S1.
+#ROVER_LIDAR=none
+#ROVER_LIDAR_BAUD=115200
 EOF
     echo "Wrote ${DEFAULTS_PATH} (broker ${broker})"
 else
@@ -195,10 +224,10 @@ echo "Lingering on for ${SERVICE_USER}; ${LOGIND_DROPIN} sets RemoveIPC=no (appl
 # 17 MB, an hour; found 2026-11-17). On disk it is capped at 4 GB and keeps
 # 5 GB of the disk free: about a week (2 GB filled in 3.5 days). `journalctl -b -1` misses earlier boots
 # on the Xavier; scripts/rover_units/journal_boots.sh lists them.
-as_root mkdir -p "${JOURNALD_DROPIN%/*}" /var/log/journal
+as_root mkdir -p "${JOURNALD_DROPIN%/*}" "${JOURNAL_DIR}"
 printf '# Written by scripts/install_rover_service.sh: keep the journal on disk, capped.\n[Journal]\nStorage=persistent\nSystemMaxUse=4G\nSystemKeepFree=5G\n' \
     | as_root tee "${JOURNALD_DROPIN}" >/dev/null
-as_root systemd-tmpfiles --create --prefix /var/log/journal
+as_root systemd-tmpfiles --create --prefix "${JOURNAL_DIR}"
 as_root journalctl --flush
 echo "${JOURNALD_DROPIN}: journal kept on disk in /var/log/journal (4 GB cap; restart systemd-journald or reboot to apply a changed cap)."
 
@@ -209,9 +238,19 @@ if [[ "${MODE}" == units ]]; then
         render "${UNITS_DIR}/${unit}.in" "${SYSTEMD_DIR}/${unit}"
     done
     as_root systemctl daemon-reload
-    # shellcheck disable=SC2046
-    as_root systemctl enable rover-stack.target $(component_services) >/dev/null
-    echo "Installed and enabled rover-stack.target + $(component_services | wc -l) component units (runs as ${SERVICE_USER})."
+    wanted=()
+    for unit in $(component_services); do
+        if unit_wanted "${unit}"; then
+            wanted+=("${unit}")
+        elif [[ "$(systemctl is-enabled "${unit}" 2>/dev/null)" == enabled ]] \
+                || systemctl is-active --quiet "${unit}"; then
+            as_root systemctl disable --now "${unit}" >/dev/null 2>&1 || true
+            echo "  ${unit}: off by its setting in ${DEFAULTS_PATH}: disabled and stopped"
+        fi
+    done
+    as_root systemctl enable rover-stack.target "${wanted[@]}" >/dev/null
+    off="$(component_services | { grep -v -x -F -f <(printf '%s\n' "${wanted[@]}") || true; } | paste -sd' ' -)"
+    echo "Installed and enabled rover-stack.target + ${#wanted[@]} component units (runs as ${SERVICE_USER})${off:+; installed, off by their setting: ${off}}."
 else
     remove_units_mode
     render "${TMUX_TEMPLATE}" "${SYSTEMD_DIR}/rover-stack.service"

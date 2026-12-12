@@ -261,6 +261,16 @@ ARGUMENTS = [
         ),
     ),
     DeclareLaunchArgument(
+        'lidar',
+        default_value='none',
+        description=(
+            'Lidar on the real rover: none or rplidar. rplidar adds its frame rplidar_link '
+            '(mount in the URDF) to the robot description of the hardware path, for the optional '
+            'driver of rover-lidar.service (/rplidar/scan). Not used by SLAM or Nav2, which take '
+            '/scan from the depth camera. The simulation has its own lidar (gazebo_bringup).'
+        ),
+    ),
+    DeclareLaunchArgument(
         'scan_frame',
         default_value='auto',
         description=(
@@ -825,7 +835,9 @@ def generate_launch_description() -> LaunchDescription:
                 'enable_d435i:=', PythonExpression(['"true" if "', depth_camera, '" == "d435i" else "false"']), ' ',
                 'enable_l515:=',  PythonExpression(['"true" if "', depth_camera, '" == "l515"  else "false"']), ' ',
                 'enable_t265:=', enable_t265, ' ',
-                'enable_rplidar:=false ',
+                'enable_rplidar:=',
+                PythonExpression(['"true" if "', LaunchConfiguration('lidar'),
+                                  '" == "rplidar" else "false"']), ' ',
                 'enable_cubepilot:=true',
             ]),
             'use_sim_time': use_sim_time,
