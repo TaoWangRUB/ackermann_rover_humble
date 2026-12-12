@@ -5,7 +5,7 @@ owner: architecture_team
 agent: Copilot
 last_updated: 2026-02-18
 doc_type: architecture
-ros_distro: humble
+ros_distro: jazzy
 ---
 ## Gazebo ↔ ROS 2 Bridge
 

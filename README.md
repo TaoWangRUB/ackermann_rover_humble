@@ -1,7 +1,26 @@
-# Autonomous Rover (ROS 2 Humble, Ackermann)
+# Ackermann Rover (ROS 2 Jazzy)
 
-Production-grade template for an Ackermann-steered autonomous rover.
-Includes Nav2, localization, safety, CI, and AI-assisted workflows.
+An Ackermann-steered rover that maps, localizes and drives itself. One workspace holds the
+whole stack: the same code runs in the Gazebo simulator with PX4 SITL and on the rover's Jetson
+with a PX4 flight controller.
+
+| Layer | What is used |
+|---|---|
+| Middleware and simulator | ROS 2 Jazzy, Gazebo Harmonic, Ubuntu 24.04; one Docker image for x86_64 and Jetson (aarch64) |
+| Vehicle control | PX4 (a Cube Black on the rover, SITL in the simulator) through `px4_bringup`: rover drive modes and odometry bridges over Micro XRCE-DDS |
+| Odometry | cuVSLAM, VINS-Fusion or the T265's own tracking, chosen at launch |
+| Mapping and localization | RTAB-Map with the D435i depth camera; a course localizer on the lane course |
+| Navigation | Nav2 with a Frenet lane controller (`frenet_pursuit_controller`): lane keeping, stops for obstacles, passing through the oncoming lane |
+| Verification | `driving_scenarios`: scripted drives in the simulator, each judged against stated limits |
+| Operation | `rover_monitor` and the Control Center: health, telemetry, a web dashboard, commands |
+
+Where to start:
+
+- [Docker image](#docker-image-usage): build and enter the development container.
+- [Driving scenarios](#driving-scenarios-simulator-verification): run the simulator and its scenario suite.
+- [System monitor and Control Center](#system-monitor--control-center): bring up the rover's hardware session and the base station.
+- [PX4 bridge](#px4-bridge-px4_bringup): the drive modes and the odometry bridges.
+- [Architecture](#architecture-blueprints): node graph, interfaces and design documents.
 
 ## Docker Image Usage
 
@@ -79,12 +98,10 @@ When more than one `ros2 launch robot_bringup ...` (or `gz sim`) process is acti
 
 ### Fix
 
-1. Stop all running launch/sim processes in the container:
+1. Stop all running launch and simulator processes (on the host, from the repository root):
 
 ```bash
-pkill -f "ros2 launch robot_bringup" || true
-pkill -f "rviz2" || true
-pkill -f "gz sim" || true
+./scripts/stop_all.sh
 ```
 
 2. Verify no stale processes remain:
@@ -111,45 +128,48 @@ ros2 launch robot_bringup robot_bringup.launch.py \
 
 ## Stopping All ROS 2 Nodes
 
-To stop all running ROS 2 nodes, Gazebo, and related processes inside the Docker container:
+To stop every ROS 2 node, Gazebo and PX4 process inside the Docker container, run on the host:
 
 ```bash
-docker-compose -f docker/docker-compose.yml exec ackermann_slam bash -c "pkill -9 -f 'ros2|gz|ruby'"
+./scripts/stop_all.sh                    # the container's processes
+./scripts/stop_all.sh --session jetson   # and the tmux session of that name
 ```
 
-This kills:
-- `ros2` — all ROS 2 nodes and launch processes
-- `gz` — Gazebo simulator
-- `ruby` — Gazebo's internal Ruby processes
+The script stops the ROS 2 daemon and then every process started from the ROS installation,
+the Micro XRCE-DDS agent and the workspace. It does not use `pkill -f`: the container shares the
+host's process list, so a pattern match would also hit the command that runs it.
 
-Always run this before starting a new simulation session to avoid stale processes or `/clock` conflicts.
+Run it before starting a new session to avoid stale processes or `/clock` conflicts. A simulator
+session started with `start_sim_session.sh` has its own `stop_sim_session.sh`.
 
 ## PX4 Bridge (`px4_bringup`)
 
-The `px4_bringup` package provides C++ bridges between the ROS 2 navigation stack and PX4 autopilot. Four C++ custom flight modes are implemented using the [`px4_ros2_interface_lib`](https://github.com/Auterion/px4-ros2-interface-lib) (added as a git submodule). Two Python odometry bridges are available:
+The `px4_bringup` package connects the ROS 2 navigation stack to the PX4 autopilot over Micro XRCE-DDS, in C++. Five drive mode nodes use the [`px4_ros2_interface_lib`](https://github.com/Auterion/px4-ros2-interface-lib) (a git submodule), and two nodes bridge odometry:
 
-- **`px4_vision_odom.py`** — converts `nav_msgs/Odometry` (ENU/FLU) to `VehicleOdometry` (NED/FRD) and publishes to `/fmu/in/vehicle_visual_odometry` via Micro-XRCE-DDS. The `odom_topic` argument selects the input odometry source.
-- **`px4_vehicle_odometry.py`** — subscribes to `/fmu/out/vehicle_odometry` (PX4 EKF2 output, NED/FRD) and converts to ENU/FLU for ROS 2, publishing on `/px4_vehicle_odom` and `/px4_vehicle_odom_base` for comparison with EKF odometry.
+- **`px4_vision_odom_node`** — converts `nav_msgs/Odometry` (ENU/FLU) to `VehicleOdometry` (NED/FRD) and publishes to `/fmu/in/vehicle_visual_odometry`. The `odom_topic` argument selects the input odometry source.
+- **`px4_vehicle_odometry_node`** — subscribes to `/fmu/out/vehicle_odometry` (PX4 EKF2 output, NED/FRD) and converts to ENU/FLU for ROS 2, publishing on `/px4_vehicle_odom` and `/px4_vehicle_odom_base` for comparison with the stack's own odometry.
 
 Both nodes are launched together by `--vo-bridge`.
 
 ### Modes
 
-| Executable                  | PX4 Mode Type                          | `/cmd_vel` Mapping                                       | Use Case                          |
-| --------------------------- | -------------------------------------- | -------------------------------------------------------- | --------------------------------- |
-| `offboard_trajectory_mode`  | Offboard (TrajectorySetpoint)          | TF2 body→odom (ENU→NED) velocity                         | Generic offboard velocity control |
-| `rover_speed_steering_mode` | Custom registered (RoverSpeedSteering) | `linear.x` → speed, `angular.z` → normalized steering    | **Recommended for Ackermann**     |
-| `rover_speed_attitude_mode` | Custom registered (RoverSpeedAttitude) | `linear.x` → speed, `angular.z` integrated → yaw heading | Heading-hold driving              |
-| `rover_manual_mode`         | Custom registered (RoverManual)        | Pass-through throttle + steering                          | Manual teleoperation              |
+| Executable                  | PX4 mode (as registered)   | `/cmd_vel` mapping                                       | What PX4 controls                                   |
+| --------------------------- | -------------------------- | -------------------------------------------------------- | --------------------------------------------------- |
+| `rover_manual_mode`         | RoverManual                | `linear.x` → throttle, `angular.z` → steering            | Nothing (open loop); the mode the rover boots into  |
+| `rover_speed_steering_mode` | Rover Speed Steering       | `linear.x` → speed, `angular.z` → normalized steering    | Speed                                               |
+| `rover_speed_rate_mode`     | Rover Speed Rate           | `linear.x` → speed, `angular.z` → yaw rate               | Speed and yaw rate; the simulator session's default |
+| `rover_speed_attitude_mode` | Rover Speed Attitude       | `linear.x` → speed, `angular.z` integrated → yaw heading | Speed and heading                                   |
+| `offboard_trajectory_mode`  | Offboard Trajectory        | TF2 body→odom (ENU→NED) velocity                         | Generic offboard velocity control                   |
 
 ### Launch
 
 ```bash
-# Mode node only (default: manual)
+# The four rover mode nodes (default: mode_type:=all)
 ros2 launch px4_bringup px4_bringup.launch.py
 
-# Specific mode
-ros2 launch px4_bringup px4_bringup.launch.py mode_type:=speed_steering
+# One mode, or a comma-separated subset (speed_steering, speed_attitude, speed_rate, manual)
+ros2 launch px4_bringup px4_bringup.launch.py mode_type:=speed_rate
+ros2 launch px4_bringup px4_bringup.launch.py mode_type:=manual,speed_rate
 
 # VO bridge only (no mode node)
 ros2 launch px4_bringup px4_bringup.launch.py enable_mode_node:=false enable_vo_bridge:=true
@@ -165,16 +185,15 @@ ros2 launch px4_bringup px4_bringup.launch.py mode_type:=speed_steering enable_v
 
 ### Odometry Bridge
 
-`px4_vision_odom.py` converts `nav_msgs/Odometry` (ENU/FLU) to PX4 `VehicleOdometry` (NED/FRD). `px4_vehicle_odometry.py` does the inverse — PX4 EKF2 output back to ROS 2 frames for diagnostics. See [Architecture Overview](docs/architecture/overview.md) for the full coordinate conversion reference.
+`px4_vision_odom_node` converts `nav_msgs/Odometry` (ENU/FLU) to PX4 `VehicleOdometry` (NED/FRD). `px4_vehicle_odometry_node` does the inverse — PX4 EKF2 output back to ROS 2 frames for diagnostics. See [Architecture Overview](docs/architecture/overview.md) for the full coordinate conversion reference.
 
 ### PX4 Shell And Parameter Workflow
 
 The default hardware workflow for `px4_cmd.sh` and `upload_params.sh` now uses a host-side MAVProxy bridge on USB and talks to PX4 over `udpin:127.0.0.1:14550`. This avoids reopening the flaky USB CDC endpoint from Python on every command.
 
-Run the bridge once and reuse it for later commands:
+Run the bridge once, from the repository root, and reuse it for later commands:
 
 ```bash
-cd /home/taowang/workspace/ackermann_rover_humble
 ./scripts/start_px4_mavproxy_bridge.sh
 ```
 
@@ -238,7 +257,7 @@ See [System Monitor Architecture](docs/architecture/system_monitor.md) and [Cont
 # D435i + T265 tracking + RTAB-Map (T265 internal VIO)
 ./scripts/start_ros2_nodes.sh --hw --depth-camera=d435i --t265 --rtabmap
 
-# T265 as the odometry source for EKF (no external VIO)
+# T265 as the odometry source (no external VIO)
 ./scripts/start_ros2_nodes.sh --hw --depth-camera=d435i --t265-odom --rtabmap
 
 # cuVSLAM odometry only (T265 fisheye, no depth camera)
@@ -256,7 +275,7 @@ Both `--cuvslam-odom` and `--vins-odom` automatically enable the T265 fisheye
 streams (required for stereo VIO). When no VIO flag is given, RTAB-Map uses its
 built-in RGB-D visual odometry.
 
-With `--t265-odom`, EKF and RTAB-Map subscribe to `/t265/odom_base`, while
+With `--t265-odom`, RTAB-Map and Nav2 use `/t265/odom_base`, while
 `rgbd_odometry` stays independent on `/vo_odom` for debugging and comparison.
 The relayed T265 base odometry publishes in the standard `odom ->
 ackermann/base_link` frame chain.
