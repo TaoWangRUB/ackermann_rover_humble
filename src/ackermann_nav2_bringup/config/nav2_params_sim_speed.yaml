@@ -24,15 +24,20 @@ controller_server:
       max_speed_mps: 2.0
       min_speed_mps: 0.30
       max_accel_mps2: 3.0
-      # Braking for curves, junctions and path ends at 1.5 m/s^2, for obstacles at 3.0 (plan1,
-      # 2026-12-12, add-sim-speed-rate-drive design D10): PX4's Rover Speed Rate computes its
-      # steering feed-forward with the throttle's speed, which while braking at 3.0 reads 0.3-1 m/s
-      # below the rover's (or negative), so the wheels turned 2-5 times the angle asked into the J1
-      # junction (true yaw rate up to 3.4 rad/s for 0.4-0.6 asked) and the wrong way on the
-      # straights. Two laps each at the 2 m/s profile: 3.0 lane deviation max 0.058-0.077 m (0.15-0.16
-      # m in earlier laps), 2.0 0.057-0.115 m, 1.5 0.038-0.040 m. Obstacles keep 3.0, so the
-      # check length below still holds.
-      max_decel_mps2: 1.5
+      # Braking for curves, junctions, path ends and obstacles at 3.0 m/s^2 (2026-12-12). Before
+      # (plan1, add-sim-speed-rate-drive design D10) curves and path ends braked at 1.5: PX4's
+      # Rover Speed Rate computed its steering feed-forward with the throttle's speed, which while
+      # braking at 3.0 read 0.3-1 m/s below the rover's (or negative), so the wheels turned 2-5
+      # times the angle asked into the J1 junction (true yaw rate up to 3.4 rad/s for 0.4-0.6
+      # asked) and the wrong way on the straights. Two laps each at the 2 m/s profile: 3.0 lane
+      # deviation max 0.058-0.077 m (0.15-0.16 m in earlier laps), 2.0 0.057-0.115 m, 1.5
+      # 0.038-0.040 m. The PX4 patch RA_RATE_SPD_SRC 1 (scripts/start_px4_sitl.sh --fast-wheels;
+      # log/scenario_checks/px4patch) steers with the measured speed: laps with it, lane max /
+      # junction max / servo reversals a second in the junction: 1.5 0.024-0.025 / 0.017-0.024
+      # m / 3.6-4.2; 3.0 0.023-0.024 / 0.011-0.018 m / 4.2-4.6 (with the throttle's speed at 1.5:
+      # 0.033-0.035 / 0.031-0.035 m / 15.8-19.0). A PX4 without the patch needs 1.5 here.
+      # The check length below holds for 3.0 (max_obstacle_decel_mps2).
+      max_decel_mps2: 3.0
       max_obstacle_decel_mps2: 3.0
       max_lateral_accel_mps2: 1.0
       # Look-ahead L = clamp(v * 0.8 s, 0.25 m, 0.6 m): above 0.75 m/s the 0.6 m cap holds, so at

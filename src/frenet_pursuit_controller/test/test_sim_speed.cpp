@@ -224,8 +224,9 @@ TEST_F(SimSpeed, FilesGiveTheAskedLimits)
   EXPECT_DOUBLE_EQ(sim.planner.speed.v_max, 2.0);
   EXPECT_DOUBLE_EQ(sim.planner.speed.v_min, 0.30);
   EXPECT_DOUBLE_EQ(sim.planner.speed.accel_max, 3.0);
-  // Curves and path ends at 1.5, obstacles at 3.0 (add-sim-speed-rate-drive design D10).
-  EXPECT_DOUBLE_EQ(sim.planner.speed.decel_max, 1.5);
+  // Curves, path ends and obstacles at 3.0 (1.5 before PX4's RA_RATE_SPD_SRC patch, which
+  // steers with the measured speed; add-sim-speed-rate-drive design D10).
+  EXPECT_DOUBLE_EQ(sim.planner.speed.decel_max, 3.0);
   EXPECT_DOUBLE_EQ(sim.planner.speed.obstacle_decel_max, 3.0);
   EXPECT_DOUBLE_EQ(sim.pursuit.stop_run_on_s, 0.45);
   EXPECT_DOUBLE_EQ(sim.pursuit.latency_s, 0.05);

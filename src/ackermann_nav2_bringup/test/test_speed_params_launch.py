@@ -156,9 +156,9 @@ def test_sim_speed_params_come_last(arguments):
     assert controller['FollowLane.max_speed_mps'] == 2.0
     assert controller['FollowLane.min_speed_mps'] == 0.30
     assert controller['FollowLane.max_accel_mps2'] == 3.0
-    # Curves and path ends braked at 1.5, obstacles at 3.0, the stop's run-on (plan1, 2026-12-12;
-    # add-sim-speed-rate-drive design D10).
-    assert controller['FollowLane.max_decel_mps2'] == 1.5
+    # Curves, path ends and obstacles braked at 3.0 (1.5 before PX4's RA_RATE_SPD_SRC patch,
+    # add-sim-speed-rate-drive design D10), the stop's run-on (plan1, 2026-12-12).
+    assert controller['FollowLane.max_decel_mps2'] == 3.0
     assert controller['FollowLane.max_obstacle_decel_mps2'] == 3.0
     assert controller['FollowLane.stop_run_on_s'] == 0.45
     assert controller['FollowLane.max_lateral_accel_mps2'] == 1.0
